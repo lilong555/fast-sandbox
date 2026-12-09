@@ -129,7 +129,13 @@ func (s *Service) PinImage(ctx context.Context, request agentprotocol.PinImageRe
 		if direct {
 			err = s.ensureCheckpoint(ctx, request.Image, request.ManifestRef, request.ArtifactDigest)
 		} else {
-			err = s.pull.PullImageAtDigest(ctx, s.stateRoot, request.Image, digest)
+			ready, cacheErr := agentpull.ImageReady(s.stateRoot, request.Image)
+			if cacheErr != nil {
+				return agentprotocol.PinImageResponse{}, cacheErr
+			}
+			if !ready {
+				err = s.pull.PullImageAtDigest(ctx, s.stateRoot, request.Image, digest)
+			}
 		}
 		if errors.Is(err, agentpull.ErrImageDigestMismatch) {
 			return agentprotocol.PinImageResponse{}, fmt.Errorf("%w: %w", agentstate.ErrConflict, err)
