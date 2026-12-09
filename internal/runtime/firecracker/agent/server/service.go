@@ -22,6 +22,7 @@ import (
 // satisfies it; tests inject a fake.
 type imagePuller interface {
 	PullImage(ctx context.Context, stateRoot, image string) error
+	PullImageAtDigest(ctx context.Context, stateRoot, image, digest string) error
 	// PullCheckpoint materializes an instance-private checkpoint set
 	// addressed by manifest ref + digest (no image index).
 	PullCheckpoint(ctx context.Context, stateRoot, reference, manifestRef, artifactDigest string) error
@@ -128,7 +129,10 @@ func (s *Service) PinImage(ctx context.Context, request agentprotocol.PinImageRe
 		if direct {
 			err = s.ensureCheckpoint(ctx, request.Image, request.ManifestRef, request.ArtifactDigest)
 		} else {
-			err = s.ensureImage(ctx, request.Image)
+			err = s.pull.PullImageAtDigest(ctx, s.stateRoot, request.Image, digest)
+		}
+		if errors.Is(err, agentpull.ErrImageDigestMismatch) {
+			return agentprotocol.PinImageResponse{}, fmt.Errorf("%w: %w", agentstate.ErrConflict, err)
 		}
 		if err != nil {
 			return agentprotocol.PinImageResponse{}, err
