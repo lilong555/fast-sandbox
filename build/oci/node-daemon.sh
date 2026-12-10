@@ -64,13 +64,33 @@ socket_wait_attempts=100
 if [ "$recovery_mode" != off ]; then
   socket_wait_attempts=$(( (recovery_timeout + 30) * 10 ))
 fi
-# Persist a per-node instance tag under $cache/daemon/instance-id so restarts
-# on the same node keep identical ublksrv_flags while sibling nodes sharing a
-# host kernel /dev/ublk-control (e.g. Kind) never collide.
+# Keep recovery metadata outside the evictable block cache. The socket lock
+# serializes migration with recovery-enabled launchers from earlier releases.
+daemon_state="$state_root/overlaybd/daemon"
+legacy_state="$cache/daemon"
+mkdir -p "$daemon_state" "$legacy_state"
+chmod 0700 "$daemon_state"
+for entry in instance-id state; do
+  legacy="$legacy_state/$entry"
+  persistent="$daemon_state/$entry"
+  if [ -e "$legacy" ] && [ ! -L "$legacy" ]; then
+    if [ -e "$persistent" ]; then
+      echo "conflicting daemon metadata at $legacy and $persistent" >&2
+      exit 1
+    fi
+    mv "$legacy" "$persistent"
+  fi
+  # Earlier recovery-enabled launchers use these paths on rollback. Cache
+  # eviction removes the links while preserving their persistent targets.
+  if [ ! -e "$legacy" ] && [ ! -L "$legacy" ]; then
+    ln -s "$persistent" "$legacy"
+  fi
+done
+# A stable per-node tag preserves ublksrv_flags across cache eviction and
+# distinguishes sibling nodes sharing a host kernel /dev/ublk-control.
 instance_tag=${OVERLAYBD_INSTANCE_TAG:-}
 if [ -z "$instance_tag" ]; then
-  mkdir -p "$cache/daemon"
-  instance_id_file="$cache/daemon/instance-id"
+  instance_id_file="$daemon_state/instance-id"
   if [ -s "$instance_id_file" ]; then
     IFS= read -r instance_tag < "$instance_id_file" || true
   fi
@@ -91,6 +111,7 @@ fi
      --pool-size-gb "$pool_size" \
      --recovery "$recovery_mode" \
      --recovery-timeout "$recovery_timeout" \
+     --state-dir "$daemon_state/state" \
      --instance-tag "$instance_tag" &
 daemon_pid=$!
 cleanup() {

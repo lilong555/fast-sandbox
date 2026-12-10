@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -274,6 +275,117 @@ exec /bin/sleep 60
 			require.ErrorAs(t, command.Wait(), &exit)
 			require.Equal(t, 143, exit.ExitCode())
 			require.NoFileExists(t, bootSock)
+		})
+	}
+}
+
+func TestNodeDaemonStateSurvivesCacheEviction(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("node launcher requires Linux flock and process signals")
+	}
+	for _, mode := range []string{"fresh", "legacy", "partial-migration", "explicit-tag"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			socketDir, tools := filepath.Join(dir, "socket"), filepath.Join(dir, "tools")
+			stateRoot := filepath.Join(dir, "state")
+			cache := filepath.Join(stateRoot, "overlaybd", "cache")
+			daemonState := filepath.Join(stateRoot, "overlaybd", "daemon")
+			legacy := filepath.Join(cache, "daemon")
+			expectedRecord := "fresh-device-record"
+			require.NoError(t, os.MkdirAll(socketDir, 0700))
+			require.NoError(t, os.MkdirAll(tools, 0700))
+			if mode == "legacy" || mode == "partial-migration" {
+				expectedRecord = "retained-device-record"
+				require.NoError(t, os.MkdirAll(filepath.Join(legacy, "state"), 0700))
+				tagDir := legacy
+				if mode == "partial-migration" {
+					tagDir = daemonState
+					require.NoError(t, os.MkdirAll(tagDir, 0700))
+				}
+				require.NoError(t, os.WriteFile(filepath.Join(tagDir, "instance-id"), []byte("original-node-tag\n"), 0600))
+				require.NoError(t, os.WriteFile(filepath.Join(legacy, "state", "17.json"), []byte("retained-device-record"), 0600))
+			}
+
+			raw, err := os.ReadFile("node-daemon.sh")
+			require.NoError(t, err)
+			script := strings.NewReplacer("/run/fast-sandbox/overlaybd", socketDir, "/opt/fast-sandbox/oci/current/bin", tools).Replace(string(raw))
+			launcher := filepath.Join(dir, "launcher.sh")
+			require.NoError(t, os.WriteFile(launcher, []byte(script), 0600))
+			// Emulate the daemon's state-dir option, including its legacy default.
+			// The launcher performs the real metadata migration.
+			daemon := `#!/bin/sh
+printf '%s\n' "$@" > "$TEST_NODE_DIR/daemon.args"
+cache=
+state=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --cache-dir) cache=$2; shift ;;
+    --state-dir) state=$2; shift ;;
+  esac
+  shift
+done
+state=${state:-"$cache/daemon/state"}
+mkdir -p "$state"
+if [ ! -f "$state/17.json" ]; then
+  printf '%s' fresh-device-record > "$state/17.json"
+fi
+`
+			require.NoError(t, os.WriteFile(filepath.Join(tools, "overlaybd-ublkd"), []byte(daemon), 0755))
+			require.NoError(t, os.WriteFile(filepath.Join(tools, "fsb-vm"), []byte("#!/bin/sh\nexit 0\n"), 0755))
+
+			run := func() []string {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				command := exec.CommandContext(ctx, "sh", launcher)
+				command.Env = append(os.Environ(), "TEST_NODE_DIR="+dir, "FAST_SANDBOX_STATE_ROOT="+stateRoot,
+					"OVERLAYBD_INSTANCE_TAG=", "PATH="+tools+":"+os.Getenv("PATH"))
+				if mode == "explicit-tag" {
+					command.Env = append(command.Env, "OVERLAYBD_INSTANCE_TAG=operator-tag")
+				}
+				output, err := command.CombinedOutput()
+				require.NoError(t, err, string(output))
+				args, err := os.ReadFile(filepath.Join(dir, "daemon.args"))
+				require.NoError(t, err)
+				return strings.Split(strings.TrimSpace(string(args)), "\n")
+			}
+			arg := func(args []string, flag string) string {
+				index := slices.Index(args, flag)
+				require.GreaterOrEqual(t, index, 0, "missing flag %s in %v", flag, args)
+				require.Less(t, index+1, len(args))
+				return args[index+1]
+			}
+
+			first := run()
+			require.Equal(t, filepath.Join(daemonState, "state"), arg(first, "--state-dir"))
+			require.Equal(t, cache, arg(first, "--cache-dir"))
+			tag := arg(first, "--instance-tag")
+			require.NotEmpty(t, tag)
+			if mode == "legacy" || mode == "partial-migration" {
+				require.Equal(t, "original-node-tag", tag)
+			}
+			if mode == "explicit-tag" {
+				require.Equal(t, "operator-tag", tag)
+			}
+			record := filepath.Join(daemonState, "state", "17.json")
+			require.FileExists(t, record)
+			restarted := run()
+			require.Equal(t, tag, arg(restarted, "--instance-tag"))
+			require.NoError(t, os.RemoveAll(cache))
+			second := run()
+			require.Equal(t, tag, arg(second, "--instance-tag"))
+			require.Equal(t, filepath.Join(daemonState, "state"), arg(second, "--state-dir"))
+			data, err := os.ReadFile(record)
+			require.NoError(t, err)
+			require.Equal(t, expectedRecord, string(data))
+			// Older recovery-enabled launchers still find the same metadata.
+			data, err = os.ReadFile(filepath.Join(legacy, "state", "17.json"))
+			require.NoError(t, err)
+			require.Equal(t, expectedRecord, string(data))
+			if mode != "explicit-tag" {
+				data, err = os.ReadFile(filepath.Join(legacy, "instance-id"))
+				require.NoError(t, err)
+				require.Equal(t, tag, strings.TrimSpace(string(data)))
+			}
 		})
 	}
 }
