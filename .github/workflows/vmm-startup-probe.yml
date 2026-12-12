@@ -1,0 +1,151 @@
+name: Measure Firecracker first API request
+on:
+  push:
+    branches: [validation/vmm-api-startup-20261212]
+permissions:
+  contents: read
+jobs:
+  launch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 932d98309d4f0ce33f27e28a401e5f5f0e0849f2
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Prepare Firecracker and jailer
+        working-directory: ${{ runner.temp }}
+        run: |
+          uname -r
+          nproc
+          ls -l /dev/kvm
+          curl -fLsS --retry 3 -o fc.tgz https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz
+          echo '06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558  fc.tgz' | sha256sum -c -
+          tar xzf fc.tgz --strip-components=1 release-v1.17.0-x86_64/{firecracker,jailer}-v1.17.0-x86_64
+          mv firecracker-v1.17.0-x86_64 firecracker
+          mv jailer-v1.17.0-x86_64 jailer
+      - name: Build startup measurement using the runtime engine
+        run: |
+          git rev-parse HEAD
+          cat > internal/runtime/firecracker/launch_measurement_test.go <<'GO'
+          package firecracker
+
+          import (
+              "context"
+              "errors"
+              "fmt"
+              "os"
+              "path/filepath"
+              "slices"
+              "syscall"
+              "testing"
+              "time"
+              "fast-sandbox/internal/runtime/directvm"
+          )
+
+          type launchSample struct {
+              elapsed, recovered time.Duration
+              problem error
+          }
+
+          func measureLaunch(e *VMMEngine, root, id, ns string, jailed bool) launchSample {
+              ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+              defer cancel()
+              var spec directvm.VMStartSpec
+              spec.VM.Identity.SandboxUID = id
+              spec.Slot.NetNSPath = ns
+              params := launchVMMParams{binaryPath: os.Getenv("FC_BINARY"), expectedVersion: "1.17.0"}
+              dir := filepath.Join(root, id)
+              if jailed {
+                  params.jailerPath = os.Getenv("FC_JAILER")
+                  params.jailRoot = jailerRoot(filepath.Join(root, jailerChrootBaseDir), "firecracker", id)
+                  dir = params.jailRoot
+                  defer removeJailRootDir(root, params.binaryPath, params.jailerPath, id)
+              } else {
+                  defer os.RemoveAll(dir)
+              }
+              if err := os.MkdirAll(dir, 0750); err != nil {
+                  return launchSample{problem: err}
+              }
+              params.apiAddress = filepath.Join(dir,"api.sock")
+              params.dir, params.logDir = dir, dir
+              start := time.Now()
+              proc, client, err := e.launchAndDialVMM(ctx, spec, params)
+              out := launchSample{elapsed: time.Since(start)}
+              if proc != nil {
+                  defer e.popTracked(id)
+                  defer e.killAndWaitProcess(id, proc)
+              }
+              if client != nil { client.Close() }
+              if err == nil { return out }
+              if !errors.Is(err, syscall.ECONNREFUSED) {
+                  out.problem = fmt.Errorf("%w %s", err, readProcessLog(dir))
+                  return out
+              }
+              refused := time.Now()
+              retry := NewClient(params.apiAddress)
+              defer retry.Close()
+              for {
+                  ver, nextErr := retry.Version(ctx)
+                  if nextErr == nil && ver == params.expectedVersion {
+                      out.recovered = time.Since(refused)
+                      return out
+                  }
+                  if !errors.Is(nextErr, syscall.ECONNREFUSED) || time.Since(refused) > time.Second {
+                      out.problem = fmt.Errorf("after %v, same process got %q %v %s", err, ver, nextErr, readProcessLog(dir))
+                      return out
+                  }
+                  time.Sleep(time.Millisecond)
+              }
+          }
+
+          func TestFirstAPIRequest(t *testing.T) {
+              root, err := os.MkdirTemp("/tmp", "fc-")
+              if err != nil { t.Fatal(err) }
+              defer os.RemoveAll(root)
+              var cfg VMMEngineConfig
+              cfg.Config.StateRoot = root
+              e := NewVMMEngine(cfg)
+              for _, jailed := range []bool{false, true} {
+                  for _, workers := range []int{1,4} {
+                      t.Run(fmt.Sprintf("jailed-%v-workers-%d",jailed,workers), func(t *testing.T) {
+                          const samples = 1000
+                          observations := make(chan launchSample, samples)
+                          for worker := range workers {
+                              go func() {
+                                  ns := fmt.Sprintf("/var/run/netns/fc%d", worker)
+                                  for i := worker; i < samples; i += workers {
+                                      item := measureLaunch(e, root, fmt.Sprintf("fc-%d",i), ns, jailed)
+                                      observations <- item
+                                      if item.problem != nil { return }
+                                  }
+                              }()
+                          }
+                          var timings, recoveries []time.Duration
+                          for range samples {
+                              item := <-observations
+                              if item.problem != nil { t.Fatal(item.problem) }
+                              timings = append(timings, item.elapsed)
+                              if item.recovered > 0 { recoveries = append(recoveries,item.recovered) }
+                          }
+                          slices.Sort(timings)
+                          slices.Sort(recoveries)
+                          t.Logf("samples=%d refused=%d launch_p50=%v launch_p99=%v", samples, len(recoveries),timings[samples/2],timings[99*samples/100])
+                          if len(recoveries)>0 { t.Logf("same process available after p50=%v max=%v",recoveries[len(recoveries)/2],recoveries[len(recoveries)-1]) }
+                      })
+                      if t.Failed() { return }
+                  }
+              }
+          }
+          GO
+          go test -c -tags firecracker -o "$RUNNER_TEMP/launch.test" ./internal/runtime/firecracker
+      - name: Direct and jailed launches in network namespaces
+        working-directory: ${{ runner.temp }}
+        run: |
+          for i in 0 1 2 3; do sudo ip netns add "fc$i"; done
+          trap 'for i in 0 1 2 3; do sudo ip netns del "fc$i"; done' EXIT
+          sudo env FC_BINARY="$PWD/firecracker" FC_JAILER="$PWD/jailer" "$PWD/launch.test" -test.run '^TestFirstAPIRequest$' -test.timeout=7m -test.v
