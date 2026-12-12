@@ -367,6 +367,24 @@ jobs:
           truncate -s 64M "$RUNNER_TEMP/guest.ext4"
           mkfs.ext4 -q -F -d "$RUNNER_TEMP/guest" "$RUNNER_TEMP/guest.ext4"
           go test -c -race -tags firecracker -o "$RUNNER_TEMP/fc.test" ./internal/runtime/firecracker
+      - uses: actions/cache/restore@v4
+        id: minio
+        with:
+          path: ${{ runner.temp }}/bin/minio
+          key: minio-linux-amd64-9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
+      - name: Build the pinned MinIO release
+        if: steps.minio.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir -p store-src bin
+          curl -fsSL --retry 3 https://codeload.github.com/minio/minio/tar.gz/9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a | tar xz -C store-src --strip-components=1
+          cd store-src
+          go build -mod=readonly -o "$RUNNER_TEMP/bin/minio" .
+      - uses: actions/cache/save@v4
+        if: steps.minio.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/bin/minio
+          key: minio-linux-amd64-9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
       - name: Set up the Kubernetes node, XFS and MinIO
         working-directory: ${{ runner.temp }}
         run: |
@@ -399,17 +417,19 @@ jobs:
           ./kind load docker-image fc-tools:local --name recovery
           kubectl get nodes
           docker exec recovery-control-plane ls -l /dev/kvm /dev/net/tun
-          docker pull minio/minio:latest
           export AWS_ACCESS_KEY_ID=publishing-test
           export AWS_SECRET_ACCESS_KEY="$(openssl rand -hex 24)"
           echo "::add-mask::$AWS_SECRET_ACCESS_KEY"
           export AWS_DEFAULT_REGION=us-east-1
-          docker run -d --name store -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" -p 127.0.0.1:19000:9000 minio/minio:latest server /data
+          chmod +x bin/minio
+          MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" ./bin/minio server --address 127.0.0.1:19000 --console-address 127.0.0.1:19001 "$RUNNER_TEMP/objects" > minio.log 2>&1 &
+          store_pid=$!
+          trap 'tail -25 minio.log; kill "$store_pid" || true' EXIT
           curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:19000/minio/health/ready
           aws --endpoint-url http://127.0.0.1:19000 s3api create-bucket --bucket publishing
           sudo --preserve-env=AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY /data/fc.test -test.run '^TestHostAgent$' -test.v -test.timeout 9m > agent.log 2>&1 &
           agent_pid=$!
-          trap 'tail -80 agent.log; sudo kill "$agent_pid" || true' EXIT
+          trap 'tail -80 agent.log; tail -25 minio.log; kill "$store_pid" || true; sudo kill "$agent_pid" || true' EXIT
           for try in {1..30}; do if sudo test -S /fc/node-agent.sock; then break; fi; sleep 1; done
           sudo test -S /fc/node-agent.sock
           kubectl apply -f - <<'POD'
@@ -467,5 +487,4 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           if [ -x ./kind ]; then ./kind delete cluster --name recovery; fi
-          docker rm -f store || true
           if mountpoint -q /fc; then sudo umount /fc; fi
