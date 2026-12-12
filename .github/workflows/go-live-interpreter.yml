@@ -1,0 +1,172 @@
+name: OpenSandbox Go interpreter on Docker
+on:
+  push:
+    branches: [validation/opensandbox-go-live-3589-20261212]
+permissions:
+  contents: read
+jobs:
+  interpreter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: lilong555/OpenSandbox
+          ref: 8f690245b2428d84b3458b93239816da9484c868
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.24'
+          cache: false
+      - name: Prepare the server, execd and interpreter image
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          df -h /
+          docker pull opensandbox/code-interpreter:latest > "$RUNNER_TEMP/pull.log" &
+          image_pid=$!
+          uv sync --project server --frozen --no-dev > "$RUNNER_TEMP/sync.log" 2>&1 &
+          server_pid=$!
+          docker build -f components/execd/Dockerfile -t opensandbox/execd:local .
+          wait "$image_pid" || { tail -30 "$RUNNER_TEMP/pull.log"; exit 1; }
+          wait "$server_pid" || { tail -50 "$RUNNER_TEMP/sync.log"; exit 1; }
+          docker image inspect opensandbox/code-interpreter:latest --format '{{.RepoDigests}}'
+          df -h /
+      - name: Validate the live code stream through the SDK HTTP transport
+        run: |
+          cat > tests/go/live_outcome_test.go <<'GO'
+          package e2e
+
+          import (
+              "bytes"
+              "context"
+              "encoding/json"
+              "fmt"
+              "io"
+              "net/http"
+              "strings"
+              "sync/atomic"
+              "testing"
+              "time"
+
+              "github.com/alibaba/OpenSandbox/sdks/sandbox/go"
+              "github.com/stretchr/testify/require"
+          )
+
+          type cutAfterStdout struct {
+              submissions atomic.Int32
+          }
+
+          func (c *cutAfterStdout) RoundTrip(req *http.Request) (*http.Response, error) {
+              resp, err := http.DefaultTransport.RoundTrip(req)
+              if err != nil || req.Method != "POST" || !strings.HasSuffix(req.URL.Path, "/code") || resp.StatusCode != 200 {
+                  return resp, err
+              }
+              c.submissions.Add(1)
+              defer resp.Body.Close()
+              data, err := io.ReadAll(resp.Body)
+              if err != nil {
+                  return nil, err
+              }
+              // Check the server completed, then deliver the original bytes only
+              // through the last stdout line without its terminating blank line.
+              end := 0
+              complete := false
+              offset := 0
+              for _, line := range bytes.Split(data, []byte("\n")) {
+                  var event struct{ Type string }
+                  if json.Unmarshal(bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:"))), &event) == nil {
+                      switch event.Type {
+                      case "stdout":
+                          end = offset + len(line)
+                      case "execution_complete":
+                          complete = true
+                      }
+                  }
+                  offset += len(line) + 1
+              }
+              if !complete || end == 0 {
+                  return nil, fmt.Errorf("interpreter did not deliver stdout and completion: %s", data)
+              }
+              resp.Body = io.NopCloser(bytes.NewReader(data[:end]))
+              resp.ContentLength = int64(end)
+              return resp, nil
+          }
+
+          func TestLiveInterpreterPartialOutcome(t *testing.T) {
+              cfg := connectionConfigForStreaming(t)
+              transport := &cutAfterStdout{}
+              cfg.HTTPClient = &http.Client{Transport: transport, Timeout: 2*time.Minute}
+              ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+              defer cancel()
+              ci, err := opensandbox.CreateCodeInterpreter(ctx, cfg, opensandbox.CodeInterpreterCreateOptions{ReadyTimeout: time.Minute})
+              require.NoError(t, err)
+              defer ci.Kill(context.Background())
+              session, err := ci.CreateContext(ctx, opensandbox.CreateContextRequest{Language: "python"})
+              require.NoError(t, err)
+              const code = "print('live-partial')"
+              check := func(result *opensandbox.Execution, err error, expected error, count int32) {
+                  t.Helper()
+                  require.ErrorIs(t, err, expected)
+                  require.NotNil(t, result)
+                  require.Contains(t, result.Text(), "live-partial")
+                  require.Nil(t, result.Complete)
+                  require.Equal(t, count, transport.submissions.Load())
+                  t.Logf("call %d: %v, stdout=%q", count, err, result.Text())
+              }
+              result, err := ci.Sandbox.ExecuteCode(ctx, opensandbox.RunCodeRequest{Code: code, Context: &opensandbox.CodeContext{Language:"python"}}, nil)
+              check(result, err, opensandbox.ErrIncompleteCode, 1)
+              result, err = ci.Execute(ctx, "python", code, nil)
+              check(result, err, opensandbox.ErrIncompleteCode, 2)
+              result, err = ci.ExecuteInContext(ctx, session.ID, "python", code, nil)
+              check(result, err, opensandbox.ErrIncompleteCode, 3)
+              last, stop := context.WithCancel(ctx)
+              defer stop()
+              handlers := &opensandbox.ExecutionHandlers{OnStdout: func(opensandbox.OutputMessage) error {
+                  stop()
+                  return nil
+              }}
+              result, err = ci.Execute(last, "python", code, handlers)
+              check(result, err, context.Canceled, 4)
+          }
+          GO
+          gofmt -w tests/go/live_outcome_test.go
+      - name: Run repository interpreter tests and the partial response case
+        env:
+          RUN_CODE_INTERPRETER_E2E: 'true'
+          OPENSANDBOX_INSECURE_SERVER: 'YES'
+          OPENSANDBOX_TEST_DOMAIN: '127.0.0.1:8080'
+        run: |
+          set -euo pipefail
+          cat > ~/.sandbox.toml <<'TOML'
+          [server]
+          host = "127.0.0.1"
+          port = 8080
+          api_key = ""
+          [log]
+          level = "INFO"
+          [runtime]
+          type = "docker"
+          execd_image = "opensandbox/execd:local"
+          execd_run_as_init = true
+          [docker]
+          network_mode = "bridge"
+          TOML
+          cd server
+          .venv/bin/python -m opensandbox_server.main > "$RUNNER_TEMP/server.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" || true' EXIT
+          curl -fsS --retry 35 --retry-all-errors --retry-delay 1 http://127.0.0.1:8080/health
+          cd ../tests/go
+          go test -v -race -count=1 -timeout 12m -run '^Test(CodeInterpreter_|LiveInterpreterPartialOutcome)' . | tee "$RUNNER_TEMP/cases.log"
+          test "$(grep -c '^--- PASS: TestCodeInterpreter_' "$RUNNER_TEMP/cases.log")" = 7
+          grep -q '^--- PASS: TestLiveInterpreterPartialOutcome' "$RUNNER_TEMP/cases.log"
+      - name: Server diagnostics
+        if: failure()
+        run: |
+          df -h /
+          docker ps -a
+          tail -40 "$RUNNER_TEMP/server.log" "$RUNNER_TEMP/pull.log" "$RUNNER_TEMP/sync.log" || true
