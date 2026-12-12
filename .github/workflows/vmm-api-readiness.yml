@@ -1,0 +1,250 @@
+name: Verify Firecracker API readiness
+on:
+  push:
+    branches: [validation/vmm-api-readiness-20261212]
+permissions:
+  contents: read
+jobs:
+  launch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 91db63773b094a527c43452026576b05cc40884a
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Prepare Firecracker and jailer
+        working-directory: ${{ runner.temp }}
+        run: |
+          uname -r
+          nproc
+          ls -l /dev/kvm
+          curl -fLsS --retry 3 -o fc.tgz https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz
+          echo '06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558  fc.tgz' | sha256sum -c -
+          tar xzf fc.tgz --strip-components=1 release-v1.17.0-x86_64/{firecracker,jailer}-v1.17.0-x86_64
+          mv firecracker-v1.17.0-x86_64 firecracker
+          mv jailer-v1.17.0-x86_64 jailer
+      - name: Build startup measurement using the runtime engine
+        run: |
+          git rev-parse HEAD
+          cat > internal/runtime/firecracker/launch_measurement_test.go <<'GO'
+          package firecracker
+
+          import (
+              "context"
+              "errors"
+              "fmt"
+              "os"
+              "path/filepath"
+              "slices"
+              "syscall"
+              "testing"
+              "time"
+              "fast-sandbox/internal/runtime/directvm"
+          )
+
+          type launchSample struct {
+              elapsed, recovered time.Duration
+              problem error
+          }
+
+          func measureLaunch(e *VMMEngine, root, id, ns string, jailed bool) launchSample {
+              ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+              defer cancel()
+              var spec directvm.VMStartSpec
+              spec.VM.Identity.SandboxUID = id
+              spec.Slot.NetNSPath = ns
+              params := launchVMMParams{binaryPath: os.Getenv("FC_BINARY"), expectedVersion: "1.17.0"}
+              dir := filepath.Join(root, id)
+              if jailed {
+                  params.jailerPath = os.Getenv("FC_JAILER")
+                  params.jailRoot = jailerRoot(filepath.Join(root, jailerChrootBaseDir), "firecracker", id)
+                  dir = params.jailRoot
+                  defer removeJailRootDir(root, params.binaryPath, params.jailerPath, id)
+              } else {
+                  defer os.RemoveAll(dir)
+              }
+              if err := os.MkdirAll(dir, 0750); err != nil {
+                  return launchSample{problem: err}
+              }
+              params.apiAddress = filepath.Join(dir,"api.sock")
+              params.dir, params.logDir = dir, dir
+              start := time.Now()
+              proc, client, err := e.launchAndDialVMM(ctx, spec, params)
+              out := launchSample{elapsed: time.Since(start)}
+              if proc != nil {
+                  defer e.popTracked(id)
+                  defer e.killAndWaitProcess(id, proc)
+              }
+              if client != nil { client.Close() }
+              if err == nil { return out }
+              if !errors.Is(err, syscall.ECONNREFUSED) {
+                  out.problem = fmt.Errorf("%w %s", err, readProcessLog(dir))
+                  return out
+              }
+              refused := time.Now()
+              retry := NewClient(params.apiAddress)
+              defer retry.Close()
+              for {
+                  ver, nextErr := retry.Version(ctx)
+                  if nextErr == nil && ver == params.expectedVersion {
+                      out.recovered = time.Since(refused)
+                      return out
+                  }
+                  if !errors.Is(nextErr, syscall.ECONNREFUSED) || time.Since(refused) > time.Second {
+                      out.problem = fmt.Errorf("after %v, same process got %q %v %s", err, ver, nextErr, readProcessLog(dir))
+                      return out
+                  }
+                  time.Sleep(time.Millisecond)
+              }
+          }
+
+          func TestFirstAPIRequest(t *testing.T) {
+              root, err := os.MkdirTemp("/tmp", "fc-")
+              if err != nil { t.Fatal(err) }
+              defer os.RemoveAll(root)
+              var cfg VMMEngineConfig
+              cfg.Config.StateRoot = root
+              e := NewVMMEngine(cfg)
+              for _, jailed := range []bool{false, true} {
+                  for _, workers := range []int{1,4} {
+                      t.Run(fmt.Sprintf("jailed-%v-workers-%d",jailed,workers), func(t *testing.T) {
+                          const samples = 1000
+                          observations := make(chan launchSample, samples)
+                          for worker := range workers {
+                              go func() {
+                                  ns := fmt.Sprintf("/var/run/netns/fc%d", worker)
+                                  for i := worker; i < samples; i += workers {
+                                      item := measureLaunch(e, root, fmt.Sprintf("fc-%d",i), ns, jailed)
+                                      observations <- item
+                                      if item.problem != nil { return }
+                                  }
+                              }()
+                          }
+                          var timings, recoveries []time.Duration
+                          for range samples {
+                              item := <-observations
+                              if item.problem != nil { t.Fatal(item.problem) }
+                              timings = append(timings, item.elapsed)
+                              if item.recovered > 0 { recoveries = append(recoveries,item.recovered) }
+                          }
+                          slices.Sort(timings)
+                          slices.Sort(recoveries)
+                          t.Logf("samples=%d refused=%d launch_p50=%v launch_p99=%v", samples, len(recoveries),timings[samples/2],timings[99*samples/100])
+                          if len(recoveries)>0 { t.Logf("same process available after p50=%v max=%v",recoveries[len(recoveries)/2],recoveries[len(recoveries)-1]) }
+                      })
+                      if t.Failed() { return }
+                  }
+              }
+          }
+          GO
+          go test -c -tags firecracker -o "$RUNNER_TEMP/launch.test" ./internal/runtime/firecracker
+          git restore --source HEAD^ -- internal/runtime/firecracker/driver.go internal/runtime/firecracker/vmm_engine.go
+          go test -c -tags firecracker -o "$RUNNER_TEMP/baseline.test" ./internal/runtime/firecracker
+          git restore -- internal/runtime/firecracker/driver.go internal/runtime/firecracker/vmm_engine.go
+          if "$RUNNER_TEMP/baseline.test" -test.run '^TestWaitForAPISocketRequiresListener$' -test.v; then
+            echo 'Expected the path-only check to fail the listener regression'
+            exit 1
+          fi
+          "$RUNNER_TEMP/launch.test" -test.run '^TestWaitForAPISocket' -test.count=50
+      - name: Direct and jailed launches in network namespaces
+        working-directory: ${{ runner.temp }}
+        run: |
+          for i in 0 1 2 3; do sudo ip netns add "fc$i"; done
+          trap 'for i in 0 1 2 3; do sudo ip netns del "fc$i"; done' EXIT
+          for target in baseline launch launch baseline; do
+            echo "Running $target"
+            sudo env FC_BINARY="$PWD/firecracker" FC_JAILER="$PWD/jailer" "$PWD/$target.test" -test.run '^TestFirstAPIRequest$' -test.timeout=2m -test.v
+          done
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 91db63773b094a527c43452026576b05cc40884a
+          persist-credentials: false
+      - name: Check KVM and TUN
+        run: |
+          git rev-parse HEAD
+          ls -l /dev/kvm /dev/net/tun
+          sudo python3 - <<'PY'
+          import fcntl, os
+          with open('/dev/kvm','rb+', buffering=0) as kvm:
+              assert fcntl.ioctl(kvm,0xae00,0) == 12
+              os.close(fcntl.ioctl(kvm,0xae01,0))
+          PY
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Fetch and verify Firecracker and guest kernel
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y xfsprogs e2fsprogs iproute2 iptables iputils-ping
+          curl -fLsS --retry 3 -o fc.tgz https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz
+          curl -fLsS --retry 3 -o vmlinux https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260722-38359b8055fc-0/x86_64/vmlinux-6.1.176
+          echo '06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558  fc.tgz' | sha256sum -c -
+          echo '4780aa12733e82b478c161c5e14119232a555e2212f634ebb41e2090522c074e  vmlinux' | sha256sum -c -
+          tar xzf fc.tgz --strip-components=1 release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64
+      - name: Check the runtime and its callers
+        run: |
+          go test -tags firecracker -race -count=1 -p 1 -parallel 1 ./internal/runtime/firecracker/... ./internal/runtime/directvm ./internal/fastlet/sandbox
+          go vet -tags firecracker ./internal/runtime/firecracker
+      - name: Use the recovery fixture from PR 436 with production readiness
+        run: |
+          git fetch --depth=1 https://github.com/lilong555/fast-sandbox.git 37bff1b47468dfdc29e9654bd68203d640e2d4bf
+          git restore --source FETCH_HEAD -- internal/runtime/firecracker/native_publishing_e2e_test.go internal/runtime/firecracker/testdata/native-publishing-guest/main.go
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('internal/runtime/firecracker/native_publishing_e2e_test.go')
+          s = p.read_text()
+          s = s[:s.index('// Cold fixture preparation')] + s[s.index('// Exercise the Fastlet/runtime boundary'):]
+          s = s.replace('"net"', '').replace(', func(cfg *BackendConfig) { cfg.WaitSocket = waitPublishingAPISocket }', '').replace('WaitSocket: waitPublishingAPISocket, ', '')
+          assert 'WaitSocket' not in s and 'waitPublishingAPISocket' not in s
+          p.write_text(s)
+          PY
+      - name: Build the guest and race-enabled test
+        run: |
+          mkdir -p "$RUNNER_TEMP/guest"/{proc,dev,run,sbin}
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/guest/init" ./internal/runtime/firecracker/testdata/native-publishing-guest
+          ln -s ../init "$RUNNER_TEMP/guest/sbin/init"
+          truncate -s 64M "$RUNNER_TEMP/guest.ext4"
+          mkfs.ext4 -q -F -d "$RUNNER_TEMP/guest" "$RUNNER_TEMP/guest.ext4"
+          go test -c -race -tags firecracker -o "$RUNNER_TEMP/fc.test" ./internal/runtime/firecracker
+      - name: Run the recovery scenario three times
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo mkdir /fc
+          truncate -s 8G state.xfs
+          mkfs.xfs -q -m reflink=1 state.xfs
+          sudo mount -o loop state.xfs /fc
+          trap 'sudo umount /fc' EXIT
+          sudo env FC_BINARY="$PWD/firecracker-v1.17.0-x86_64" FC_KERNEL="$PWD/vmlinux" FC_STATE_ROOT=/fc FC_PUBLISHING_GUEST_ROOTFS="$PWD/guest.ext4" "$PWD/fc.test" -test.run '^TestNativePublishingRecoveryE2E$' -test.count=3 -test.v -test.timeout=5m | tee runs.log
+          test "$(grep -c -- '--- PASS: TestNativePublishingRecoveryE2E' runs.log)" -eq 3
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [lint, unit, race]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 91db63773b094a527c43452026576b05cc40884a
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - if: matrix.check == 'lint'
+        run: make lint
+      - if: matrix.check != 'lint'
+        run: make test SCOPE=${{ matrix.check }}
