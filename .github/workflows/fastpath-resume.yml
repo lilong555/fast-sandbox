@@ -1,0 +1,557 @@
+name: FastPath local resume after a Kubernetes container crash
+on:
+  push:
+    branches: [validation/kvm-fastpath-resume-20261212]
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 37bff1b47468dfdc29e9654bd68203d640e2d4bf
+          persist-credentials: false
+      - name: Check KVM and TUN
+        run: |
+          git rev-parse HEAD
+          ls -l /dev/kvm /dev/net/tun
+          sudo python3 - <<'PY'
+          import fcntl, os
+          with open('/dev/kvm','rb+', buffering=0) as kvm:
+              assert fcntl.ioctl(kvm,0xae00,0) == 12
+              os.close(fcntl.ioctl(kvm,0xae01,0))
+          PY
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Fetch and verify Firecracker and guest kernel
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y xfsprogs e2fsprogs iproute2 iptables iputils-ping
+          curl -fLsS --retry 3 -o fc.tgz https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz
+          curl -fLsS --retry 3 -o vmlinux https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260722-38359b8055fc-0/x86_64/vmlinux-6.1.176
+          echo '06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558  fc.tgz' | sha256sum -c -
+          echo '4780aa12733e82b478c161c5e14119232a555e2212f634ebb41e2090522c074e  vmlinux' | sha256sum -c -
+          tar xzf fc.tgz --strip-components=1 release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64
+      - name: Run the Fastlet manager across container lifetimes
+        run: |
+          cat > internal/runtime/firecracker/native_publishing_e2e_test.go <<'GO'
+          //go:build linux && firecracker
+
+          package firecracker
+
+          import (
+              "net/http/httptest"
+              "google.golang.org/grpc"
+              "google.golang.org/grpc/credentials/insecure"
+              "k8s.io/apimachinery/pkg/api/resource"
+              metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+              kscheme "k8s.io/apimachinery/pkg/runtime"
+              "k8s.io/apimachinery/pkg/types"
+              "sigs.k8s.io/controller-runtime/pkg/client/fake"
+              fastpathv2 "fast-sandbox/api/proto/v2"
+              "fast-sandbox/internal/controlplane/fastpath"
+              orchestration "fast-sandbox/internal/controlplane/orchestrator"
+              "fast-sandbox/internal/controlplane/placement"
+              fastletserver "fast-sandbox/internal/fastlet/server"
+              "context"
+              "crypto/rand"
+              "encoding/hex"
+              "encoding/json"
+              "io"
+              "syscall"
+              "fmt"
+              "net"
+              "net/http"
+              "os"
+              "path/filepath"
+              "strings"
+              "testing"
+              "time"
+
+              "github.com/stretchr/testify/require"
+
+              apiv1alpha2 "fast-sandbox/api/v1alpha2"
+              "fast-sandbox/internal/artifacts"
+              fastletsandbox "fast-sandbox/internal/fastlet/sandbox"
+              fastletapi "fast-sandbox/internal/protocol/fastlet"
+              "fast-sandbox/internal/registryconfig"
+              agentpull "fast-sandbox/internal/runtime/firecracker/agent"
+              agentserver "fast-sandbox/internal/runtime/firecracker/agent/server"
+              agentstate "fast-sandbox/internal/runtime/firecracker/agent/state"
+          )
+
+          // Cold fixture preparation can leave the host busy while Firecracker binds
+          // its socket. Wait for listen, so this test isolates publication recovery.
+          func waitPublishingAPISocket(ctx context.Context, socket string, timeout time.Duration) error {
+              ctx, cancel := context.WithTimeout(ctx, timeout)
+              defer cancel()
+              ticker := time.NewTicker(5 * time.Millisecond)
+              defer ticker.Stop()
+              for {
+                  connection, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
+                  if err == nil {
+                      return connection.Close()
+                  }
+                  select {
+                  case <-ctx.Done():
+                      return ctx.Err()
+                  case <-ticker.C:
+                  }
+              }
+          }
+
+
+          const stateRoot = "/fc/runtime"
+          const socket = "/fc/node-agent.sock"
+          const witnessFile = "/fc/witness.json"
+
+          type crashEvidence struct {
+              PodUID string
+              Guest map[string]string
+              Inode uint64
+              Status fastletapi.SnapshotStatus
+          }
+
+          func flagged(path string) bool {
+              _, err := os.Stat(path)
+              return err == nil
+          }
+
+          // Hold the first large PUT after the client has streamed a prefix to MinIO.
+          type throttledBody struct {
+              io.ReadCloser
+              ctx context.Context
+              sent int
+              phase string
+          }
+
+          func (b *throttledBody) Read(buf []byte) (int, error) {
+              if b.sent >= 1024*1024 && !flagged("/fc/release") {
+                  if err := os.WriteFile("/fc/blocked-"+b.phase, []byte(fmt.Sprint(b.sent)), 0644); err != nil {return 0,err}
+                  fmt.Println("paused in-flight MinIO PUT", b.phase, b.sent)
+                  for !flagged("/fc/release") {
+                      select {
+                      case <-b.ctx.Done():
+                          fmt.Println("canceled MinIO PUT", b.phase)
+                          _ = os.WriteFile("/fc/canceled-"+b.phase, nil, 0644)
+                          return 0, b.ctx.Err()
+                      case <-time.After(25*time.Millisecond):
+                      }
+                  }
+              }
+              n,err := b.ReadCloser.Read(buf)
+              b.sent += n
+              return n,err
+          }
+
+          type gateTransport struct{}
+          func (gateTransport) RoundTrip(req *http.Request) (*http.Response,error) {
+              phase := "before"
+              if flagged(witnessFile) {phase="after"}
+              if req.Method == http.MethodGet {
+                  if err:=os.WriteFile("/fc/get-"+phase, nil, 0644);err!=nil {return nil,err}
+              }
+              if req.Method == http.MethodPut && req.ContentLength > 2*1024*1024 {
+                  req = req.Clone(req.Context())
+                  req.Body = &throttledBody{ReadCloser:req.Body, ctx:req.Context(),phase:phase}
+              }
+              return http.DefaultTransport.RoundTrip(req)
+          }
+
+          func minioClient(t *testing.T) *agentpull.Client {
+              user,password := os.Getenv("AWS_ACCESS_KEY_ID"),os.Getenv("AWS_SECRET_ACCESS_KEY")
+              pull,err:=agentpull.NewClient("s3://publishing/objects", registryconfig.Credential{
+                  Host:"publishing",Username:user,Password:password,WriteUsername:user,WritePassword:password,
+              },agentpull.WithEndpoint("http://127.0.0.1:19000"),agentpull.WithHTTPClient(&http.Client{Transport:gateTransport{}}))
+              require.NoError(t,err)
+              return pull
+          }
+
+          func TestHostAgent(t *testing.T) {
+              journal,err:=agentstate.New("/fc/journal")
+              require.NoError(t,err)
+              defer journal.Close()
+              server:=agentserver.New(agentserver.NewService(minioClient(t),journal,stateRoot),socket)
+              require.NoError(t,server.Serve(t.Context()))
+          }
+
+          func loadWitness(t *testing.T) crashEvidence {
+              var record crashEvidence
+              data,err:=os.ReadFile(witnessFile)
+              require.NoError(t,err)
+              require.NoError(t,json.Unmarshal(data,&record))
+              return record
+          }
+
+          func TestNativePublishingRecoveryE2E(t *testing.T) {
+              ctx,cancel:=context.WithTimeout(t.Context(),3*time.Minute)
+              defer cancel()
+              t.Setenv("FC_ROOTFS", "/data/guest.ext4")
+              t.Setenv("FC_IMAGE_REF", "e2e:native-publishing-guest")
+              t.Setenv("FAST_SANDBOX_OCI_ENABLED", "false")
+              t.Setenv("FC_STATE_ROOT", stateRoot)
+              t.Setenv("FC_AGENT_SOCKET", socket)
+              t.Setenv("FC_BINARY", "/data/firecracker")
+              t.Setenv("FC_KERNEL", "/data/vmlinux")
+              require.NotEmpty(t,os.Getenv("POD_UID"))
+              restarting:=flagged(witnessFile)
+              t.Logf("Kubernetes Pod UID %s recovering=%v",os.Getenv("POD_UID"),restarting)
+              canary:=filepath.Join(stateRoot,imageCacheDir,strings.Repeat("f",64))
+              if restarting {
+                  require.NoDirExists(t,canary)
+                  require.NoError(t,os.MkdirAll(canary,0750))
+                  require.NoError(t,os.WriteFile(filepath.Join(canary,rootfsImageName),[]byte("evict me"),0640))
+                  require.Eventually(t,func()bool{return flagged("/fc/canceled-before")},10*time.Second,25*time.Millisecond)
+              }
+              env:=newE2EEnvironment(t,2,false,func(cfg *BackendConfig){
+                  cfg.WaitSocket=waitPublishingAPISocket
+                  if restarting {cfg.ImageCacheLimitBytes=1; cfg.ImageGCInterval=time.Second}
+              })
+              defer env.teardown()
+              backend:=env.backend.Backend
+          cfg := fastletsandbox.SandboxManagerConfig{Capacity: 2, RecoverOnStart: restarting, FastletPodUID: env.podUID, RuntimeName: apiv1alpha2.RuntimeFirecracker}
+              manager, err := fastletsandbox.NewSandboxManagerWithBackend(backend, env.backend.Probe, cfg)
+              require.NoError(t, err)
+              defer func() { _ = manager.Close() }()
+              spec := env.spec(1)
+              spec.Identity.RouteGeneration = 1
+              env.created[0] = spec.Identity
+              request := &fastletapi.CreateSandboxRequest{RequestID: "publishing-source", Identity: spec.Identity, Sandbox: spec.Desired, SpecGeneration: 1}
+              snapshot := &fastletapi.CreateSnapshotRequest{RequestID: "publishing-checkpoint", Identity: fastletapi.SnapshotIdentity{
+                  SnapshotUID: "publishing-checkpoint", Name: "publishing-checkpoint", Namespace: "e2e", Sandbox: spec.Identity,
+              }, Snapshot: fastletapi.SnapshotSpec{Kind: fastletapi.SnapshotKindCheckpoint, Mode: fastletapi.SnapshotModeFull}}
+              client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}}
+              defer client.CloseIdleConnections()
+              readGuest := func(address string) map[string]string {
+                  t.Helper()
+                  response, err := client.Get(address)
+                  require.NoError(t, err)
+                  defer response.Body.Close()
+                  require.Equal(t, http.StatusOK, response.StatusCode)
+                  var result map[string]string
+                  require.NoError(t, json.NewDecoder(response.Body).Decode(&result))
+                  return result
+              }
+              if !restarting {
+          _, err = manager.CreateSandbox(ctx, request)
+              require.NoError(t, err)
+              state, err := loadState(filepath.Join(stateRoot, sandboxStateDir, spec.Identity.SandboxUID))
+              require.NoError(t, err)
+              endpoint := "http://" + state.Allocation.Network.IP + ":44772/state"
+              markerBytes := make([]byte, 32)
+              _, err = rand.Read(markerBytes)
+              require.NoError(t, err)
+              marker := hex.EncodeToString(markerBytes)
+              require.Eventually(t, func() bool {
+                  response, err := client.Post(endpoint, "text/plain", strings.NewReader(marker))
+                  if err != nil {
+                      return false
+                  }
+                  defer response.Body.Close()
+                  return response.StatusCode == http.StatusOK
+              }, 15*time.Second, 50*time.Millisecond)
+              before := readGuest(endpoint)
+              require.Equal(t, marker, before["memory"])
+              require.Equal(t, marker, before["disk"])
+              require.NotEmpty(t, before["bootID"])
+
+              accepted, err := manager.CreateSnapshot(ctx, snapshot)
+              require.NoError(t, err)
+              require.Equal(t, fastletapi.SnapshotPhasePublishing, accepted.Snapshot.Phase)
+              require.True(t, accepted.Snapshot.LocalConsumable)
+              result := *accepted.Snapshot
+              require.Eventually(t, func() bool { return flagged("/fc/blocked-before") }, 10*time.Second, 10*time.Millisecond)
+              cache := filepath.Dir(cachedManifestPath(stateRoot, artifacts.CheckpointReference(result.ArtifactDigest)))
+              cacheFile := filepath.Join(cache, rootfsImageName)
+              pinned, err := os.Stat(cacheFile)
+              require.NoError(t, err)
+              publishDir := filepath.Join(stateRoot, snapshotStagingDir, env.podUID, result.SnapshotID)
+              publishJournal := filepath.Join(publishDir, publishTaskFileName)
+              require.FileExists(t, publishJournal)
+              _, err = manager.DeleteSandboxContext(ctx, &fastletapi.DeleteSandboxRequest{Identity: spec.Identity, ReleasePaused: true})
+              require.NoError(t, err)
+              require.Eventually(t, func() bool {
+                  _, err := os.Stat(filepath.Join(stateRoot, sandboxStateDir, spec.Identity.SandboxUID))
+                  return os.IsNotExist(err)
+              }, 15*time.Second, 20*time.Millisecond)
+
+    
+                  evidence:=crashEvidence{PodUID:env.podUID, Guest:before, Inode:pinned.Sys().(*syscall.Stat_t).Ino,Status:result}
+                  payload,err:=json.Marshal(evidence)
+                  require.NoError(t,err)
+                  require.NoError(t,os.WriteFile(witnessFile,payload,0644))
+                  t.Logf("SIGKILL during Publishing, digest %s inode %d",result.ArtifactDigest,evidence.Inode)
+                  require.NoError(t,syscall.Kill(os.Getpid(),syscall.SIGKILL))
+                  t.Fatal("SIGKILL did not terminate test process")
+              }
+              record:=loadWitness(t)
+              require.Equal(t,record.PodUID,env.podUID)
+              result:=record.Status
+              before:=record.Guest
+              publishDir:=filepath.Join(stateRoot,snapshotStagingDir,env.podUID,result.SnapshotID)
+              require.FileExists(t,filepath.Join(publishDir,publishTaskFileName))
+              cacheFile:=filepath.Join(filepath.Dir(cachedManifestPath(stateRoot,artifacts.CheckpointReference(result.ArtifactDigest))),rootfsImageName)
+          require.NoError(t, manager.Recover(ctx))
+              require.Eventually(t, func() bool { _, err := os.Stat(canary); return os.IsNotExist(err) }, 5*time.Second, 10*time.Millisecond)
+              afterGC, err := os.Stat(cacheFile)
+              require.NoError(t, err)
+              require.Equal(t,record.Inode,afterGC.Sys().(*syscall.Stat_t).Ino)
+           t.Logf("GC evicted canary and retained inode %d",record.Inode)
+              recovered, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshot.Identity})
+              require.NoError(t, err)
+              require.Equal(t, fastletapi.SnapshotPhasePublishing, recovered.Snapshot.Phase)
+              require.True(t, recovered.Snapshot.LocalConsumable)
+              require.Equal(t, result.ArtifactDigest, recovered.Snapshot.ArtifactDigest)
+              require.Eventually(t, func() bool { return flagged("/fc/blocked-after") }, 10*time.Second, 10*time.Millisecond)
+
+
+              source := spec.Identity
+              const fastletName = "native-publisher"
+              pool := &apiv1alpha2.SandboxPool{
+                  ObjectMeta: metav1.ObjectMeta{Name:"pool-a",Namespace:source.Namespace},
+                  Spec: apiv1alpha2.SandboxPoolSpec{
+                      Runtime:apiv1alpha2.RuntimeFirecracker,MaxSandboxesPerPod:2,
+                      Capacity:apiv1alpha2.PoolCapacity{PoolMin:1,PoolMax:1},
+                      SandboxResources:apiv1alpha2.NewLegacySandboxResourceProfile(resource.MustParse("1"),resource.MustParse("512Mi"),128),
+                  },
+              }
+              sb := &apiv1alpha2.Sandbox{
+                  ObjectMeta:metav1.ObjectMeta{Name:source.Name,Namespace:source.Namespace,UID:types.UID(source.SandboxUID),Generation:2},
+                  Spec:apiv1alpha2.SandboxSpec{Image:spec.Desired.Image,PoolRef:pool.Name,State:apiv1alpha2.SandboxStatePaused},
+              }
+              sb.Status.Placement.Attempt=source.AssignmentAttempt
+              sb.Status.DataPlane.RouteGeneration=source.RouteGeneration
+              sb.Status.Runtime=apiv1alpha2.RuntimeStatus{
+                  State:apiv1alpha2.RuntimePublishing, Generation:source.InstanceGeneration,
+                  Checkpoint:&apiv1alpha2.CheckpointStatus{
+                      CheckpointID:snapshot.Identity.SnapshotUID,ManifestRef:result.ManifestRef,ArtifactDigest:result.ArtifactDigest,
+                      PublishState:apiv1alpha2.CheckpointPublishStatePublishing, FastletName:fastletName,FastletPodUID:types.UID(env.podUID),
+                      InstanceGeneration:source.InstanceGeneration,RuntimeInstanceID:source.RuntimeInstanceID,AssignmentAttempt:source.AssignmentAttempt,
+                  },
+              }
+              scheme:=kscheme.NewScheme()
+              require.NoError(t,apiv1alpha2.AddToScheme(scheme))
+              store:=fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&apiv1alpha2.Sandbox{}).WithObjects(pool,sb).Build()
+              registry:=placement.NewInMemoryRegistry()
+              api:=httptest.NewServer(fastletserver.NewFastletServer("",manager).Handler())
+              defer api.Close()
+              addr:=api.Listener.Addr().(*net.TCPAddr)
+              fastlet:=fastletapi.NewFastletClient(addr.Port)
+              engine:=&orchestration.Orchestrator{Client:store, Registry:registry, FastletClient:fastlet}
+              params,err:=engine.ResolveRuntime(ctx,sb)
+              require.NoError(t,err)
+              now:=time.Now()
+              info:=placement.FastletInfo{
+                  ID:placement.NewFastletID(sb.Namespace,fastletName),Namespace:sb.Namespace,PoolName:pool.Name,
+                  PodName:fastletName,PodUID:env.podUID,PodIP:addr.IP.String(),NodeName:"recovery-control-plane",
+                  RuntimeName:params.RuntimeName,RuntimeProfileHash:params.RuntimeProfileHash,ResourceProfileHash:params.ResourceProfileHash,
+                  InfraRevision:params.InfraRevision,PodReady:true,PodObservedAt:now,
+              }
+              registry.UpsertPod(info)
+              require.NoError(t,registry.ApplyHeartbeat(info.ID,info.PodUID,&fastletapi.HeartbeatResponse{
+                  FastletStatus:fastletapi.FastletStatus{
+                      FastletPodUID:env.podUID,RuntimeReady:true,InfraReady:true,
+                      RuntimeProfileHash:params.RuntimeProfileHash,ResourceProfileHash:params.ResourceProfileHash,
+                      InfraRevision:params.InfraRevision,Admission:fastletapi.AdmissionStatus{Capacity:2},
+                      Capabilities:[]string{fastletapi.CapabilityPublishingLocalConsume},
+                  },
+                  Sequence:1,Cache:fastletapi.CacheSnapshot{Epoch:"post-crash",Revision:1,Full:true,Complete:true},
+              },now))
+              listener,err:=net.Listen("tcp","127.0.0.1:0")
+              require.NoError(t,err)
+              rpc:=grpc.NewServer()
+              fastpathv2.RegisterFastPathServiceServer(rpc,&fastpath.Server{K8sClient:store,RouteCache:store, Orchestrator:engine})
+              go func(){_ = rpc.Serve(listener)}()
+              defer rpc.Stop()
+              conn,err:=grpc.NewClient(listener.Addr().String(),grpc.WithTransportCredentials(insecure.NewCredentials()))
+              require.NoError(t,err)
+              defer conn.Close()
+              control:=fastpathv2.NewFastPathServiceClient(conn)
+              ref:=&fastpathv2.SandboxReference{
+                  NamespacedName:&fastpathv2.NamespacedName{Name:sb.Name,Namespace:sb.Namespace},
+                  ExpectedUid:string(sb.UID),
+              }
+              resumed,err:=control.ResumeSandbox(ctx,&fastpathv2.ResumeSandboxRequest{
+                  Sandbox:ref,RequestId:"native-resume",ExpectedCheckpointId:snapshot.Identity.SnapshotUID,
+              })
+              require.NoError(t,err)
+              require.True(t,resumed.Sandbox.Ready)
+              require.Nil(t,resumed.Sandbox.Checkpoint)
+              require.Equal(t,fastpathv2.RuntimeState_RUNTIME_STATE_READY,resumed.Sandbox.Runtime.State)
+              require.Eventually(t,func()bool{
+                  return flagged("/fc/canceled-after") && !flagged(publishDir)
+              },15*time.Second,25*time.Millisecond,"old PUT canceled and staging removed")
+              require.NoDirExists(t,publishDir)
+              live,err:=control.GetSandbox(ctx,&fastpathv2.GetSandboxRequest{Sandbox:ref})
+              require.NoError(t,err)
+              require.True(t,live.Sandbox.Ready)
+              require.Nil(t,live.Sandbox.Checkpoint)
+              restored, err := loadState(filepath.Join(stateRoot, sandboxStateDir, source.SandboxUID))
+              require.NoError(t,err)
+              env.created=append(env.created,restored.Config.Identity)
+              require.True(t,restored.Config.Desired.LocalOnly)
+              require.NotNil(t,restored.Config.Desired.Restore)
+              require.Equal(t,result.ArtifactDigest,restored.Config.Desired.Restore.ArtifactDigest)
+              require.Greater(t,restored.Config.Identity.AssignmentAttempt,source.AssignmentAttempt)
+              require.Equal(t,env.podUID,restored.Config.Identity.FastletPodUID)
+              after:=readGuest("http://"+restored.Allocation.Network.IP+":44772/state")
+              require.Equal(t,before,after)
+              require.NoFileExists(t,"/fc/get-after")
+              t.Logf("FastPath gRPC ResumeSandbox and GetSandbox returned Ready. LocalOnly restored RAM/disk/boot ID with zero GETs. Superseded PUT canceled, staging removed. Attempt %d -> %d",source.AssignmentAttempt,restored.Config.Identity.AssignmentAttempt)
+          }
+          GO
+          python3 - <<'PY'
+          from pathlib import Path
+          f=Path('internal/runtime/firecracker/e2e_test.go')
+          src=f.read_text()
+          uid='podUID := "e2e-pod-" + strconv.FormatInt(time.Now().UnixNano(), 16)'
+          assert uid in src
+          f.write_text(src.replace(uid,uid+'\n\tif id := os.Getenv("POD_UID"); id != "" {podUID=id}'))
+          PY
+          gofmt -w internal/runtime/firecracker/native_publishing_e2e_test.go
+          git diff --name-only
+      - name: Build the guest and race-enabled test
+        run: |
+          mkdir -p "$RUNNER_TEMP/guest"/{proc,dev,run,sbin}
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/guest/init" ./internal/runtime/firecracker/testdata/native-publishing-guest
+          ln -s ../init "$RUNNER_TEMP/guest/sbin/init"
+          truncate -s 64M "$RUNNER_TEMP/guest.ext4"
+          mkfs.ext4 -q -F -d "$RUNNER_TEMP/guest" "$RUNNER_TEMP/guest.ext4"
+          go test -c -race -tags firecracker -o "$RUNNER_TEMP/fc.test" ./internal/runtime/firecracker
+      - uses: actions/cache/restore@v4
+        id: minio
+        with:
+          path: ${{ runner.temp }}/bin/minio
+          key: minio-linux-amd64-9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
+      - name: Build the pinned MinIO release
+        if: steps.minio.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir -p store-src bin
+          curl -fsSL --retry 3 https://codeload.github.com/minio/minio/tar.gz/9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a | tar xz -C store-src --strip-components=1
+          cd store-src
+          go build -mod=readonly -o "$RUNNER_TEMP/bin/minio" .
+      - uses: actions/cache/save@v4
+        if: steps.minio.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/bin/minio
+          key: minio-linux-amd64-9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
+      - name: Set up the Kubernetes node, XFS and MinIO
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          sudo mkdir /fc /data
+          truncate -s 8G state.xfs
+          mkfs.xfs -q -m reflink=1 state.xfs
+          sudo mount -o loop state.xfs /fc
+          sudo cp fc.test vmlinux guest.ext4 /data/
+          sudo cp firecracker-v1.17.0-x86_64 /data/firecracker
+          sudo chmod 755 /data/fc.test /data/firecracker
+          curl -fsSL --retry 3 -o kind https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64
+          echo '517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  kind' | sha256sum -c -
+          chmod +x kind
+          docker build --tag fc-tools:local - <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends iproute2 iptables iputils-ping util-linux procps xfsprogs e2fsprogs && rm -rf /var/lib/apt/lists/*
+          DOCKER
+          ./kind create cluster --name recovery --wait 100s --config=- <<'KIND'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+          - role: control-plane
+            extraMounts:
+            - hostPath: /fc
+              containerPath: /fc
+            - hostPath: /data
+              containerPath: /data
+          KIND
+          ./kind load docker-image fc-tools:local --name recovery
+          kubectl get nodes
+          docker exec recovery-control-plane ls -l /dev/kvm /dev/net/tun
+          export AWS_ACCESS_KEY_ID=publishing-test
+          export AWS_SECRET_ACCESS_KEY="$(openssl rand -hex 24)"
+          echo "::add-mask::$AWS_SECRET_ACCESS_KEY"
+          export AWS_DEFAULT_REGION=us-east-1
+          chmod +x bin/minio
+          MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" ./bin/minio server --address 127.0.0.1:19000 --console-address 127.0.0.1:19001 "$RUNNER_TEMP/objects" > minio.log 2>&1 &
+          store_pid=$!
+          trap 'tail -25 minio.log; kill "$store_pid" || true' EXIT
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:19000/minio/health/ready
+          aws --endpoint-url http://127.0.0.1:19000 s3api create-bucket --bucket publishing
+          sudo --preserve-env=AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY /data/fc.test -test.run '^TestHostAgent$' -test.v -test.timeout 9m > agent.log 2>&1 &
+          agent_pid=$!
+          trap 'tail -80 agent.log; tail -25 minio.log; kill "$store_pid" || true; sudo kill "$agent_pid" || true' EXIT
+          for try in {1..30}; do if sudo test -S /fc/node-agent.sock; then break; fi; sleep 1; done
+          sudo test -S /fc/node-agent.sock
+          kubectl apply -f - <<'POD'
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: native-publisher
+          spec:
+            automountServiceAccountToken: false
+            restartPolicy: OnFailure
+            activeDeadlineSeconds: 250
+            containers:
+            - name: fastlet-manager
+              image: fc-tools:local
+              imagePullPolicy: Never
+              securityContext:
+                privileged: true
+              command: ["/bin/sh", "-c"]
+              args:
+              - |
+                set -eu
+                ls -l /dev/kvm /dev/net/tun
+                if [ ! -f /fc/witness.json ]; then
+                  /data/fc.test -test.run '^TestNativePublishingRecoveryE2E$' -test.v -test.timeout 3m > /fc/first.log 2>&1 &
+                  rc=0
+                  wait $! || rc=$?
+                  printf '%s\n' "$rc" > /fc/exit-before
+                  cat /fc/first.log
+                  exit "$rc"
+                fi
+                /data/fc.test -test.run '^TestNativePublishingRecoveryE2E$' -test.v -test.timeout 3m &
+                wait $!
+              env:
+              - name: POD_UID
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.uid
+              volumeMounts:
+              - {name: state, mountPath: /fc}
+              - {name: data, mountPath: /data, readOnly: true}
+            volumes:
+            - name: state
+              hostPath: {path: /fc, type: Directory}
+            - name: data
+              hostPath: {path: /data, type: Directory}
+          POD
+          for try in {1..115}; do
+            kubectl get pod native-publisher -o json > pod.json
+            phase=$(jq -r .status.phase pod.json)
+            restarts=$(jq -r '.status.containerStatuses[0].restartCount // 0' pod.json)
+            if [[ "$phase" == Succeeded || "$phase" == Failed || "$restarts" -gt 1 ]]; then break; fi
+            sleep 2
+          done
+          kubectl describe pod native-publisher
+          jq '.status.containerStatuses[0]' pod.json
+          sudo cat /fc/first.log
+          kubectl logs native-publisher | tee recovery.log
+          jq -e '.status.phase=="Succeeded" and .status.containerStatuses[0].restartCount==1 and .status.containerStatuses[0].state.terminated.exitCode==0' pod.json
+          test "$(sudo cat /fc/exit-before)" = 137
+          grep -q -- '--- PASS: TestNativePublishingRecoveryE2E' recovery.log
+          sudo test -f /fc/canceled-after
+          aws --endpoint-url http://127.0.0.1:19000 s3api list-objects-v2 --bucket publishing | jq -e '[.Contents[]? | select(.Key | contains("manifest"))] | length == 0' 
+          aws --endpoint-url http://127.0.0.1:19000 s3 ls --recursive s3://publishing/
+      - name: Clean up disposable cluster and store
+        if: always()
+        working-directory: ${{ runner.temp }}
+        run: |
+          if [ -x ./kind ]; then ./kind delete cluster --name recovery; fi
+          if mountpoint -q /fc; then sudo umount /fc; fi
