@@ -188,6 +188,7 @@ jobs:
               document, err := artifacts.DecodeVMManifest(manifest)
               require.NoError(t, err)
               for name, expected := range document.Files {
+                  if name == "rootfs.ext4" { name = rootfsImageName }
                   actual, err := artifacts.FileEntry(filepath.Join(filepath.Dir(manifestPath), name), nil)
                   require.NoError(t, err)
                   require.Equal(t, expected, actual)
@@ -452,6 +453,14 @@ jobs:
               - |
                 set -eu
                 ls -l /dev/kvm /dev/net/tun
+                if [ ! -f /fc/witness.json ]; then
+                  /data/fc.test -test.run '^TestNativePublishingRecoveryE2E$' -test.v -test.timeout 3m > /fc/first.log 2>&1 &
+                  rc=0
+                  wait $! || rc=$?
+                  printf '%s\n' "$rc" > /fc/exit-before
+                  cat /fc/first.log
+                  exit "$rc"
+                fi
                 /data/fc.test -test.run '^TestNativePublishingRecoveryE2E$' -test.v -test.timeout 3m &
                 wait $!
               env:
@@ -476,9 +485,11 @@ jobs:
             sleep 2
           done
           kubectl describe pod native-publisher
-          kubectl logs native-publisher --previous || true
+          jq '.status.containerStatuses[0]' pod.json
+          sudo cat /fc/first.log
           kubectl logs native-publisher | tee recovery.log
-          jq -e '.status.phase=="Succeeded" and .status.containerStatuses[0].restartCount==1 and .status.containerStatuses[0].lastState.terminated.exitCode==137' pod.json
+          jq -e '.status.phase=="Succeeded" and .status.containerStatuses[0].restartCount==1 and .status.containerStatuses[0].state.terminated.exitCode==0' pod.json
+          test "$(sudo cat /fc/exit-before)" = 137
           grep -q -- '--- PASS: TestNativePublishingRecoveryE2E' recovery.log
           sudo --preserve-env=AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY /data/fc.test -test.run '^TestVerifyMinIO$' -test.v -test.timeout 3m
           aws --endpoint-url http://127.0.0.1:19000 s3 ls --recursive s3://publishing/
