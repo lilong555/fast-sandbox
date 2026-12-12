@@ -1,0 +1,34 @@
+name: Go code execution validation
+on:
+  push:
+    branches: [validation/sdk-go-3589-20261212]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      matrix:
+        go: ['1.20.14', '1.27.x']
+    defaults:
+      run:
+        working-directory: sdks/sandbox/go
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: lilong555/OpenSandbox
+          ref: 8f690245b2428d84b3458b93239816da9484c868
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - name: Code stream and cancellation
+        run: |
+          git rev-parse HEAD
+          go test -race -count=20 -run '^TestCodeExecutionStreamPreservesErrors$' .
+      - name: Go SDK
+        run: |
+          go test -race -count=1 ./...
+          go vet ./...
