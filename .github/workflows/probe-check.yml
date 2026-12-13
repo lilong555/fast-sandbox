@@ -119,11 +119,12 @@ jobs:
                           idle=[]
                           if not old:
                               for _ in range(16):
-                                  rd,wr=await asyncio.open_connection('127.0.0.1',port)
-                                  wr.write(b"GET /v1/sandboxes HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
-                                  await wr.drain()
-                                  assert b" 401 " in await asyncio.wait_for(rd.readuntil(b"\r\n\r\n"),5)
-                                  idle.append(wr)
+                                  keep = httpx.AsyncClient(base_url=f'http://127.0.0.1:{port}',limits=httpx.Limits(max_keepalive_connections=1,keepalive_expiry=60))
+                                  response=await keep.get('/v1/sandboxes')
+                                  assert response.status_code==401, (response.status_code,response.text)
+                                  idle.append(keep)
+                                  if limit==1:
+                                      await asyncio.sleep(.05)
                               await asyncio.sleep(.2)
                               print("IDLE",len(idle),parser,limit,flush=True)
                           for i in range(0,count,32):
@@ -155,9 +156,8 @@ jobs:
                                       if code==200:
                                           assert ('status' if path=='/health' else 'version') in response.json()
                                           assert len(response.headers.get_list("date"))==1
-                          for w in idle:
-                              w.close()
-                              await w.wait_closed()
+                          for keep in idle:
+                              await keep.aclose()
                           if not old and limit==1:
                               _,aborted=held.pop()
                               aborted.close()
