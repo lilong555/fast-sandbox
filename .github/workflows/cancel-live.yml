@@ -81,6 +81,7 @@ jobs:
                   resources: ["batchsandboxes"]
             validations:
               - expression: "request.namespace != 'deny-delete'"
+                reason: Forbidden
                 message: "Intentional rollback denial in test namespace"
           ---
           apiVersion: admissionregistration.k8s.io/v1
