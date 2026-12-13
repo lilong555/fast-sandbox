@@ -1,0 +1,253 @@
+name: Server cancellation and Kubernetes rollback
+on:
+  push:
+    branches: [validation/k8s-rollback-3546-20261213]
+permissions:
+  contents: read
+jobs:
+  server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: lilong555/OpenSandbox
+          ref: f525248acda735c9d9e395cd2a2865770066442a
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Server regression and coverage
+        working-directory: server
+        run: |
+          git rev-parse HEAD
+          git diff --check HEAD^ HEAD
+          uv sync --frozen --all-groups --python 3.10
+          uv run --no-sync ruff check
+          uv run --no-sync pytest tests/k8s/test_kubernetes_service.py::TestCreateSandboxPvcFailureCleanup -q
+          uv run --no-sync pytest -q --cov=opensandbox_server --cov-fail-under=80 --cov-report=term > "$RUNNER_TEMP/coverage.log" || { tail -200 "$RUNNER_TEMP/coverage.log"; exit 1; }
+          tail -12 "$RUNNER_TEMP/coverage.log"
+  kubernetes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: lilong555/OpenSandbox
+          ref: f525248acda735c9d9e395cd2a2865770066442a
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Create a temporary Kind cluster with the BatchSandbox CRD
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^
+          curl -fsSL --retry 3 -o kind https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64
+          echo '517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  kind' | sha256sum -c -
+          chmod +x kind
+          ./kind create cluster --name cancel-test --wait 2m
+          kubectl get nodes
+          kubectl create -f kubernetes/config/crd/bases/sandbox.opensandbox.io_batchsandboxes.yaml
+          kubectl wait --for=condition=Established crd/batchsandboxes.sandbox.opensandbox.io --timeout=40s
+          kubectl create namespace deny-delete
+          for ns in default deny-delete; do
+            kubectl -n "$ns" create -f - <<'PVC'
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: unrelated
+          spec:
+            accessModes: [ReadWriteOnce]
+            resources:
+              requests:
+                storage: 16Mi
+          PVC
+          done
+          kubectl create -f - <<'POLICY'
+          apiVersion: admissionregistration.k8s.io/v1
+          kind: ValidatingAdmissionPolicy
+          metadata:
+            name: test-rollback
+          spec:
+            failurePolicy: Fail
+            matchConstraints:
+              resourceRules:
+                - apiGroups: ["sandbox.opensandbox.io"]
+                  apiVersions: ["v1alpha1"]
+                  operations: ["DELETE"]
+                  resources: ["batchsandboxes"]
+            validations:
+              - expression: "request.namespace != 'deny-delete'"
+                message: "Intentional rollback denial in test namespace"
+          ---
+          apiVersion: admissionregistration.k8s.io/v1
+          kind: ValidatingAdmissionPolicyBinding
+          metadata:
+            name: test-rollback
+          spec:
+            policyName: test-rollback
+            validationActions: [Deny]
+          POLICY
+      - name: Cancel while delaying the PVC or workload write or its response
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/live_cancel.py" <<'PY'
+          import asyncio
+          import contextlib
+          import os
+          import sys
+          import threading
+          import time
+          from pathlib import Path
+          from unittest.mock import patch
+
+          import anyio
+          from kubernetes.client import ApiException
+          from opensandbox_server.api.schema import CreateSandboxRequest, ImageSpec, PVC, ResourceLimits, Volume
+          from opensandbox_server.config import AppConfig, KubernetesRuntimeConfig, RuntimeConfig, ServerConfig
+          from opensandbox_server.services.k8s.kubernetes_service import KubernetesSandboxService
+
+          baseline = sys.argv[1] == "baseline"
+
+          async def scenario(stage, mode, deny=False):
+              ns = "deny-delete" if deny else "default"
+              svc = KubernetesSandboxService(AppConfig(
+                  server=ServerConfig(api_key="test"),
+                  runtime=RuntimeConfig(type="kubernetes", execd_image="opensandbox/execd:test"),
+                  kubernetes=KubernetesRuntimeConfig(
+                      kubeconfig_path=str(Path.home()/".kube/config"), namespace=ns,
+                      workload_provider="batchsandbox", informer_watch_timeout_seconds=2),
+              ))
+              api = svc.k8s_client
+              name = f"{sys.argv[1]}-{stage}-{mode}"
+              claim = f"data-{name}"
+              request = CreateSandboxRequest(
+                  image=ImageSpec(uri="python:3.11"), entrypoint=["sleep","60"], timeout=None,
+                  resourceLimits=ResourceLimits(root={"cpu":"1","memory":"1Gi"}),
+                  volumes=[Volume(name="data",mountPath="/data",
+                      pvc=PVC(claimName=claim,createIfNotExists=True,deleteOnSandboxTermination=True))])
+              entered = asyncio.Event()
+              released = threading.Event()
+              committed = threading.Event()
+              loop = asyncio.get_running_loop()
+              events = []
+              def hold():
+                  loop.call_soon_threadsafe(entered.set)
+                  assert released.wait(timeout=18)
+              def instrument(op):
+                  method=getattr(api,op)
+                  def invoke(*args,**kwargs):
+                      if op == 'create_pvc' and stage=='pvc' or op=='create_custom_object' and stage=='before':
+                          hold()
+                      try:
+                          result = method(*args,**kwargs)
+                      except ApiException as exc:
+                          events.append(f"{op}:{exc.status}")
+                          raise
+                      events.append(op)
+                      if op=='create_custom_object' and stage=='after':
+                          hold()
+                      if op==('create_pvc' if stage=='pvc' else 'create_custom_object'):
+                          committed.set()
+                      return result
+                  return invoke
+              def objects():
+                  obj=api.get_custom_object('sandbox.opensandbox.io','v1alpha1',ns,'batchsandboxes',name,use_cache=False)
+                  pvc=api.get_pvc(ns,claim)
+                  return obj,pvc
+              def exists():
+                  obj,pvc=objects()
+                  return (obj is not None,pvc is not None)
+              try:
+                  with contextlib.ExitStack() as changes:
+                      changes.enter_context(patch.object(svc,'generate_sandbox_id',return_value=name))
+                      for op in ('create_pvc','create_custom_object','delete_custom_object','delete_pvc'):
+                          changes.enter_context(patch.object(api,op,side_effect=instrument(op)))
+                      async def cancel_task(task,cancel):
+                          try:
+                              await asyncio.wait_for(entered.wait(),10)
+                              cancel()
+                              with anyio.CancelScope(shield=True):
+                                  await asyncio.sleep(0.18)
+                                  if not baseline:
+                                      assert not task.done()
+                                      assert exists()==(stage=='after',stage!='pvc')
+                                      assert not any(e.startswith('delete') for e in events)
+                          finally:
+                              released.set()
+                      if mode=='asyncio':
+                          task=asyncio.create_task(svc.create_sandbox(request))
+                          await cancel_task(task,task.cancel)
+                          try:
+                              await asyncio.wait_for(task,15)
+                          except asyncio.CancelledError:
+                              pass
+                          else:
+                              raise AssertionError("cancellation lost")
+                      else:
+                          async with anyio.create_task_group() as group:
+                              async def create():
+                                  await svc.create_sandbox(request)
+                              pending=loop.create_future()
+                              async def run():
+                                  pending.set_result(asyncio.current_task())
+                                  await create()
+                              group.start_soon(run)
+                              task=await pending
+                              await cancel_task(task,group.cancel_scope.cancel)
+                      assert await asyncio.to_thread(committed.wait,6), events
+                      expected = (stage!='pvc',stage=='pvc') if baseline else (deny,deny)
+                      end=time.monotonic()+12
+                      while exists()!=expected and time.monotonic()<end:
+                          await asyncio.sleep(.2)
+                      print(name,ns,events,'BatchSandbox / PVC present',exists(),flush=True)
+                      assert exists()==expected,(events,expected,exists())
+                      if deny:
+                          assert 'delete_custom_object:403' in events
+                          assert 'delete_pvc' not in events
+                      elif not baseline:
+                          expected_events=['create_pvc']
+                          if stage!='pvc':
+                              expected_events+=['create_custom_object','delete_custom_object']
+                          assert events==expected_events+['delete_pvc'],events
+                      if baseline or deny:
+                          obj,pvc=objects()
+                          if obj is not None:
+                              assert not obj["spec"].get('expireTime')
+                              assert not obj["metadata"].get('deletionTimestamp')
+                          if pvc is not None:
+                              assert not pvc.metadata.deletion_timestamp
+                      assert api.get_pvc(ns,'unrelated') is not None
+              finally:
+                  released.set()
+                  api.stop_informers()
+
+          async def main():
+              if baseline:
+                  for stage in ("pvc","before","after"):
+                      await scenario(stage,'asyncio')
+              else:
+                  for mode in ('asyncio','anyio'):
+                      for stage in ("pvc","before","after"):
+                          await scenario(stage,mode)
+                      await scenario("after",mode,True)
+
+          asyncio.run(main())
+
+          PY
+          mkdir "$RUNNER_TEMP/main"
+          git archive HEAD^ server | tar -x -C "$RUNNER_TEMP/main"
+          cd server
+          uv sync --frozen --python 3.10 --all-groups
+          PYTHONPATH="$RUNNER_TEMP/main/server" .venv/bin/python "$RUNNER_TEMP/live_cancel.py" baseline
+          PYTHONPATH="$PWD" .venv/bin/python "$RUNNER_TEMP/live_cancel.py" patched
+          git diff --exit-code
+      - name: Inspect remaining objects
+        if: always()
+        run: kubectl get batchsandboxes,pvc -A
+      - name: Drop disposable cluster
+        if: always()
+        run: ./kind delete cluster --name cancel-test
