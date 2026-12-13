@@ -1,0 +1,143 @@
+name: Fast Sandbox connection refresh on Linux
+on:
+  push:
+    branches: [validation/opensandbox-refresh-3645-profile-20261213]
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: components/egress
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: opensandbox-group/OpenSandbox
+          ref: af3c00676cca78c68453a40e26d65320e68d58d2
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.11'
+          cache-dependency-path: components/egress/go.sum
+      - name: Prepare kernel regression
+        run: |
+          git rev-parse HEAD
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y nftables iproute2 util-linux
+          nft --version
+          uname -r
+          cat > pkg/fastsandboxnft/scale_linux_test.go <<'GO'
+          package fastsandboxnft
+
+          import (
+              "context"
+              "fmt"
+              "net/netip"
+              "os"
+              "os/exec"
+              "strings"
+              "testing"
+              "time"
+
+              "github.com/alibaba/opensandbox/egress/pkg/nftables"
+              "github.com/alibaba/opensandbox/egress/pkg/nftnetlink"
+              "github.com/alibaba/opensandbox/egress/pkg/policy"
+              "github.com/alibaba/opensandbox/egress/pkg/subject"
+              "github.com/stretchr/testify/require"
+          )
+
+          func TestRefreshCostsOnKernel(t *testing.T) {
+              if os.Getenv("TICK_PRIVATE_NS") != "1" {t.Skip("needs a private network namespace")}
+              ctx:=context.Background()
+              pol,err:=policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"example.com"}]}`)
+              require.NoError(t,err)
+              for _,n:=range []int{32,128,512,988} {
+                  t.Run(fmt.Sprint(n),func(t *testing.T){
+                      a:=NewApplier(nil)
+                      require.NoError(t,a.ApplyReset(ctx))
+                      var fixture strings.Builder
+                      var first subject.Subject
+                      target:=netip.MustParseAddr("192.0.2.1")
+                      for i:=0;i<n;i++ {
+                          uid:=fmt.Sprintf("8f7b4321-31ce-4534-8102-%012d",i)
+                          s:=subject.FromSandboxUID(uid)
+                          if i==0 {first=s}
+                          ip:=fmt.Sprintf("10.0.%d.%d",i/250,i%250+2)
+                          require.NoError(t,a.ApplyDenyFirst(ctx,s,testSlot(uid,ip)))
+                          require.NoError(t,a.ApplyPolicy(ctx,s,pol))
+                          require.NoError(t,a.AddResolvedIPs(ctx,s,"example.com",[]nftables.ResolvedIP{{Addr:target,TTL:time.Minute}}))
+                          fmt.Fprintf(&fixture,"ipv4 2 tcp 6 431999 ESTABLISHED src=%s dst=%s sport=41235 dport=443 packets=1 bytes=60 src=%s dst=%s sport=443 dport=41235 [ASSURED] mark=0 zone=0 use=2\n",ip,target,target,ip)
+                      }
+                      raw:=[]byte(fixture.String())
+                      for round:=0;round<3;round++ {
+                          var parseCost,applyCost,worst time.Duration
+                          var batches,cli,renewed int
+                          var applyErr error
+                          a.conntrack=func(context.Context)([]conntrackEntry,error){
+                              start:=time.Now()
+                              entries:=parseConntrackTCPEntries(raw)
+                              parseCost=time.Since(start)
+                              return entries,nil
+                          }
+                          startDNS:=make(chan struct{})
+                          dnsResult:=make(chan error,1)
+                          dnsWait:=make(chan time.Duration,1)
+                          observerDone:=make(chan struct{})
+                          go func(){
+                              defer close(observerDone)
+                              <-startDNS
+                              start:=time.Now()
+                              dctx,cancel:=context.WithTimeout(ctx,5*time.Second)
+                              defer cancel()
+                              dnsResult<-a.AddResolvedIPs(dctx,first,"example.com",[]nftables.ResolvedIP{{Addr:netip.MustParseAddr("192.0.2.99"),TTL:time.Minute}})
+                              dnsWait<-time.Since(start)
+                          }()
+                          direct:=nftnetlink.NewRunner(func(ctx context.Context,script string)([]byte,error){
+                              cli++
+                              return cliRunner(ctx,script)
+                          })
+                          a.run=func(ctx context.Context,script string)([]byte,error){
+                              if strings.Contains(script,"192.0.2.99") {return DefaultRunner(ctx,script)}
+                              if batches==0 {close(startDNS)}
+                              batches++
+                              renewed+=strings.Count(script,"timeout 360s")
+                              start:=time.Now()
+                              out,err:=direct(ctx,script)
+                              elapsed:=time.Since(start)
+                              applyCost+=elapsed
+                              worst=max(worst,elapsed)
+                              if err!=nil {applyErr=err}
+                              return out,err
+                          }
+                          start:=time.Now()
+                          a.refreshTick(ctx)
+                          total:=time.Since(start)
+                          if batches==0 {close(startDNS)}
+                          <-observerDone
+                          dnsErr:=<-dnsResult
+                          wait:=<-dnsWait
+                          t.Logf("PROFILE n=%d round=%d parse=%v apply=%v total=%v longest_batch=%v concurrent_dns=%v dns_error=%v calls=%d fallback=%d refreshed=%d",n,round,parseCost,applyCost,total,worst,wait,dnsErr,batches,cli,renewed)
+                          require.NoError(t,applyErr)
+                          require.Equal(t,n,renewed)
+                          if os.Getenv("PATCHED")=="1" {
+                              require.NoError(t,dnsErr)
+                              require.Zero(t,cli)
+                          }
+                      }
+                      out,err:=exec.Command("nft","-j","list","table","inet",TableName).CombinedOutput()
+                      require.NoError(t,err)
+                      count:=strings.Count(string(out),target.String())
+                      t.Logf("kernel table contains %d of %d expected dynamic IPs",count,n)
+                      require.Equal(t,n,count)
+                  })
+              }
+          }
+
+          GO
+          gofmt -w pkg/fastsandboxnft/scale_linux_test.go
+      - name: Exercise the main branch in an isolated network namespace
+        run: |
+          go test -c -o "$RUNNER_TEMP/main.test" ./pkg/fastsandboxnft
+          sudo unshare -n env TICK_PRIVATE_NS=1 "$RUNNER_TEMP/main.test" -test.v -test.run '^TestRefreshCostsOnKernel$' -test.timeout 9m
