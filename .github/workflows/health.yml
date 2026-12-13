@@ -1,0 +1,211 @@
+name: OpenSandbox server probe admission
+on:
+  push:
+    branches: [validation/opensandbox-refresh-3645-probes-20261213]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: lilong555/OpenSandbox
+          ref: d5447913844f4105c044b2135da3a4c4ae253b5f
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Server regression, lint and coverage
+        working-directory: server
+        run: |
+          git rev-parse HEAD HEAD^
+          git diff --check HEAD^ HEAD
+          uv sync --frozen --all-groups --python 3.10
+          uv run --no-sync ruff check
+          uv run --no-sync pytest -q tests/test_concurrency.py tests/test_config.py -k 'concurren or uvicorn'
+          uv run --no-sync pyright opensandbox_server/middleware/concurrency.py tests/test_concurrency.py
+          uv run --no-sync pytest -q --cov=opensandbox_server --cov-fail-under=80 --cov-report=term > "$RUNNER_TEMP/suite.log" || { tail -150 "$RUNNER_TEMP/suite.log"; exit 1; }
+          tail -12 "$RUNNER_TEMP/suite.log"
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        http: [h11, httptools]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: lilong555/OpenSandbox
+          ref: d5447913844f4105c044b2135da3a4c4ae253b5f
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Exercise the CLI with active streams on main and the patch
+        working-directory: server
+        run: |
+          set -euo pipefail
+          ulimit -Sn 8192
+          git rev-parse HEAD HEAD^
+          mkdir -p "$RUNNER_TEMP/baseline"
+          git archive HEAD^ . | tar -x -C "$RUNNER_TEMP/baseline"
+          uv sync --frozen --all-groups --python 3.10
+          cat > "$RUNNER_TEMP/probes.py" <<'PY'
+          import asyncio
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          from pathlib import Path
+
+          import httpx
+
+          runtime = """
+          import asyncio
+          from pathlib import Path
+          from starlette.responses import StreamingResponse
+          from opensandbox_server.main import app
+          from opensandbox_server import cli
+          import opensandbox_server
+
+          print('server package', opensandbox_server.__file__,flush=True)
+
+          @app.get('/test-stream')
+          async def stream():
+              async def content():
+                  yield b'open'
+                  while not Path('release').exists():
+                      await asyncio.sleep(.2)
+                  yield b'done'
+              return StreamingResponse(content())
+
+          cli.main()
+          """
+
+          async def experiment(parser,limit,old):
+              source=Path.cwd().resolve()
+              with tempfile.TemporaryDirectory() as folder:
+                  working=Path(folder)
+                  conf=working/'server.toml'
+                  conf.write_text(f'''[server]
+          host = "127.0.0.1"
+          port = 18890
+          api_key = "test"
+          http = "{parser}"
+          {"" if limit==1024 else f"limit_concurrency = {limit}"}
+          [log]
+          level = "WARNING"
+          [runtime]
+          type = "docker"
+          execd_image = "opensandbox/execd:test"
+          [store]
+          type = "sqlite"
+          path = "{folder}/sandbox.db"
+          [ingress]
+          mode = "direct"
+          ''')
+                  env={**os.environ,"PYTHONPATH":str(source),"SANDBOX_CONFIG_PATH":str(conf)}
+                  with (working/'server.log').open('w') as log:
+                      proc=subprocess.Popen([sys.executable,'-c',runtime,'--config',str(conf)],env=env,cwd=working,stdout=log,stderr=log)
+                  port=18890
+                  count=(limit-1 if old else limit) if limit else 12
+                  held=[]
+                  async def open_stream():
+                      reader,writer=await asyncio.open_connection('127.0.0.1',port)
+                      writer.write(b"GET /test-stream HTTP/1.1\r\nHost: localhost\r\nOpen-Sandbox-API-Key: test\r\nConnection: close\r\n\r\n")
+                      await writer.drain()
+                      headers=await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'),8)
+                      assert b' 200 ' in headers,headers
+                      await asyncio.wait_for(reader.readuntil(b'open'),8)
+                      held.append((reader,writer))
+                  try:
+                      async with httpx.AsyncClient(base_url=f'http://127.0.0.1:{port}',limits=httpx.Limits(max_keepalive_connections=0),timeout=4) as client:
+                          for _ in range(125):
+                              if proc.poll() is not None:
+                                  raise RuntimeError("server exited at startup")
+                              try:
+                                  if (await client.get('/health')).status_code==200:
+                                      break
+                              except httpx.TransportError:
+                                  pass
+                              await asyncio.sleep(.2)
+                          else:
+                              raise AssertionError("server not healthy")
+                          await asyncio.sleep(.1)
+                          for i in range(0,count,32):
+                              await asyncio.gather(*(open_stream() for _ in range(min(count-i,32))))
+                          assert len(held)==count
+                          expected=503 if old else 200
+                          started=time.monotonic()
+                          results=[]
+                          for at in ([0,10,20] if limit==1024 else [0]):
+                              await asyncio.sleep(max(0,started+at-time.monotonic()))
+                              for path in ('/health','/version','/v1/sandboxes'):
+                                  t=time.monotonic()
+                                  response=await client.get(path)
+                                  latency=round(1000*(time.monotonic()-t),2)
+                                  code=response.status_code
+                                  print('PROBE',parser,limit,'main' if old else 'patched',len(held),at,path,code,latency,'ms',flush=True)
+                                  results.append(code)
+                                  if path=='/v1/sandboxes':
+                                      assert code==(503 if limit else 401)
+                                      if limit:
+                                          assert response.text=='Service Unavailable'
+                                          assert response.headers['connection']=='close'
+                                  else:
+                                      assert code==expected
+                                      if code==200:
+                                          assert ('status' if path=='/health' else 'version') in response.json()
+                                          assert len(response.headers.get_list("date"))==1
+                          (working/'release').touch()
+                          async def drain(reader,writer):
+                              tail=await asyncio.wait_for(reader.read(),15)
+                              assert b'done' in tail,tail
+                              writer.close()
+                              await writer.wait_closed()
+                          await asyncio.gather(*(drain(*pair) for pair in held))
+                          await asyncio.sleep(.15)
+                          assert (await client.get('/health')).status_code==200
+                          assert (await client.get('/v1/sandboxes')).status_code==401
+                          print('DRAINED',len(held),parser,limit,flush=True)
+                  except BaseException:
+                      print((working/'server.log').read_text()[-2400:])
+                      raise
+                  finally:
+                      (working/'release').touch()
+                      proc.terminate()
+                      try:
+                          proc.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          proc.kill()
+                          proc.wait()
+                  with (working/'server.log').open() as f:
+                      for line in f:
+                          if 'server package' in line:
+                              print(line.strip())
+                              assert str(source) in line
+
+          async def main():
+              parser=sys.argv[1]
+              old=sys.argv[2]=='main'
+              await experiment(parser,1024,old)
+              if not old:
+                  await experiment(parser,1,False)
+                  await experiment(parser,0,False)
+
+          asyncio.run(main())
+
+          PY
+          interpreter="$PWD/.venv/bin/python"
+          patch_dir="$PWD"
+          cd "$RUNNER_TEMP/baseline"
+          "$interpreter" "$RUNNER_TEMP/probes.py" ${{ matrix.http }} main
+          cd "$patch_dir"
+          "$interpreter" "$RUNNER_TEMP/probes.py" ${{ matrix.http }} patched
