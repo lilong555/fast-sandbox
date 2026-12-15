@@ -1,0 +1,159 @@
+name: WarmPool rechecks during finalizer cleanup
+on:
+  push:
+    branches: [validation/warmpool-2646-1215]
+permissions:
+  contents: read
+jobs:
+  cleanup:
+    if: github.repository == 'lilong555/fast-sandbox'
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [original, patch]
+    runs-on: ubuntu-latest
+    timeout-minutes: 19
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: lilong555/agent-sandbox
+          ref: 4626f2cbff2c7742d9091a043abfe82c1dbc33b0
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache-dependency-path: go.sum
+      - name: Check orphan and template regressions
+        if: matrix.variant == 'patch'
+        run: |
+          git rev-parse HEAD
+          git diff --check HEAD^ HEAD
+          go test -race -count=3 ./extensions/controllers -run '^TestReconcilePool_(MissingTemplate|OrphanTerminatingCountsAgainstTarget)$'
+          go test -race -count=1 ./extensions/controllers
+      - name: Build controller with a recheck counter
+        run: |
+          if [ "${{ matrix.variant }}" = original ]; then
+            git checkout --detach HEAD^
+          fi
+          git rev-parse HEAD
+          sed -i '/return ctrl.Result{RequeueAfter: requeueAfter}, nil/i fmt.Printf("POOLCHECK %s %s %d\\n", warmPool.Name, requeueAfter, time.Now().UnixMilli())' extensions/controllers/sandboxwarmpool_controller.go
+          git diff
+          go build -o /tmp/manager ./cmd/agent-sandbox-controller
+      - name: Start kind
+        run: |
+          curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+          echo '517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind' | sha256sum -c -
+          chmod +x /tmp/kind
+          /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+          kubectl create -f k8s/crds/
+          kubectl wait --for=condition=Established --timeout=50s crd --all
+          sleep 40 # Allow garbage collector discovery of the new CRDs before orphan deletion.
+          docker exec kind-control-plane crictl images
+          pause=$(docker exec kind-control-plane crictl images | awk '$1 ~ /\/pause$/ && $2 != "<none>" {print $1 ":" $2;exit}')
+          test -n "$pause"
+          echo "PAUSE=$pause" >> "$GITHUB_ENV"
+      - name: Restore labeled template and release cleanup finalizer
+        env:
+          EXPECT: ${{ matrix.variant }}
+        run: |
+          /tmp/manager --leader-elect=false --extensions=true >/tmp/controller.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          python3 -u - <<'PY'
+          import json, os, subprocess, time
+          def kubectl(*args, obj=None):
+              p = subprocess.run(['kubectl', *args], capture_output=True, text=True,
+                                 input=json.dumps(obj) if obj else None, timeout=40)
+              if p.returncode:
+                  raise RuntimeError((args,p.stderr))
+              return p.stdout
+          def get(*args):
+              return json.loads(kubectl("get", *args, "-ojson"))
+          def wait(f, what, seconds=80):
+              deadline = time.monotonic()+seconds
+              while not f():
+                  if time.monotonic()>deadline:
+                      raise RuntimeError("timeout waiting for "+what)
+                  time.sleep(0.6)
+          def create(kind, name, **spec):
+              return json.loads(kubectl("create","-f","-","-ojson",obj={
+                  "apiVersion":"extensions.agents.x-k8s.io/v1beta1", "kind":kind,
+                  "metadata":{"name":name}, "spec":spec}))
+          def template(name, version):
+              create("SandboxTemplate",name,podTemplate={"spec":{"containers":[{
+                  "name":"runtime","image":os.environ["PAUSE"],"imagePullPolicy":"IfNotPresent",
+                  "env":[{"name":"RUNTIME_VERSION","value":version}]}]}})
+          def pool(name,ref):
+              return create("SandboxWarmPool",name,replicas=1,sandboxTemplateRef={"name":ref})["metadata"]["uid"]
+          def ready(name):
+              status=get("sandboxwarmpool",name).get("status",{})
+              return status.get("readyReplicas")==1
+          def owned(uid):
+              return [s for s in get("sandboxes")["items"] if any(o["uid"]==uid and o.get("controller") for o in s["metadata"].get("ownerReferences",[]))]
+          def runtime(s):
+              return s["spec"]["podTemplate"]["spec"]["containers"][0]["env"][0]["value"]
+          def candidate(label,held):
+              name="pool-"+label
+              ref="release-"+label
+              template(ref,"old")
+              original=pool(name,ref)
+              wait(lambda:ready(name),"initial ready")
+              initial=owned(original)[0]
+              sb=initial["metadata"]["name"]
+              saved=get("sandboxtemplate",ref)
+              assert saved["metadata"]["labels"]
+              kubectl("delete","sandboxwarmpool",name,"--cascade=orphan","--wait=true","--timeout=30s")
+              wait(lambda: not get("sandbox",sb)["metadata"].get("ownerReferences"), "orphan release")
+              if held:
+                  assert not get("sandbox",sb)["metadata"].get("finalizers")
+                  kubectl("patch","sandbox",sb,"--type=merge","-p",json.dumps({"metadata":{"finalizers":["test.agents.x-k8s.io/drain"]}}))
+              kubectl("delete","sandboxtemplate",ref)
+              current=pool(name,ref)
+              wait(lambda: get("sandboxwarmpool",name).get("status",{}).get("observedGeneration")==1, "new pool observed")
+              time.sleep(1)
+              assert not owned(current)
+              saved["spec"]["podTemplate"]["spec"]["containers"][0]["env"][0]["value"]="new"
+              item={"apiVersion":saved["apiVersion"],"kind":saved["kind"],"metadata":{"name":ref,"labels":saved["metadata"]["labels"]},"spec":saved["spec"]}
+              start=time.monotonic()
+              kubectl("create","-f","-",obj=item)
+              if held:
+                  wait(lambda: get("sandbox",sb)["metadata"].get("deletionTimestamp"),"deleting orphan")
+                  def observations():
+                      return [x.strip() for x in open("/tmp/controller.log") if x.startswith("POOLCHECK "+name+" ")]
+                  before = len(observations())
+                  time.sleep(26)
+                  assert not owned(current)
+                  observed = observations()[before:]
+                  print("DRAIN", label, "26s samples", len(observed), observed)
+                  if os.environ["EXPECT"] == "patch":
+                      assert 2 <= len(observed) <= 5 and any(" 10s " in x for x in observed)
+                  else:
+                      assert len(observed) >= 10 and any(" 2s " in x for x in observed)
+                  kubectl("patch","sandbox",sb,"--type=merge","-p",json.dumps({"metadata":{"finalizers":[]}}))
+                  start=time.monotonic()
+              return name,current,sb,start
+          cases=[candidate("delayed",True),candidate("restore",False)]
+          until=max(t for _,_,_,t in cases)+25
+          first={}
+          while time.monotonic()<until:
+              for name,uid,sb,t in cases:
+                  if name in first:
+                      continue
+                  if ready(name):
+                      first[name]=round(time.monotonic()-t,1)
+                      assert len(owned(uid))==1 and runtime(owned(uid)[0])=="new"
+              if len(first)==2:
+                  break
+              time.sleep(1)
+          for name,uid,sb,t in cases:
+              print("RECHECK",name,"time_s",round(time.monotonic()-t,1),"ready_by_s",first.get(name),"owned",len(owned(uid)))
+          assert len(first)==2
+          print([x.strip() for x in open("/tmp/controller.log") if x.startswith("POOLCHECK ")])
+          PY
+      - name: Diagnostics
+        if: failure()
+        run: |
+          tail -80 /tmp/controller.log || true
+          kubectl get sandboxwarmpools,sandboxes,sandboxclaims,pods -owide || true
+          kubectl get events --sort-by=.metadata.creationTimestamp | tail -40 || true
