@@ -1,0 +1,37 @@
+name: Go code execution stream validation
+on:
+  push:
+    branches: [validation/opensandbox-3589-1215]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ['1.20.14', '1.27.4']
+    defaults:
+      run:
+        working-directory: sdks/sandbox/go
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: lilong555/OpenSandbox
+          ref: 8b65c1608e0ff47aa711a9c746d97066c57793b9
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - name: Code stream and cancellation
+        run: |
+          git rev-parse HEAD
+          go version
+          go test -race -count=20 -run '^TestCodeExecutionStream' .
+      - name: Go SDK
+        run: |
+          go test -race -count=1 ./...
+          go vet ./...
