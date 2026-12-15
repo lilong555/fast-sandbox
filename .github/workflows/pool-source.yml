@@ -1,0 +1,36 @@
+name: BatchSandbox pool ownership and detach
+on:
+  push:
+    branches: [validation/opensandbox-3542-1215]
+permissions:
+  contents: read
+jobs:
+  test:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    defaults:
+      run:
+        working-directory: kubernetes
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: lilong555/OpenSandbox
+        ref: e2446c3fdd405127b3f44f0efe68b73f26d9dc34
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: '1.26.x'
+        cache-dependency-path: kubernetes/go.sum
+    - name: Kubernetes suite
+      run: |
+        git rev-parse HEAD
+        go version
+        make test ENVTEST_K8S_VERSION=1.36.2
+        git diff --exit-code -- internal
+    - name: Kubernetes 1.22.4 edit and detach
+      run: |
+        make setup-envtest ENVTEST_K8S_VERSION=1.22.4
+        KUBEBUILDER_ASSETS=$(bin/setup-envtest use 1.22.4 --bin-dir "$PWD/bin" -p path)
+        export KUBEBUILDER_ASSETS
+        go test ./internal/controller/ -count=1 -v -run '^(TestControllers|TestSyncSandboxAllocation_StalePoolChangeDoesNotUpdateStore|TestListPodsChecksControllerUIDWhenKeepingSourcePool|TestUnavailablePoolWaitsForAllocatedPodDeletion|TestPoolReconcileDoesNotCleanUpRecreatedPool)$' -ginkgo.focus='keeps the original allocation after a poolRef edit|should GC allocation when a pooled BatchSandbox detaches from its pool' -ginkgo.fail-on-empty
