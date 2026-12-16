@@ -1,0 +1,117 @@
+name: WarmPool readiness during OnReplenish traffic
+on:
+  push:
+    branches: [validation/warmpool-observation-1216]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        controller: [stock, traced]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: kubernetes-sigs/agent-sandbox
+          ref: ebff9e3bba31a0bb852d61c11d5f1b552f11cdc1
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache-dependency-path: source/go.sum
+      - name: Build the controller and the test workload
+        working-directory: source
+        run: |
+          git rev-parse HEAD
+          if [[ '${{ matrix.controller }}' == traced ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          path = Path('extensions/controllers/sandboxwarmpool_controller.go')
+          source = path.read_text()
+          anchor = 'if isSandboxReady(&activeSandboxes[i]) {'
+          assert source.count(anchor) == 1
+          trace = r'''
+          sb := &activeSandboxes[i]
+          if tmplErr == nil && sb.DeletionTimestamp.IsZero() && metav1.IsControlledBy(sb, warmPool) && sb.Labels[sandboxv1beta1.SandboxTemplateHashLabel] == currentSandboxBlueprintHash {
+            c := meta.FindStatusCondition(sb.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+            if c != nil && c.ObservedGeneration == sb.Generation {
+              fmt.Printf("SAMPLE %d %s %s %s %s %d %s %d %s\n", time.Now().UnixNano(), warmPool.Namespace, warmPool.Name, warmPool.UID, template.UID, template.Generation, sb.UID, sb.Generation, sb.ResourceVersion)
+            }
+          }
+          '''
+          path.write_text(source.replace(anchor, anchor + trace))
+          PY
+            gofmt -w extensions/controllers/sandboxwarmpool_controller.go
+            git diff --check
+            git diff
+          else
+            git diff --exit-code
+          fi
+          go build -o /tmp/manager ./cmd/agent-sandbox-controller
+          mkdir /tmp/runtime
+          cat > /tmp/runtime/main.go <<'GO'
+          package main
+
+          import (
+              "log"
+              "net/http"
+              "os"
+              "time"
+          )
+
+          func main() {
+              delay, err := time.ParseDuration(os.Getenv("STARTUP"))
+              if err != nil {
+                  log.Fatal(err)
+              }
+              time.Sleep(delay)
+              log.Fatal(http.ListenAndServe(":8080", nil))
+          }
+          GO
+          CGO_ENABLED=0 go build -o /tmp/runtime/server /tmp/runtime/main.go
+          docker build -t local/ready-probe:1 /tmp/runtime -f - <<'DOCKER'
+          FROM scratch
+          COPY server /server
+          USER 10001
+          ENTRYPOINT ["/server"]
+          DOCKER
+      - name: Start Kubernetes and install CRDs
+        run: |
+          curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+          echo '517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind' | sha256sum -c -
+          chmod +x /tmp/kind
+          /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+          kubectl create -f source/k8s/crds/
+          kubectl wait --for=condition=Established --timeout=50s crd --all
+          /tmp/kind load docker-image local/ready-probe:1
+      - name: Observe ownership, readiness, replacement and recovery
+        env:
+          CONTROLLER: ${{ matrix.controller }}
+        run: |
+          mkdir evidence
+          kubectl proxy --port=8099 >/tmp/proxy.log 2>&1 &
+          proxy=$!
+          /tmp/manager --leader-elect=false --extensions=true >/tmp/controller.log 2>&1 &
+          controller=$!
+          trap 'kill "$controller" "$proxy" || true' EXIT
+          curl --retry 6 --retry-connrefused -fsS http://127.0.0.1:8099/version
+          python3 -u .github/validation/observe.py
+      - if: failure()
+        run: |
+          kubectl get sandboxwarmpools,sandboxes,sandboxclaims,pods -A -owide || true
+          kubectl get events -A --sort-by=.metadata.creationTimestamp | tail -40 || true
+          tail -45 /tmp/controller.log || true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: observations-${{ matrix.controller }}
+          path: evidence/
+          if-no-files-found: ignore
