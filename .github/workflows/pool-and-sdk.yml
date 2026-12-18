@@ -1,0 +1,115 @@
+name: OpenSandbox pool allocation and Go stream checks
+on:
+  push:
+    branches: [validation/os-maintenance-3542-3589-1218]
+permissions:
+  contents: read
+jobs:
+  kubernetes:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    defaults:
+      run:
+        working-directory: kubernetes
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: lilong555/OpenSandbox
+        ref: 35809497a3f8d0848c79006fdc0e13aa85e3503d
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: '1.26.x'
+        cache-dependency-path: kubernetes/go.sum
+    - name: Kubernetes suite
+      run: |
+        git rev-parse HEAD
+        go version
+        make test ENVTEST_K8S_VERSION=1.36.2
+        git diff --exit-code -- internal
+    - name: Check allocation metrics after a poolRef edit
+      run: |
+        python3 - <<'PY'
+        from pathlib import Path
+        p = Path('internal/controller/metrics_test.go')
+        text = p.read_text()
+        anchor = 'recordAllocatorScheduleDuration(ctx, pool, 5*time.Millisecond, nil)'
+        assert text.count(anchor) == 1
+        test = 'sandbox.Spec.PoolRef = "pool-2"\n\tsandbox.Annotations = map[string]string{annoAllocStatusKey: `{"pods":["held"],"poolRef":"pool-1","generation":1}`}\n\t'
+        p.write_text(text.replace(anchor, test + anchor))
+        PY
+        git diff -- internal/controller/metrics_test.go
+        go test ./internal/controller/ -count=1 -v -run '^TestAllocatorMetricsEmission$'
+  legacy:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    defaults:
+      run:
+        working-directory: kubernetes
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: lilong555/OpenSandbox
+        ref: 35809497a3f8d0848c79006fdc0e13aa85e3503d
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: '1.26.x'
+        cache-dependency-path: kubernetes/go.sum
+    - name: Kubernetes 1.22.4 edit and detach
+      shell: bash
+      run: |
+        git rev-parse HEAD
+        go version
+        export KUBEBUILDER_ASSETS="$RUNNER_TEMP/k8s-1.22.4"
+        mkdir -p "$KUBEBUILDER_ASSETS"
+        (
+          cd "$KUBEBUILDER_ASSETS"
+          for bin in kube-apiserver kubectl; do
+            curl --retry 4 -fsSL "https://dl.k8s.io/release/v1.22.4/bin/linux/amd64/$bin" -o "$bin"
+          done
+          curl --retry 4 -fsSL https://storage.googleapis.com/etcd/v3.5.1/etcd-v3.5.1-linux-amd64.tar.gz -o etcd.tar.gz
+          sha256sum -c <<'EOF'
+        10542449e25d369d5e02e1c3f1390a38fb1e765a7cc86eacf41b9bcfebdacd60  kube-apiserver
+        21f24aa723002353eba1cc2668d0be22651f9063f444fd01626dce2b6e1c568c  kubectl
+        728a14914217ce60de2e1299fc1a2c2c5564e7ffd0d9dadf3f5073103ab619b4  etcd.tar.gz
+        EOF
+          tar -xzf etcd.tar.gz --strip-components=1 etcd-v3.5.1-linux-amd64/etcd
+          chmod +x kube-apiserver kubectl etcd
+          ./kube-apiserver --version
+        )
+        go test ./internal/controller/ -count=1 -v -run '^(TestControllers|TestSyncSandboxAllocation_StalePoolChangeDoesNotUpdateStore|TestListPodsChecksControllerUIDWhenKeepingSourcePool|TestUnavailablePoolWaitsForAllocatedPodDeletion|TestPoolReconcileDoesNotCleanUpRecreatedPool)$' -ginkgo.focus='keeps the original allocation after a poolRef edit|should GC allocation when a pooled BatchSandbox detaches from its pool' -ginkgo.v | tee "$RUNNER_TEMP/focused.log"
+        grep -Fq "keeps the original allocation after a poolRef edit" "$RUNNER_TEMP/focused.log"
+        grep -Fq "should GC allocation when a pooled BatchSandbox detaches from its pool" "$RUNNER_TEMP/focused.log"
+  sdk:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ['1.20.14', '1.27.4']
+    defaults:
+      run:
+        working-directory: sdks/sandbox/go
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: opensandbox-group/OpenSandbox
+          ref: dbba2c8c6439e5ed1d026a189d7c50d8e626711b
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - name: Code stream and cancellation
+        run: |
+          git rev-parse HEAD
+          go version
+          go test -race -count=20 -run '^TestCodeExecutionStream' .
+      - name: Go SDK
+        run: |
+          go test -race -count=1 ./...
+          go vet ./...
