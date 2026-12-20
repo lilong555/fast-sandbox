@@ -1,0 +1,70 @@
+name: Source pool recovery with an edited poolRef
+'on':
+  push:
+    branches:
+    - validation/pool-recovery-3542-3931-1220
+permissions:
+  contents: read
+jobs:
+  recovery:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 2774e08e37bee2bbbecefd8dbc8e2facc165a713
+        persist-credentials: false
+        fetch-depth: 2
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Combine the source-pool index with per-pool recovery
+      shell: bash
+      run: |
+        git log -1 --format='%H %P'
+        test "$(git rev-parse HEAD^2)" = '35809497a3f8d0848c79006fdc0e13aa85e3503d'
+        git fetch --no-tags --depth=4 https://github.com/opensandbox-group/OpenSandbox.git b1cecab26780e11957cec9c20e6ff1c86a6671d8
+        test "$(git rev-parse FETCH_HEAD~2)" = '491bd14773ab55a7b7113e92659eb66363515d43'
+        allocator=kubernetes/internal/controller/allocator.go
+        git diff --binary 491bd14773ab55a7b7113e92659eb66363515d43 b1cecab26780e11957cec9c20e6ff1c86a6671d8 -- kubernetes | git apply --3way --exclude="$allocator"
+        git show 491bd14773ab55a7b7113e92659eb66363515d43:$allocator > "$RUNNER_TEMP/base.go"
+        git show b1cecab26780e11957cec9c20e6ff1c86a6671d8:$allocator > "$RUNNER_TEMP/recovery.go"
+        git merge-file -p --theirs "$allocator" "$RUNNER_TEMP/base.go" "$RUNNER_TEMP/recovery.go" > "$RUNNER_TEMP/combined.go"
+        sed '/"fmt"/a "slices"' "$RUNNER_TEMP/combined.go" > "$allocator"
+        gofmt -w "$allocator"
+        git diff --stat HEAD
+        git diff --check HEAD
+        grep -n -E 'RecoverPool|sbx.Spec.PoolRef != poolName|EffectivePoolRef|slices.Contains' "$allocator"
+        grep -F 'utils.EffectivePoolRef' kubernetes/internal/utils/fieldindex/register.go
+        cd kubernetes
+        make setup-envtest ENVTEST_K8S_VERSION=1.36.2
+        echo "KUBEBUILDER_ASSETS=$(bin/setup-envtest use 1.36.2 --bin-dir $PWD/bin -p path)" >> "$GITHUB_ENV"
+    - name: Check recovery after a poolRef edit using the raw spec filter
+      shell: bash
+      run: |
+        cd kubernetes
+        if go test ./internal/controller -count=1 -v -run '^TestControllers$' -ginkgo.focus='keeps the original allocation after a poolRef edit' -ginkgo.no-color > "$RUNNER_TEMP/before.log" 2>&1; then
+            tail -50 "$RUNNER_TEMP/before.log"
+            exit 1
+        fi
+        tail -38 "$RUNNER_TEMP/before.log"
+        grep -F 'keeps the original allocation after a poolRef edit' "$RUNNER_TEMP/before.log"
+        grep -F 'pool_controller_test.go:' "$RUNNER_TEMP/before.log"
+        grep -Ei 'to have .*key|HaveKeyWithValue|to have key|to have a value for|pool-ref-edit-' "$RUNNER_TEMP/before.log"
+    - name: Use the same source pool for the index and recovery filter
+      shell: bash
+      run: |
+        cd kubernetes
+        allocator=internal/controller/allocator.go
+        cp "$allocator" "$RUNNER_TEMP/raw.go"
+        sed -i 's/sbx.Namespace != ns || sbx.Spec.PoolRef != poolName/sbx.Namespace != ns || utils.EffectivePoolRef(sbx) != poolName/' "$allocator"
+        grep -F 'utils.EffectivePoolRef(sbx) != poolName' "$allocator"
+        diff -u "$RUNNER_TEMP/raw.go" "$allocator" || test "$?" = 1
+        go test ./internal/controller -count=1 -v -run '^Test(InMemoryAllocationStore_Recover.*|DefaultAllocator_PoolRecoveryIsolationAndRetry|CapacityMetricsSkipsPoolWithRecoveryFailure|Controllers|PoolReconcileDoesNotCleanUpRecreatedPool|UnavailablePoolWaitsForAllocatedPodDeletion)$' -ginkgo.focus='keeps the original allocation after a poolRef edit|should GC allocation when a pooled BatchSandbox detaches from its pool' -ginkgo.no-color -ginkgo.v | tee "$RUNNER_TEMP/after.log"
+        grep -F '2 Passed' "$RUNNER_TEMP/after.log"
+        grep -F -- '--- PASS: TestDefaultAllocator_PoolRecoveryIsolationAndRetry' "$RUNNER_TEMP/after.log"
+        grep -F -- '--- PASS: TestCapacityMetricsSkipsPoolWithRecoveryFailure' "$RUNNER_TEMP/after.log"
+      if: success() || failure()
