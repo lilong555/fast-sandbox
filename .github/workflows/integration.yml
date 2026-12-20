@@ -1,0 +1,274 @@
+name: Sandbox PR integration checks
+'on':
+  push:
+    branches:
+    - validation/sandbox-integration-1220
+permissions:
+  contents: read
+jobs:
+  streams:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        go:
+        - 1.20.14
+        - 1.27.4
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 8b65c1608e0ff47aa711a9c746d97066c57793b9
+        persist-credentials: false
+        fetch-depth: 3
+    - uses: actions/setup-go@v6
+      with:
+        go-version: ${{ matrix.go }}
+        cache: false
+    - name: Check the proposed change on the PR branch
+      shell: bash
+      run: |
+        git log -1 --format='%H %P'
+        go version
+        git diff HEAD~2 HEAD -- sdks/sandbox/go > "$RUNNER_TEMP/3589.patch"
+        cd sdks/sandbox/go
+        test "$(git hash-object sandbox_exec.go)" = '05949f8b096e925966fbefa9ba89c511cfe73773'
+        sed -i 's/isIncompleteExecutionStream/isIncompleteCommandStream/g' sandbox_exec.go
+        test "$(git hash-object sandbox_exec.go)" = '9c187b75f2b217eba18cc3a8e76852dc087f057a'
+        git diff --check
+        test -z "$(gofmt -l sandbox_exec.go)"
+        go test -race -count=20 -run '^TestCodeExecutionStream' .
+        go test -race -count=1 ./...
+        go vet ./...
+    - name: Reproduce the build failure with 3891 on current main
+      shell: bash
+      run: |
+        origin=https://github.com/opensandbox-group/OpenSandbox.git
+        git fetch --no-tags --depth=8 "$origin" c86f34cd557319cd5c5eaae4bbdfc75a66c48921 a5c969ee3cb34fa7fd73dcccbf47d48ef3e6594a 0dbc8bf02ca29327d628ef0f53f133dca5013b9d
+        git restore -- sdks/sandbox/go/sandbox_exec.go
+        git checkout --detach c86f34cd557319cd5c5eaae4bbdfc75a66c48921
+        git apply --index "$RUNNER_TEMP/3589.patch"
+        git diff 629e5917964e44b67d8a8f4e8b6a5a0b367b65f6 a5c969ee3cb34fa7fd73dcccbf47d48ef3e6594a -- sdks/sandbox/go | git apply --3way
+        cd sdks/sandbox/go
+        if go test -race -run '^TestIsolationSessionRunRequiresTerminalEvent$' . > "$RUNNER_TEMP/negative.log" 2>&1; then exit 1; fi
+        grep -F 'undefined: isIncompleteCommandStream' "$RUNNER_TEMP/negative.log"
+    - name: Run all three Go changes on current main
+      shell: bash
+      run: |
+        sed -i 's/isIncompleteExecutionStream/isIncompleteCommandStream/g' sdks/sandbox/go/sandbox_exec.go
+        git add sdks/sandbox/go/sandbox_exec.go
+        test "$(git hash-object sdks/sandbox/go/sandbox_exec.go)" = '9c187b75f2b217eba18cc3a8e76852dc087f057a'
+        git diff dea4660d407012a512510874dd4d65f7fa4cf40f 0dbc8bf02ca29327d628ef0f53f133dca5013b9d -- sdks/sandbox/go | git apply --3way
+        git diff --cached --check
+        git diff --cached --stat
+        test "$(git hash-object sdks/sandbox/go/sandbox_exec.go)" = '8371bfa8750086d7b65ac4b02d5b4825b1c76b20'
+        cd sdks/sandbox/go
+        go test -race -count=3 -v -run '^Test(CodeExecutionStream.*|IsolationSessionRunRequiresTerminalEvent|SandboxRunCommandRequiresTerminalEvent)$' . | tee "$RUNNER_TEMP/combined.log"
+        test "$(grep -c '^--- PASS:' "$RUNNER_TEMP/combined.log")" = 15
+        go test -race -count=1 ./...
+        go vet ./...
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/fast-sandbox
+        ref: d9154b2e36a8ba4222a4f4f9be988df033d281fb
+        persist-credentials: false
+        fetch-depth: 128
+    - name: Check KVM and TUN
+      run: |
+        test "$(git rev-parse HEAD)" = 'd9154b2e36a8ba4222a4f4f9be988df033d281fb'
+        git fetch --depth=128 --no-tags https://github.com/opensandbox-group/fast-sandbox.git ed30287ecba3d32779f3bcade133f66e537bc83d
+        test "$(git rev-parse FETCH_HEAD)" = 'ed30287ecba3d32779f3bcade133f66e537bc83d'
+        git -c user.name=Validation -c user.email=validation@example.invalid merge --no-ff --no-commit FETCH_HEAD
+        git diff --cached --check
+        git diff --cached --stat
+        test "$(git diff --cached --name-only | wc -l)" = 3
+        git write-tree
+        ls -l /dev/kvm /dev/net/tun
+        sudo python3 - <<'PY'
+        import fcntl, os
+        with open('/dev/kvm','rb+', buffering=0) as kvm:
+            assert fcntl.ioctl(kvm,0xae00,0) == 12
+            os.close(fcntl.ioctl(kvm,0xae01,0))
+        PY
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache-dependency-path: go.sum
+    - name: Fetch and verify Firecracker and guest kernel
+      working-directory: ${{ runner.temp }}
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y xfsprogs e2fsprogs iproute2 iptables iputils-ping
+        curl -fLsS --retry 3 -o fc.tgz https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz
+        curl -fLsS --retry 3 -o vmlinux https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260722-38359b8055fc-0/x86_64/vmlinux-6.1.176
+        echo '06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558  fc.tgz' | sha256sum -c -
+        echo '4780aa12733e82b478c161c5e14119232a555e2212f634ebb41e2090522c074e  vmlinux' | sha256sum -c -
+        tar xzf fc.tgz --strip-components=1 release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64
+    - name: Build the guest and race-enabled test
+      run: |
+        mkdir -p "$RUNNER_TEMP/guest"/{proc,dev,run,sbin}
+        CGO_ENABLED=0 go build -o "$RUNNER_TEMP/guest/init" ./internal/runtime/firecracker/testdata/native-publishing-guest
+        ln -s ../init "$RUNNER_TEMP/guest/sbin/init"
+        truncate -s 64M "$RUNNER_TEMP/guest.ext4"
+        mkfs.ext4 -q -F -d "$RUNNER_TEMP/guest" "$RUNNER_TEMP/guest.ext4"
+        go test -c -race -tags firecracker -o "$RUNNER_TEMP/fc.test" ./internal/runtime/firecracker
+    - name: Run the recovery scenario three times
+      working-directory: ${{ runner.temp }}
+      run: |
+        set -eo pipefail
+        sudo mkdir /fc
+        truncate -s 8G state.xfs
+        mkfs.xfs -q -m reflink=1 state.xfs
+        sudo mount -o loop state.xfs /fc
+        trap 'sudo umount /fc' EXIT
+        sudo env FC_BINARY="$PWD/firecracker-v1.17.0-x86_64" FC_KERNEL="$PWD/vmlinux" FC_STATE_ROOT=/fc FC_PUBLISHING_GUEST_ROOTFS="$PWD/guest.ext4" "$PWD/fc.test" -test.run '^TestNativePublishingRecoveryE2E$' -test.count=3 -test.v -test.timeout=5m | tee "$RUNNER_TEMP/recovery.log"
+        test "$(grep -c '^--- PASS: TestNativePublishingRecoveryE2E' "$RUNNER_TEMP/recovery.log")" = 3
+        test "$(grep -c 'recovered native publishing digest=' "$RUNNER_TEMP/recovery.log")" = 3
+        test -z "$(sudo find /fc -name 'publishing-*' -print -quit)"
+    - name: Firecracker packages
+      run: go test -tags firecracker -race -count=1 -p 1 -parallel 1 ./internal/runtime/firecracker/...
+    - name: Vet the runtime and the guest fixture
+      run: go vet -tags firecracker ./internal/runtime/firecracker/... ./internal/runtime/firecracker/testdata/native-publishing-guest
+    if: github.repository == 'lilong555/fast-sandbox'
+  volumes:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '6'
+      RUSTUP_TOOLCHAIN: 1.96.1
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: superradcompany/microsandbox
+        ref: 1c2af8d60db8356166fa611c19495171449f26b4
+        persist-credentials: false
+        fetch-depth: 2
+    - name: Check volume start and modification source
+      shell: bash
+      run: |
+        git log -1 --format='%H %P'
+        test "$(git rev-parse HEAD^1)" = '0d33a45a4f2aaea690da2aeef0d5b8a81317dbd0'
+        test "$(git rev-parse HEAD^2)" = 'a2b8d99f93faecb27eae1dd06392b41013e73972'
+        git diff --check HEAD^1 HEAD
+    - name: Toolchain
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y libcap-ng-dev protobuf-compiler
+        rustup toolchain install 1.96.1 --profile minimal --component clippy,rustfmt
+        git rev-parse HEAD
+        cargo fmt --all -- --check
+    - name: Named volume lifecycle
+      run: |
+        export TMPDIR="$RUNNER_TEMP/long-directory-for-testing-unix-socket-paths-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        mkdir -p "$TMPDIR"
+        cargo test --locked -p microsandbox --no-default-features --features local,net --lib -- context::local::sandbox::start_tests:: --nocapture
+    - name: Local SDK suite
+      run: cargo test --locked -p microsandbox --no-default-features --features local,net --lib -- --test-threads=4
+    - name: SDK lint
+      if: success() || failure()
+      run: cargo clippy --locked -p microsandbox --no-default-features --features local,net,cloud --lib --tests -- -D warnings
+  kubernetes:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    defaults:
+      run:
+        working-directory: kubernetes
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 2774e08e37bee2bbbecefd8dbc8e2facc165a713
+        persist-credentials: false
+        fetch-depth: 2
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Kubernetes suite
+      run: |
+        git log -1 --format='%H %P'
+        test "$(git rev-parse HEAD^2)" = '35809497a3f8d0848c79006fdc0e13aa85e3503d'
+        git rev-parse HEAD
+        go version
+        make test ENVTEST_K8S_VERSION=1.36.2
+        git diff --exit-code -- internal
+    - name: Check allocation metrics after a poolRef edit
+      run: |
+        python3 - <<'PY'
+        from pathlib import Path
+        p = Path('internal/controller/metrics_test.go')
+        text = p.read_text()
+        anchor = 'recordAllocatorScheduleDuration(ctx, pool, 5*time.Millisecond, nil)'
+        assert text.count(anchor) == 1
+        test = 'sandbox.Spec.PoolRef = "pool-2"\n\tsandbox.Annotations = map[string]string{annoAllocStatusKey: `{"pods":["held"],"poolRef":"pool-1","generation":1}`}\n\t'
+        p.write_text(text.replace(anchor, test + anchor))
+        PY
+        git diff -- internal/controller/metrics_test.go
+        go test ./internal/controller/ -count=1 -v -run '^TestAllocatorMetricsEmission$'
+  lifecycle:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: agent-substrate/substrate
+        ref: aeb9d87f9a6420987d8db2d799ef8c4c10d5d4d3
+        persist-credentials: false
+        fetch-depth: 2
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache: false
+    - name: Check SuspendActor retries against PostgreSQL
+      shell: bash
+      run: |
+        git log -1 --format='%H %P'
+        test "$(git rev-parse HEAD^1)" = '6a1ae7c539e9280124dd001422422a39f1132a7a'
+        test "$(git rev-parse HEAD^2)" = '1a49be7037903c5725d1a9810f506782bbf2e9ea'
+        go test -count=3 -race -shuffle=on -v ./cmd/ateapi/internal/controlapi -run '^Test(SuspendActor.*|ResumeActor_AteletWireRequest|ValidateAssignedWorker_RuntimeFallback)$' | tee "$RUNNER_TEMP/retry.log"
+        test "$(grep -c 'PASS: TestSuspendActor_RetryAfterTemplateRecreation/' "$RUNNER_TEMP/retry.log")" = 9
+    - name: Include 3737 from the same main revision
+      shell: bash
+      run: |
+        git fetch --no-tags --depth=2 https://github.com/agent-substrate/substrate.git e7d3696f274d72faaa2203c2ef375a889ef48739
+        test "$(git rev-parse FETCH_HEAD^1)" = '6a1ae7c539e9280124dd001422422a39f1132a7a'
+        test "$(git rev-parse FETCH_HEAD^2)" = '61ba89c64cec68268c4997a19448b161d32f2cb9'
+        git diff --binary FETCH_HEAD^1 FETCH_HEAD | git apply --index
+        git diff --cached --check
+    - name: Include 3734 from the same main revision
+      shell: bash
+      run: |
+        git fetch --no-tags --depth=2 https://github.com/agent-substrate/substrate.git 69866e89d7f7ac7d7f3ee4368422029ed2a94f4a
+        test "$(git rev-parse FETCH_HEAD^1)" = '6a1ae7c539e9280124dd001422422a39f1132a7a'
+        test "$(git rev-parse FETCH_HEAD^2)" = '5a2276ba4972468d03baeb9a08e1c498907fa80e'
+        git diff --binary FETCH_HEAD^1 FETCH_HEAD | git apply --index
+        git diff --cached --check
+    - name: Include 3736 from the same main revision
+      shell: bash
+      run: |
+        git fetch --no-tags --depth=2 https://github.com/agent-substrate/substrate.git ded5f0c4b001f9888e68a3a6919c6f190998a1e1
+        test "$(git rev-parse FETCH_HEAD^1)" = '6a1ae7c539e9280124dd001422422a39f1132a7a'
+        test "$(git rev-parse FETCH_HEAD^2)" = '0a49376ac4fa8c868e946bf321118b8d2eff8216'
+        git diff --binary FETCH_HEAD^1 FETCH_HEAD | git apply --index
+        git diff --cached --check
+    - name: Exercise lifecycle, crash reporting and lease regressions together
+      shell: bash
+      run: |
+        git diff --stat HEAD^1
+        git write-tree
+        go test -race -count=1 -shuffle=on -v -timeout 16m ./cmd/ateapi/internal/{controlapi,store/atepg,functionaltest} -run '^Test(SuspendActor.*|DeleteActorTemplate.*|AcquireLease.*|ReportActorCrashed.*|ReconcileOne_Golden.*|ReconcileAssignments_.*)$' | tee "$RUNNER_TEMP/combined.log"
+        for name in SuspendActor_RetryAfterTemplateRecreation DeleteActorTemplatePreservesUnrelatedResources AcquireLease_AfterLockWait ReportActorCrashed_AfterRecovery; do
+          grep -F -- "--- PASS: Test$name (" "$RUNNER_TEMP/combined.log"
+        done
