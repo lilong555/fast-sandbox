@@ -64,6 +64,8 @@ section(
     """
 template_up() {
     kind load docker-image "$IMG_BUILDER" --name "$KIND_CLUSTER"
+    "$W/venv/bin/python" "$CASE_DIR/run.py" build
+    kubectl describe node | sed -n '/Non-terminated Pods:/,/Events:/p' | tail -35
 """,
 )
 rep('wait_for "fastlet pods Ready (poolMin=$POOL_MIN)" 300', 'wait_for "fastlet pods Ready (poolMin=$POOL_MIN)" 90')

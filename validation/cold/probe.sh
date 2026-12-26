@@ -35,9 +35,10 @@ trap cleanup EXIT
 [[ -s "$KUBECONFIG" ]] || exit 1
 kubectl get sandboxpool -o custom-columns=NAME:.metadata.name,MAX:.spec.maxSandboxesPerPod
 kubectl --namespace opensandbox-dataplane wait --for=condition=Ready pod -l app=sandbox-fastlet --timeout=30s
-sudo find /var/lib/fast-sandbox -maxdepth 3 -type d | head -50
+sudo find /var/lib/fast-sandbox -maxdepth 3 -type d | sed -n "1,50p"
 if [[ ! -e "$W/built" ]]; then
   [[ ! -s "$W/template-id" ]] || exit 1
   "$W/venv/bin/python" run.py build
 fi
 "$W/venv/bin/python" run.py probe
+BASELINE_CONTROL=1 "$W/venv/bin/python" run.py probe

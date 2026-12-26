@@ -527,7 +527,7 @@ def probe():
         threading.Thread(target=proxy.serve_forever, daemon=True).start()
         stack.callback(proxy.shutdown)
         watcher = start_watch(stack)
-        timed = (W / "timed").is_file()
+        timed = (W / "timed").is_file() and not os.environ.get("BASELINE_CONTROL")
         emit(
             "shim",
             mode="timed" if timed else "split",
@@ -538,7 +538,8 @@ def probe():
         for role, port in (
             [("adapter", 24981)] if timed else [("adapter", 24981), ("router", 24982)]
         ):
-            out = stack.enter_context((W / (role + ".log")).open("w"))
+            suffix = ".split.log" if os.environ.get("BASELINE_CONTROL") else ".log"
+            out = stack.enter_context((W / (role + suffix)).open("w"))
             command = (
                 [W / "timed", "--config", cfg]
                 if timed
@@ -562,6 +563,11 @@ def probe():
         def cached():
             return sp.run(["sudo", "test", "-s", manifest]).returncode == 0
 
+        if os.environ.get("BASELINE_CONTROL"):
+            assert cached()
+            phase = "warm-split-control"
+            assert trial()
+            return
         assert not cached(), "template already cached"
         phase = "cold"
         dart()

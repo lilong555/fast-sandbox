@@ -2,7 +2,7 @@ name: OpenSandbox E2B cold and warm readiness on KVM
 'on':
   push:
     branches:
-    - validation/cold-kvm-single4087-b
+    - validation/cold-kvm-staged-control
 permissions:
   contents: read
 jobs:

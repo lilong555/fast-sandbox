@@ -92,6 +92,7 @@ grep -Fx "commit: $FSB" "$OSB/manifests/third-party/fast-sandbox.commit"
 go build -C "$OSB/components/e2b-shim" -trimpath -o "$W/shim" .
 sha256sum "$W/shim" >> "$E/versions.txt"
 wait "$guest_pid"
+export CASE_DIR="$PWD"
 python3 native_build.py
 bash -n "$START"
 if [[ -f "$W/timed" ]]; then
@@ -109,4 +110,5 @@ bash "$START" up > "$W/start.log" 2>&1 || {
 }
 df -h "$RUNNER_TEMP"
 docker image ls --no-trunc --format '{{.Repository}}:{{.Tag}} {{.ID}}' > "$E/images.txt"
-"$W/venv/bin/python" run.py build
+test -f "$W/built"
+kubectl describe node | sed -n '/Non-terminated Pods:/,/Events:/p' | tail -35
