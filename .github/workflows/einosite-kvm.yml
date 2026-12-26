@@ -2,7 +2,7 @@ name: Check bilingual Eino guide against CubeSandbox docs
 'on':
   push:
     branches:
-    - validation/einosite-kvm-docs091-a
+    - validation/einosite-kvm-docs091-b
 permissions:
   contents: read
 jobs:

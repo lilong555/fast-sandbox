@@ -17,7 +17,7 @@ lang: zh-CN
 
 ## 准备 Cube 和 Go 环境
 
-按[单机快速入门](../quickstart.md)完成部署和模板创建。选择 `sandbox-code` 模板，或使用包含 `/bin/bash`、Python 3 且通过 `49983` 端口提供 envd 服务的镜像。等待模板状态变为 `READY`，记下模板 ID。
+按[单机快速入门](../quickstart.md)完成部署和模板创建。创建模板前，在控制节点运行 `cubeopscli --address 127.0.0.1 --port 3010 node list`，确认至少有一个工作节点处于健康状态。选择 `sandbox-code` 模板，或使用包含 `/bin/bash`、Python 3 且通过 `49983` 端口提供 envd 服务的镜像。等待模板状态变为 `READY`，记下模板 ID。
 
 以下命令在 Cube 所在主机上执行，假设 CubeAPI 监听 `3000` 端口，CubeProxy 通过 `80` 端口提供 HTTP 服务。
 

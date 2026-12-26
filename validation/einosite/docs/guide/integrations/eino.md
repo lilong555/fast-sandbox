@@ -17,7 +17,7 @@ The example supplies a fixed assistant message so you can reproduce the call wit
 
 ## Set up Cube and Go
 
-Follow the [single-node quickstart](../quickstart.md) through template creation. Use the `sandbox-code` template or another image with `/bin/bash`, Python 3 and envd exposed on port `49983`. Wait for `READY` and copy the template ID.
+Follow the [single-node quickstart](../quickstart.md) through template creation. Before creating the template, run `cubeopscli --address 127.0.0.1 --port 3010 node list` on the control node and wait for a healthy worker. Use the `sandbox-code` template or another image with `/bin/bash`, Python 3 and envd exposed on port `49983`. Wait for `READY` and copy the template ID.
 
 Run these commands on the Cube host with CubeAPI on port `3000` and CubeProxy listening on HTTP port `80`.
 
