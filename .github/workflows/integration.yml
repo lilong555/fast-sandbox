@@ -1,8 +1,8 @@
-name: Sandbox PR integration checks
+name: Sandbox compatibility and lifecycle verification
 'on':
   push:
     branches:
-    - validation/sandbox-integration-1220
+    - validation/sandbox-compat-5475b4b7
 permissions:
   contents: read
 jobs:
@@ -19,54 +19,43 @@ jobs:
     steps:
     - uses: actions/checkout@v6
       with:
-        repository: opensandbox-group/OpenSandbox
-        ref: 8b65c1608e0ff47aa711a9c746d97066c57793b9
+        sparse-checkout: validation
         persist-credentials: false
-        fetch-depth: 3
+    - name: Prepare candidate patches
+      shell: bash
+      run: cp validation/*.diff "$RUNNER_TEMP/"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 80d6f547e4c07ae1ad24103e05d5027d70205d50
+        persist-credentials: false
+    - name: Verify base and candidate tree
+      shell: bash
+      run: |-
+        test "$(git rev-parse HEAD)" = 80d6f547e4c07ae1ad24103e05d5027d70205d50
+        git apply --index "$RUNNER_TEMP/3589.diff"
+        git diff --cached --check
+        git diff --cached --stat
+        test "$(git write-tree)" = 65c08e6d51e7a5e413ffb88a89f0cc6fc72c9189
     - uses: actions/setup-go@v6
       with:
         go-version: ${{ matrix.go }}
         cache: false
-    - name: Check the proposed change on the PR branch
+    - name: Check code execution and isolated sessions
       shell: bash
-      run: |
-        git log -1 --format='%H %P'
-        go version
-        git diff HEAD~2 HEAD -- sdks/sandbox/go > "$RUNNER_TEMP/3589.patch"
+      run: |-
         cd sdks/sandbox/go
-        test "$(git hash-object sandbox_exec.go)" = '05949f8b096e925966fbefa9ba89c511cfe73773'
-        sed -i 's/isIncompleteExecutionStream/isIncompleteCommandStream/g' sandbox_exec.go
-        test "$(git hash-object sandbox_exec.go)" = '9c187b75f2b217eba18cc3a8e76852dc087f057a'
-        git diff --check
-        test -z "$(gofmt -l sandbox_exec.go)"
-        go test -race -count=20 -run '^TestCodeExecutionStream' .
+        go version
+        test -z "$(gofmt -l sandbox_exec.go code_stream_completion_test.go)"
+        go test -race -count=20 -run '^Test(CodeExecutionStream.*|IsolationSessionRunRequiresTerminalEvent)$' .
         go test -race -count=1 ./...
         go vet ./...
-    - name: Reproduce the build failure with 3891 on current main
+    - name: Exercise pending startup acknowledgement change alongside the SDK fix
       shell: bash
-      run: |
-        origin=https://github.com/opensandbox-group/OpenSandbox.git
-        git fetch --no-tags --depth=8 "$origin" c86f34cd557319cd5c5eaae4bbdfc75a66c48921 a5c969ee3cb34fa7fd73dcccbf47d48ef3e6594a 0dbc8bf02ca29327d628ef0f53f133dca5013b9d
-        git restore -- sdks/sandbox/go/sandbox_exec.go
-        git checkout --detach c86f34cd557319cd5c5eaae4bbdfc75a66c48921
-        git apply --index "$RUNNER_TEMP/3589.patch"
-        git diff 629e5917964e44b67d8a8f4e8b6a5a0b367b65f6 a5c969ee3cb34fa7fd73dcccbf47d48ef3e6594a -- sdks/sandbox/go | git apply --3way
-        cd sdks/sandbox/go
-        if go test -race -run '^TestIsolationSessionRunRequiresTerminalEvent$' . > "$RUNNER_TEMP/negative.log" 2>&1; then exit 1; fi
-        grep -F 'undefined: isIncompleteCommandStream' "$RUNNER_TEMP/negative.log"
-    - name: Run all three Go changes on current main
-      shell: bash
-      run: |
-        sed -i 's/isIncompleteExecutionStream/isIncompleteCommandStream/g' sdks/sandbox/go/sandbox_exec.go
-        git add sdks/sandbox/go/sandbox_exec.go
-        test "$(git hash-object sdks/sandbox/go/sandbox_exec.go)" = '9c187b75f2b217eba18cc3a8e76852dc087f057a'
-        git diff dea4660d407012a512510874dd4d65f7fa4cf40f 0dbc8bf02ca29327d628ef0f53f133dca5013b9d -- sdks/sandbox/go | git apply --3way
+      run: |-
+        git apply --index --3way "$RUNNER_TEMP/3923.diff"
         git diff --cached --check
-        git diff --cached --stat
-        test "$(git hash-object sdks/sandbox/go/sandbox_exec.go)" = '8371bfa8750086d7b65ac4b02d5b4825b1c76b20'
         cd sdks/sandbox/go
-        go test -race -count=3 -v -run '^Test(CodeExecutionStream.*|IsolationSessionRunRequiresTerminalEvent|SandboxRunCommandRequiresTerminalEvent)$' . | tee "$RUNNER_TEMP/combined.log"
-        test "$(grep -c '^--- PASS:' "$RUNNER_TEMP/combined.log")" = 15
         go test -race -count=1 ./...
         go vet ./...
   recovery:
@@ -76,12 +65,12 @@ jobs:
     - uses: actions/checkout@v6
       with:
         repository: opensandbox-group/fast-sandbox
-        ref: d9154b2e36a8ba4222a4f4f9be988df033d281fb
+        ref: e60c47f52811bbef5bd3f7eb0f051bf678e8d021
         persist-credentials: false
         fetch-depth: 128
     - name: Check KVM and TUN
       run: |
-        test "$(git rev-parse HEAD)" = 'd9154b2e36a8ba4222a4f4f9be988df033d281fb'
+        test "$(git rev-parse HEAD)" = 'e60c47f52811bbef5bd3f7eb0f051bf678e8d021'
         git fetch --depth=128 --no-tags https://github.com/opensandbox-group/fast-sandbox.git ed30287ecba3d32779f3bcade133f66e537bc83d
         test "$(git rev-parse FETCH_HEAD)" = 'ed30287ecba3d32779f3bcade133f66e537bc83d'
         git -c user.name=Validation -c user.email=validation@example.invalid merge --no-ff --no-commit FETCH_HEAD
@@ -150,14 +139,14 @@ jobs:
     - uses: actions/checkout@v6
       with:
         repository: superradcompany/microsandbox
-        ref: 1c2af8d60db8356166fa611c19495171449f26b4
+        ref: 32a7f4d3f4c9ffdf158c036126ebc5701ca8c361
         persist-credentials: false
         fetch-depth: 2
     - name: Check volume start and modification source
       shell: bash
       run: |
         git log -1 --format='%H %P'
-        test "$(git rev-parse HEAD^1)" = '0d33a45a4f2aaea690da2aeef0d5b8a81317dbd0'
+        test "$(git rev-parse HEAD^1)" = '181904cde7ac3a9565adb33e9b909470b4c773b2'
         test "$(git rev-parse HEAD^2)" = 'a2b8d99f93faecb27eae1dd06392b41013e73972'
         git diff --check HEAD^1 HEAD
     - name: Toolchain
@@ -181,28 +170,37 @@ jobs:
     if: github.repository == 'lilong555/fast-sandbox'
     runs-on: ubuntu-24.04
     timeout-minutes: 28
-    defaults:
-      run:
-        working-directory: kubernetes
     steps:
     - uses: actions/checkout@v6
       with:
-        repository: opensandbox-group/OpenSandbox
-        ref: 2774e08e37bee2bbbecefd8dbc8e2facc165a713
+        sparse-checkout: validation
         persist-credentials: false
-        fetch-depth: 2
+    - name: Prepare candidate patches
+      shell: bash
+      run: cp validation/*.diff "$RUNNER_TEMP/"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 80d6f547e4c07ae1ad24103e05d5027d70205d50
+        persist-credentials: false
+    - name: Verify base and candidate tree
+      shell: bash
+      run: |-
+        test "$(git rev-parse HEAD)" = 80d6f547e4c07ae1ad24103e05d5027d70205d50
+        git apply --index "$RUNNER_TEMP/3542.diff"
+        git diff --cached --check
+        git diff --cached --stat
+        test "$(git write-tree)" = 57c2b231c49b5c4634be03c9b20b81bf784bba40
     - uses: actions/setup-go@v6
       with:
         go-version: 1.26.x
         cache-dependency-path: kubernetes/go.sum
     - name: Kubernetes suite
-      run: |
-        git log -1 --format='%H %P'
-        test "$(git rev-parse HEAD^2)" = '35809497a3f8d0848c79006fdc0e13aa85e3503d'
-        git rev-parse HEAD
+      run: |-
         go version
         make test ENVTEST_K8S_VERSION=1.36.2
         git diff --exit-code -- internal
+      working-directory: kubernetes
     - name: Check allocation metrics after a poolRef edit
       run: |
         python3 - <<'PY'
@@ -216,6 +214,7 @@ jobs:
         PY
         git diff -- internal/controller/metrics_test.go
         go test ./internal/controller/ -count=1 -v -run '^TestAllocatorMetricsEmission$'
+      working-directory: kubernetes
   lifecycle:
     if: github.repository == 'lilong555/fast-sandbox'
     runs-on: ubuntu-24.04
@@ -224,7 +223,7 @@ jobs:
     - uses: actions/checkout@v6
       with:
         repository: agent-substrate/substrate
-        ref: aeb9d87f9a6420987d8db2d799ef8c4c10d5d4d3
+        ref: f54a838f8219c73f43b7d5cf7370ce326096074c
         persist-credentials: false
         fetch-depth: 2
     - uses: actions/setup-go@v6
@@ -235,31 +234,31 @@ jobs:
       shell: bash
       run: |
         git log -1 --format='%H %P'
-        test "$(git rev-parse HEAD^1)" = '6a1ae7c539e9280124dd001422422a39f1132a7a'
+        test "$(git rev-parse HEAD^1)" = 'e25999d9378a3ea22b66ef61b6bc9bb90c92c818'
         test "$(git rev-parse HEAD^2)" = '1a49be7037903c5725d1a9810f506782bbf2e9ea'
         go test -count=3 -race -shuffle=on -v ./cmd/ateapi/internal/controlapi -run '^Test(SuspendActor.*|ResumeActor_AteletWireRequest|ValidateAssignedWorker_RuntimeFallback)$' | tee "$RUNNER_TEMP/retry.log"
         test "$(grep -c 'PASS: TestSuspendActor_RetryAfterTemplateRecreation/' "$RUNNER_TEMP/retry.log")" = 9
     - name: Include 3737 from the same main revision
       shell: bash
       run: |
-        git fetch --no-tags --depth=2 https://github.com/agent-substrate/substrate.git e7d3696f274d72faaa2203c2ef375a889ef48739
-        test "$(git rev-parse FETCH_HEAD^1)" = '6a1ae7c539e9280124dd001422422a39f1132a7a'
+        git fetch --no-tags --depth=2 https://github.com/agent-substrate/substrate.git 475df600c43e3bc7b69e3e603015f96935188439
+        test "$(git rev-parse FETCH_HEAD^1)" = 'e25999d9378a3ea22b66ef61b6bc9bb90c92c818'
         test "$(git rev-parse FETCH_HEAD^2)" = '61ba89c64cec68268c4997a19448b161d32f2cb9'
         git diff --binary FETCH_HEAD^1 FETCH_HEAD | git apply --index
         git diff --cached --check
     - name: Include 3734 from the same main revision
       shell: bash
       run: |
-        git fetch --no-tags --depth=2 https://github.com/agent-substrate/substrate.git 69866e89d7f7ac7d7f3ee4368422029ed2a94f4a
-        test "$(git rev-parse FETCH_HEAD^1)" = '6a1ae7c539e9280124dd001422422a39f1132a7a'
+        git fetch --no-tags --depth=2 https://github.com/agent-substrate/substrate.git 72b441d8dff9044fb5290a4a464de1c0cffda720
+        test "$(git rev-parse FETCH_HEAD^1)" = 'e25999d9378a3ea22b66ef61b6bc9bb90c92c818'
         test "$(git rev-parse FETCH_HEAD^2)" = '5a2276ba4972468d03baeb9a08e1c498907fa80e'
         git diff --binary FETCH_HEAD^1 FETCH_HEAD | git apply --index
         git diff --cached --check
     - name: Include 3736 from the same main revision
       shell: bash
       run: |
-        git fetch --no-tags --depth=2 https://github.com/agent-substrate/substrate.git ded5f0c4b001f9888e68a3a6919c6f190998a1e1
-        test "$(git rev-parse FETCH_HEAD^1)" = '6a1ae7c539e9280124dd001422422a39f1132a7a'
+        git fetch --no-tags --depth=2 https://github.com/agent-substrate/substrate.git 5d1333d40ecf47dcfd8b849233f096789a94096a
+        test "$(git rev-parse FETCH_HEAD^1)" = 'e25999d9378a3ea22b66ef61b6bc9bb90c92c818'
         test "$(git rev-parse FETCH_HEAD^2)" = '0a49376ac4fa8c868e946bf321118b8d2eff8216'
         git diff --binary FETCH_HEAD^1 FETCH_HEAD | git apply --index
         git diff --cached --check
@@ -272,3 +271,343 @@ jobs:
         for name in SuspendActor_RetryAfterTemplateRecreation DeleteActorTemplatePreservesUnrelatedResources AcquireLease_AfterLockWait ReportActorCrashed_AfterRecovery; do
           grep -F -- "--- PASS: Test$name (" "$RUNNER_TEMP/combined.log"
         done
+  network:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '6'
+      RUSTUP_TOOLCHAIN: 1.96.1
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        sparse-checkout: validation
+        persist-credentials: false
+    - name: Prepare candidate patches
+      shell: bash
+      run: cp validation/*.diff "$RUNNER_TEMP/"
+    - uses: actions/checkout@v6
+      with:
+        repository: superradcompany/microsandbox
+        ref: 181904cde7ac3a9565adb33e9b909470b4c773b2
+        persist-credentials: false
+    - name: Verify base and candidate tree
+      shell: bash
+      run: |-
+        test "$(git rev-parse HEAD)" = 181904cde7ac3a9565adb33e9b909470b4c773b2
+        git apply --index "$RUNNER_TEMP/2313.diff"
+        git diff --cached --check
+        git diff --cached --stat
+        test "$(git write-tree)" = f22841f5ae3787f74a3902182f955e62db754e3d
+    - name: Verify source and install the Rust toolchain
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y libcap-ng-dev protobuf-compiler
+        rustup toolchain install 1.96.1 --profile minimal --component rustfmt
+        cargo fmt -p microsandbox-network -- --check
+    - name: Network suite including DNS revalidation
+      shell: bash
+      run: |
+        cargo test --locked -p microsandbox-network -- --test-threads=4
+    - name: Measure reuse through the TLS relay on direct and CONNECT paths
+      shell: bash
+      run: |
+        cat > "$RUNNER_TEMP/requests.rs" <<'RS'
+        struct RotationSession {
+            guest: rustls::ClientConnection,
+            send: mpsc::Sender<Bytes>,
+            receive: mpsc::Receiver<Bytes>,
+            upstream: tokio_rustls::server::TlsStream<TcpStream>,
+            relay: tokio::task::JoinHandle<io::Result<()>>,
+        }
+
+        impl RotationSession {
+            async fn open(state: Arc<TlsState>, via_connect: bool) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move {
+                    let stream = accept_with_deadline(listener).await.unwrap();
+                    TlsAcceptor::from(upstream_server_config())
+                        .accept(stream)
+                        .await
+                        .unwrap()
+                });
+                let shared = Arc::new(SharedState::new(8));
+                let guest_dst: SocketAddr = "203.0.113.10:443".parse().unwrap();
+                shared.cache_resolved_hostname(
+                    "example.com",
+                    crate::netstack::shared::ResolvedHostnameFamily::Ipv4,
+                    [guest_dst.ip()],
+                    Duration::from_secs(60),
+                );
+                let mut guest = guest_client(&state);
+                let (send, from_guest) = mpsc::channel(8);
+                let (to_guest, mut receive) = mpsc::channel(8);
+                send_client_tls_output(&mut guest, &send).await;
+                let relay = tokio::spawn(intercept_relay(
+                    guest_dst,
+                    UpstreamTcpTarget::direct(address),
+                    "example.com",
+                    via_connect,
+                    true,
+                    Vec::new(),
+                    from_guest,
+                    to_guest,
+                    shared,
+                    state,
+                    Arc::new(ProxyConnectState::new()),
+                    None,
+                    None,
+                    tokio::sync::watch::channel(None).1,
+                ));
+                complete_relay_handshake(&mut guest, &send, &mut receive).await;
+                Self {
+                    guest,
+                    send,
+                    receive,
+                    upstream: server.await.unwrap(),
+                    relay,
+                }
+            }
+
+            async fn request(&mut self, rotated: bool) {
+                let req = b"GET / HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer $MSB_KEY\r\n\r\n";
+                self.guest.writer().write_all(req).unwrap();
+                send_client_tls_output(&mut self.guest, &self.send).await;
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    assert!(headers.len() < 4096);
+                    headers.push(self.upstream.read_u8().await.unwrap());
+                }
+                let expected = if rotated {
+                    "rotated-fixture"
+                } else {
+                    "real-secret-value"
+                };
+                let header = format!("Authorization: Bearer {expected}");
+                assert!(
+                    std::str::from_utf8(&headers)
+                        .unwrap()
+                        .lines()
+                        .any(|line| line == header)
+                );
+                let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                self.upstream.write_all(reply).await.unwrap();
+                self.upstream.flush().await.unwrap();
+                let mut received = Vec::new();
+                while received.len() < reply.len() {
+                    let bytes = self.receive.recv().await.unwrap();
+                    self.guest.read_tls(&mut bytes.as_ref()).unwrap();
+                    self.guest.process_new_packets().unwrap();
+                    let mut buf = [0; 512];
+                    while let Ok(n) = self.guest.reader().read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        received.extend_from_slice(&buf[..n]);
+                    }
+                }
+                assert_eq!(received, reply);
+            }
+
+            async fn close(mut self) {
+                self.upstream.shutdown().await.unwrap();
+                self.relay.await.unwrap().unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn live_rotation_keep_alive() {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            for via_connect in [false, true] {
+                tokio::time::timeout(Duration::from_secs(25), async {
+                        let state = test_tls_state(host_bound_secret_config());
+                        let mut existing = RotationSession::open(state.clone(), via_connect).await;
+                        existing.request(false).await;
+                        state.secrets.rotate_value("API_KEY", "rotated-fixture".into()).unwrap();
+                        let start = std::time::Instant::now();
+                        let mut fresh = RotationSession::open(state.clone(), via_connect).await;
+                        fresh.request(true).await;
+                        println!("via_connect={via_connect} first new connection used the rotated value at {:?}", start.elapsed());
+                        for poll in 1..=4 {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            existing.request(false).await;
+                            fresh.request(true).await;
+                            println!("via_connect={via_connect} poll={poll} reused=previous fresh=rotated elapsed={:?}", start.elapsed());
+                        }
+                        existing.close().await;
+                        fresh.close().await;
+                        let mut reopened = RotationSession::open(state, via_connect).await;
+                        reopened.request(true).await;
+                        reopened.close().await;
+                        println!("via_connect={via_connect} reconnected=rotated");
+                    }).await.expect("TLS rotation timed out");
+            }
+        }
+
+        impl RotationSession {
+            async fn h2_request(&mut self, stream: u32, rotated: bool) {
+                const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+                const SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+                let mut request = Vec::new();
+                if stream == 1 {
+                    request.extend_from_slice(PREFACE);
+                    request.extend_from_slice(&SETTINGS);
+                }
+                let fields: [(&[u8], &[u8]); 5] = [
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"example.com"),
+                    (b":path", b"/"),
+                    (b"authorization", b"Bearer $MSB_KEY"),
+                ];
+                let mut encoder = httlib_hpack::Encoder::with_dynamic_size(4096);
+                let mut payload = Vec::new();
+                for (key, value) in fields {
+                    encoder.encode((key.to_vec(), value.to_vec(), httlib_hpack::Encoder::NEVER_INDEXED), &mut payload).unwrap();
+                }
+                assert!(payload.len() < 256);
+                request.extend_from_slice(&[0, 0, payload.len() as u8, 1, 5]);
+                request.extend_from_slice(&stream.to_be_bytes());
+                request.extend_from_slice(&payload);
+                self.guest.writer().write_all(&request).unwrap();
+                send_client_tls_output(&mut self.guest, &self.send).await;
+                if stream == 1 {
+                    let mut prefix = vec![0; PREFACE.len() + SETTINGS.len()];
+                    self.upstream.read_exact(&mut prefix).await.unwrap();
+                    assert_eq!(&prefix[..PREFACE.len()], PREFACE);
+                    assert_eq!(&prefix[PREFACE.len()..], &SETTINGS);
+                }
+                let mut header = [0u8; 9];
+                self.upstream.read_exact(&mut header).await.unwrap();
+                assert_eq!(header[3], 1);
+                assert_eq!(header[4] & 5, 5);
+                assert_eq!(header[5..], stream.to_be_bytes());
+                let len = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+                assert!(len < 4096);
+                let mut block = vec![0; len as usize];
+                self.upstream.read_exact(&mut block).await.unwrap();
+                let mut fields = Vec::new();
+                httlib_hpack::Decoder::with_dynamic_size(4096).decode(&mut block, &mut fields).unwrap();
+                let expected = if rotated { "Bearer rotated-fixture" } else { "Bearer real-secret-value" };
+                let auth: Vec<_> = fields.iter().filter(|(name, _, _)| name == b"authorization").collect();
+                assert_eq!(auth.len(), 1);
+                assert!(auth[0].1.as_slice() == expected.as_bytes());
+            }
+        }
+
+        #[tokio::test]
+        async fn live_rotation_http2_streams() {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            for via_connect in [false, true] {
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    let state = test_tls_state(host_bound_secret_config());
+                    let mut reused = RotationSession::open(state.clone(), via_connect).await;
+                    reused.h2_request(1, false).await;
+                    state.secrets.rotate_value("API_KEY", "rotated-fixture".into()).unwrap();
+                    let start = std::time::Instant::now();
+                    let mut fresh = RotationSession::open(state.clone(), via_connect).await;
+                    fresh.h2_request(1, true).await;
+                    for stream in [3, 5, 7, 9] {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        reused.h2_request(stream, false).await;
+                        fresh.h2_request(stream, true).await;
+                        println!("h2 via_connect={via_connect} stream={stream} reused=previous fresh=rotated elapsed={:?}", start.elapsed());
+                    }
+                    reused.close().await;
+                    fresh.close().await;
+                    let mut reopened = RotationSession::open(state, via_connect).await;
+                    reopened.h2_request(1, true).await;
+                    reopened.close().await;
+                    println!("h2 via_connect={via_connect} reconnected=rotated");
+                }).await.expect("TLS relay did not finish");
+            }
+        }
+        RS
+        rustfmt --edition 2024 "$RUNNER_TEMP/requests.rs"
+        python3 - <<'PY'
+        import os, textwrap
+        from pathlib import Path
+        path = Path('crates/network/lib/engine/tls/proxy.rs')
+        contents = path.read_text()
+        anchor = '    #[tokio::test]\n    async fn strict_intercept_uses_the_winning_allow_rule()'
+        assert contents.count(anchor) == 1
+        requests = Path(os.environ['RUNNER_TEMP'], 'requests.rs').read_text()
+        path.write_text(contents.replace(anchor, textwrap.indent(requests, '    ') + '\n' + anchor))
+        PY
+        git diff --check
+        cargo test --locked -p microsandbox-network --lib -- live_rotation_keep_alive live_rotation_http2_streams rotate_swaps_value_for_future_loads --nocapture | tee "$RUNNER_TEMP/rotation.log"
+        test "$(grep -c 'h2 via_connect=.*reused=previous fresh=rotated' "$RUNNER_TEMP/rotation.log")" = 8
+        test "$(grep -c 'via_connect=.*poll=.*reused=previous fresh=rotated' "$RUNNER_TEMP/rotation.log")" = 8
+        test "$(grep -c 'reconnected=rotated' "$RUNNER_TEMP/rotation.log")" = 4
+  warmpool:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: kubernetes-sigs/agent-sandbox
+        ref: 25613a9a6ff61888b1da81f59eea9a3618103217
+        persist-credentials: false
+    - &id001
+      uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache: false
+    - name: Recheck both orderings on current templates
+      shell: bash
+      run: go test -race -count=5 ./extensions/controllers -v -run '^TestReconcilePool_(UpdatedReplicas_OrderIndependentAcrossSharedRawHash|RollingUpdate_NetworkPolicyChangeReplacesWithoutMetadataEdit)$'
+    - name: Observe persisted pre-upgrade members in both orders
+      shell: bash
+      run: |-
+        python3 - <<'PYCODE'
+        from pathlib import Path
+        p=Path('extensions/controllers/sandboxwarmpool_rollingupdate_test.go')
+        text=p.read_text().replace('"context"', '"context"\n "encoding/json"',1)
+        start=text.index('func TestReconcilePool_UpdatedReplicas_OrderIndependentAcrossSharedRawHash')
+        end=text.index('\nfunc ',start+1)
+        test=text[start:end]
+        a=test.index('// Verify precondition:')
+        b=test.index('require.NotEqual(t, staleOldDNS.Spec',a)
+        test=test[:a]+'''// Use the labels written by the controller before the upgrade.
+        legacy := func(tmpl *extensionsv1beta1.SandboxTemplate) string {
+            raw, err := json.Marshal(tmpl.Spec.SandboxBlueprint)
+            require.NoError(t, err)
+            return sandboxcontrollers.NameHash(string(raw))
+        }
+        for sb, template := range map[*sandboxv1beta1.Sandbox]*extensionsv1beta1.SandboxTemplate{staleOldDNS: tmplImplicitDNS, freshNewDNS: tmplExplicitNP} {
+            sb.Labels[sandboxv1beta1.SandboxTemplateHashLabel] = legacy(template)
+            sb.Spec.PodTemplate.ObjectMeta.Labels[sandboxv1beta1.SandboxTemplateHashLabel] = legacy(template)
+        }
+        require.Equal(t,legacy(tmplImplicitDNS),legacy(tmplExplicitNP))
+        '''+test[b:]
+        a=test.index('require.Equal(t, int32(1), *got.Status.UpdatedReplicas)')
+        b=test.index('})',a)
+        test=test[:a]+'''t.Logf("persisted reverse=%t total=%d updated=%d readyUpdated=%d", reverseOrder, got.Status.Replicas, *got.Status.UpdatedReplicas, *got.Status.UpdatedReadyReplicas)
+        '''+test[b:]
+        p.write_text(text[:start]+test+text[end:])
+        PYCODE
+        go test -race -v -count=3 ./extensions/controllers -run '^TestReconcilePool_UpdatedReplicas_OrderIndependentAcrossSharedRawHash$'
+  orphan:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: kubernetes-sigs/agent-sandbox
+        ref: 8aa38cbe4561a1358fa2e085eb572d3f937077af
+        persist-credentials: false
+    - *id001
+    - name: Apply orphan adoption to main
+      shell: bash
+      run: |-
+        git fetch --no-tags --depth=3 https://github.com/kubernetes-sigs/agent-sandbox.git 4626f2cbff2c7742d9091a043abfe82c1dbc33b0
+        git diff FETCH_HEAD~2 FETCH_HEAD | git apply --index
+        git diff --cached --check
+        go test -race -v -count=1 ./extensions/controllers -run 'Orphan|Overcreat|Adopt'
