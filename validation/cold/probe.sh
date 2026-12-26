@@ -11,12 +11,12 @@ done
 cleanup() {
   set +e
   if [[ -s "$W/adapter.log" ]]; then
-    grep 'msg=e2b_request' "$W/adapter.log" | tee "$E/adapter.log"
+    "$W/venv/bin/python" run.py logs | tee "$E/adapter.log"
   fi
   if [[ -s "$KUBECONFIG" ]]; then
     kubectl get pods -A
     kubectl -n opensandbox-dataplane get events --sort-by=.lastTimestamp | tail -25
-    kubectl -n opensandbox-system logs daemonset/firecracker-runtime --timestamps --tail=-1 \
+    kubectl -n opensandbox-system exec daemonset/firecracker-runtime -c firecracker-agent -- sh -c 'cat /var/log/fast-sandbox/*' \
       | grep -E 'firecracker agent pull (started|completed)|P2P gateway artifact fetch failed' \
       | sed -E 's/(P2P gateway artifact fetch failed).*/\1/' | tee "$E/runtime.log"
     pod="$(kubectl -n opensandbox-dataplane get pods -l app=sandbox-fastlet -o jsonpath='{.items[0].metadata.name}')"

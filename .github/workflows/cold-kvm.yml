@@ -2,7 +2,7 @@ name: OpenSandbox E2B cold and warm readiness on KVM
 'on':
   push:
     branches:
-    - validation/cold-kvm-sdk91-a
+    - validation/cold-kvm-stage4087-a
 permissions:
   contents: read
 jobs:
@@ -23,6 +23,8 @@ jobs:
       with:
         go-version: 1.26.11
         cache: false
+    - name: Compile the upstream adapter and exercise stage budgets
+      run: bash build_timed.sh
     - name: Prepare Fast Sandbox and the template
       run: bash boots.sh
     - name: Measure cold and warm creates

@@ -1,26 +1,39 @@
 """Prepare a single-node native-only integration job in the disposable checkout."""
+
 import os
 from pathlib import Path
 
 start = Path(os.environ["START"])
 source = start.read_text()
 
+
 def rep(old, new):
     global source
     assert source.count(old) == 1, old
     source = source.replace(old, new)
 
+
 def section(first, last, new):
     global source
     i = source.index(first)
-    source = source[:i] + new + source[source.index(last, i):]
+    source = source[:i] + new + source[source.index(last, i) :]
+
 
 rep('SERVER_API_KEY="fast-sandbox-env"', 'SERVER_API_KEY="$NATIVE_API_KEY"')
-rep('template_mitm_ca_secret = "@MITM_CA_SECRET@"\ntemplate_mitm_ca_secret_key = "ca.crt"', '')
-for stage in ('ensure_osb','node_agent_up','mitm_echo_up'):
-    source = ''.join(line for line in source.splitlines(True)
-                     if not ('run_stage "' in line and line.rstrip().endswith(' '+stage)))
-section('\tFSB_SRC_DIR="$FSB_DIR"', '\tlog "building the OpenSandbox egress', r'''
+rep(
+    'template_mitm_ca_secret = "@MITM_CA_SECRET@"\ntemplate_mitm_ca_secret_key = "ca.crt"',
+    "",
+)
+for stage in ("ensure_osb", "node_agent_up", "mitm_echo_up"):
+    source = "".join(
+        line
+        for line in source.splitlines(True)
+        if not ('run_stage "' in line and line.rstrip().endswith(" " + stage))
+    )
+section(
+    '\tFSB_SRC_DIR="$FSB_DIR"',
+    '\tlog "building the OpenSandbox egress',
+    r"""
     # Build the pinned native binaries together, sharing the Go compiler cache.
     (
       set -e
@@ -40,10 +53,17 @@ section('\tFSB_SRC_DIR="$FSB_DIR"', '\tlog "building the OpenSandbox egress', r'
         docker build -q -f "build/Dockerfile.$part" -t "opensandbox/fsb-$part:dev" .
       done
     )
-''')
-section('\tlog "building the OpenSandbox node-agent', '\n}', '\tpass "native images built"')
-section('\ntemplate_up() {','\n}', '''
+""",
+)
+section(
+    '\tlog "building the OpenSandbox node-agent', "\n}", '\tpass "native images built"'
+)
+section(
+    "\ntemplate_up() {",
+    "\n}",
+    """
 template_up() {
     kind load docker-image "$IMG_BUILDER" --name "$KIND_CLUSTER"
-''')
+""",
+)
 start.write_text(source)

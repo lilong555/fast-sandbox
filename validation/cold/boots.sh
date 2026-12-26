@@ -40,7 +40,7 @@ SOURCE=crpi-m4ebzf3qn4yixelo.cn-hangzhou.personal.cr.aliyuncs.com/jianpingpei/en
 } | tee "$E/versions.txt"
 # Hosted ephemeral machine only. Make space for kind, the builder and two copies of the snapshot.
 if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted || "${ImageOS:-}" == ubuntu24 ]]; then
-sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost
+sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
 fi
 if ! command -v mkfs.xfs; then
   sudo apt-get -qq update
@@ -93,8 +93,14 @@ sha256sum "$W/shim" >> "$E/versions.txt"
 wait "$guest_pid"
 python3 native_build.py
 bash -n "$START"
+if [[ -f "$W/timed" ]]; then
+  sha256sum "$W/timed" >> "$E/versions.txt"
+fi
 bash "$START" up > "$W/start.log" 2>&1 || {
     grep -Eiv 'password|secret|token|api.key|bearer|accesskey|[[:alnum:]]{50,}' "$W/start.log" | tail -70 | cut -c1-390
+    if [[ -d "$WORK/logs" ]]; then
+        find "$WORK/logs" -name '*.log' -type f -exec grep -Eih 'failed|error|fatal|panic' {} + | grep -Eiv 'password|secret|token|api.key|bearer|accesskey|[[:alnum:]]{50,}' | tail -20 | cut -c1-360 || true
+    fi
     exit 1
 }
 df -h "$RUNNER_TEMP"
