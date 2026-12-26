@@ -2,7 +2,7 @@ name: CubeSandbox Go SDK and Eino tool lifecycle
 'on':
   push:
     branches:
-    - validation/eino-kvm-go091-c
+    - validation/eino-kvm-go091-d
 permissions:
   contents: read
 jobs:
@@ -36,5 +36,14 @@ jobs:
 
         docker ps -a --format ''{{.Names}} {{.Status}}''
 
-        sudo ss -lnt | head -40'
+        sudo cubeopscli --address 127.0.0.1 --port 3010 node list || true
+
+        sudo systemctl list-jobs --no-pager
+
+        sudo systemctl show -p ActiveState -p SubState -p NRestarts cube-sandbox-cubelet.service cube-sandbox-cubemaster.service
+
+        sudo journalctl --no-pager -n 120 -u cube-sandbox-cubelet -u cube-sandbox-cubemaster -u cube-sandbox-cube-templatecenter | grep -Ei ''error|fail|panic|timeout|denied|refuse|unavailable|exit|node|register|runtime'' | grep -Eiv ''(token|password|secret|key|bearer|authorization|DSN|credential|[[:alnum:]]{48,})'' | cut
+        -c1-260 | tail -16 || true
+
+        sudo find /data/log /var/log/cube-sandbox-one-click -name ''*.log'' -type f 2>/dev/null | head -24 || true'
       if: failure()
