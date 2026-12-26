@@ -177,6 +177,7 @@ def build():
 class Observer(BaseHTTPRequestHandler):
     # One local forward per native request. Record only status, timing and resource identity.
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
 
     def log_message(self, *args):
         pass
@@ -566,7 +567,7 @@ def probe():
         dart()
         cold = trial()
         dart()
-        for _ in range(180):
+        for _ in range(85):
             if cached():
                 break
             time.sleep(1)
@@ -579,6 +580,8 @@ def probe():
             if cached()
             else None,
         )
+        if not cached():
+            emit("cache_path_missing", candidates=sp.check_output(["sudo","find","/var/lib/fast-sandbox","-name","manifest.json"],text=True).splitlines()[:6])
         assert cached()
         cached_manifest = json.loads(sp.check_output(["sudo", "cat", manifest]))
         files = cached_manifest.get("files", {})
@@ -591,7 +594,7 @@ def probe():
         )
         dart()
         passes = []
-        for phase in ("warm1", "warm2"):
+        for phase in ("warm1", "warm2", "warm3"):
             passes.append(trial())
         dart()
         emit("summary", cold=cold, warm=passes, cr_watch_alive=watcher.poll() is None)

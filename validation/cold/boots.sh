@@ -8,7 +8,7 @@ test -c /dev/net/tun
 unset GH_TOKEN GITHUB_TOKEN
 export GOTOOLCHAIN=go1.26.11
 export PATH="$(go env GOROOT)/bin:$PATH"
-export WORK="$W/stack" KIND_SINGLE=1 WARM_IMAGES=0 OCI_STACK=0
+export WORK="$W/stack" KIND_SINGLE=1 MAX_SANDBOXES_PER_POD=1 WARM_IMAGES=0 OCI_STACK=0
 export KIND_CLUSTER=cold-probe FSB_GOPROXY=https://proxy.golang.org,direct
 export FSB_DIR="$WORK/fast-sandbox" KUBECONFIG="$W/kubeconfig"
 export EGRESS_IMAGE=opensandbox/egress:cold
@@ -33,6 +33,7 @@ SOURCE=crpi-m4ebzf3qn4yixelo.cn-hangzhou.personal.cr.aliyuncs.com/jianpingpei/en
   echo "shim=$SHIM server=$SERVER fast_sandbox=$FSB"
   uname -srmo
   go version
+  echo "max_sandboxes_per_pod=$MAX_SANDBOXES_PER_POD"
   nproc
   free -h
   docker version --format '{{.Server.Version}}'
@@ -97,6 +98,9 @@ if [[ -f "$W/timed" ]]; then
   sha256sum "$W/timed" >> "$E/versions.txt"
 fi
 bash "$START" up > "$W/start.log" 2>&1 || {
+    if [[ -s "$KUBECONFIG" ]]; then
+      kubectl describe node | sed -n '/Non-terminated Pods:/,/Events:/p' | tail -35 || true
+    fi
     grep -Eiv 'password|secret|token|api.key|bearer|accesskey|[[:alnum:]]{50,}' "$W/start.log" | tail -70 | cut -c1-390
     if [[ -d "$WORK/logs" ]]; then
         find "$WORK/logs" -name '*.log' -type f -exec grep -Eih 'failed|error|fatal|panic' {} + | grep -Eiv 'password|secret|token|api.key|bearer|accesskey|[[:alnum:]]{50,}' | tail -20 | cut -c1-360 || true

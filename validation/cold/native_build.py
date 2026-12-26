@@ -66,4 +66,5 @@ template_up() {
     kind load docker-image "$IMG_BUILDER" --name "$KIND_CLUSTER"
 """,
 )
+rep('wait_for "fastlet pods Ready (poolMin=$POOL_MIN)" 300', 'wait_for "fastlet pods Ready (poolMin=$POOL_MIN)" 90')
 start.write_text(source)
