@@ -1,0 +1,48 @@
+name: Check bilingual Eino guide against CubeSandbox docs
+'on':
+  push:
+    branches:
+    - validation/einosite-kvm-docs091-a
+permissions:
+  contents: read
+jobs:
+  einosite:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: validation/einosite
+        shell: bash
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/einosite
+    - uses: actions/checkout@v6
+      with:
+        repository: TencentCloud/CubeSandbox
+        ref: 0a246027afc9c2ebabff3724640b3369b93733f5
+        path: cube
+        persist-credentials: false
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Build VitePress and test site
+      run: 'cp -r docs/. "$GITHUB_WORKSPACE/cube/docs/"
+
+        cd "$GITHUB_WORKSPACE/cube/docs"
+
+        npm ci --no-fund --no-audit
+
+        npm run docs:test
+
+        npm run docs:build
+
+        cd ..
+
+        bash docs/scripts/check-crawler-discovery.sh
+
+        test -s docs/.vitepress/dist/guide/integrations/eino.html
+
+        test -s docs/.vitepress/dist/zh/guide/integrations/eino.html'
