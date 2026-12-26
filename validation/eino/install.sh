@@ -38,13 +38,21 @@ ONE_CLICK_ENABLE_OBSERVABILITY=0
 ONE_CLICK_ASSUME_YES=1
 CUBE_SANDBOX_MYSQL_IMAGE=mysql:8.0
 CUBE_SANDBOX_REDIS_IMAGE=redis:7-alpine
-CUBE_SANDBOX_MINIO_IMAGE=quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z
+CUBE_SANDBOX_MINIO_ENABLED=0
 CUBE_PROXY_COREDNS_IMAGE=coredns/coredns:1.14.2
 WEB_UI_ENABLE=0
 CUBE_PVM_ENABLE=0
 EOF
-sudo timeout 540 bash install.sh > "$RUNNER_TEMP/install.log" 2>&1 || {
+inspect() {
+  sudo systemctl list-units --no-pager 'cube-sandbox-*' --all
+  sudo systemctl list-jobs --no-pager
+  for unit in cubemaster cubelet cubeops cube-api cube-templatecenter cube-proxy mysql minio cube-egress; do
+    sudo journalctl --no-pager -u "cube-sandbox-$unit" -n 18 | grep -Ei 'error|failed|timeout|refused|denied|unavailable|permission|exit|crash|unable|conflict|bad|panic|missing|listen|not found|404|restart|could not' | grep -Eiv '(token|password|secret|key|bearer|authorization|DSN|credential|[[:alnum:]]{33,})' | cut -c1-260 || true
+  done
+}
+sudo timeout 205 bash install.sh > "$RUNNER_TEMP/install.log" 2>&1 || {
   tail -90 "$RUNNER_TEMP/install.log" | grep -Eiv '(token|password|secret|key[=: ]|Bearer|DSN|curl.+-H)' | cut -c1-340
+  inspect
   exit 1
 }
 sudo systemctl list-units --type=service --state=running --no-pager | grep -i cube
