@@ -1,0 +1,40 @@
+name: CubeSandbox Go SDK and Eino tool lifecycle
+'on':
+  push:
+    branches:
+    - validation/eino-kvm-go091-a
+permissions:
+  contents: read
+jobs:
+  eino:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: validation/eino
+        shell: bash
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/eino
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.11
+        cache-dependency-path: validation/eino/go.sum
+    - name: Compile the Eino tool
+      run: CGO_ENABLED=0 go build -mod=readonly -o eino-cube .
+    - name: Deploy Cube with KVM and XFS
+      run: bash install.sh
+    - name: Check normal, failed and timed out calls and cleanup
+      run: bash verify.sh
+    - name: Runtime diagnostics
+      run: 'df -h / /data/cubelet
+
+        sudo systemctl list-units --failed --no-pager
+
+        docker ps -a --format ''{{.Names}} {{.Status}}''
+
+        sudo ss -lnt | head -40'
+      if: failure()
