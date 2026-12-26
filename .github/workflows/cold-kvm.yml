@@ -1,0 +1,39 @@
+name: OpenSandbox E2B cold and warm readiness on KVM
+'on':
+  push:
+    branches:
+    - validation/cold-kvm-sdk91-a
+permissions:
+  contents: read
+jobs:
+  cold:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: validation/cold
+        shell: bash
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/cold
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.11
+        cache: false
+    - name: Prepare Fast Sandbox and the template
+      run: bash boots.sh
+    - name: Measure cold and warm creates
+      run: bash probe.sh
+      if: always()
+    - name: Deployment state
+      run: "df -h /\ndocker image ls --format '{{.Repository}} {{.Tag}} {{.Size}}' | head -30\nif [[ -s \"$RUNNER_TEMP/cold-work/kubeconfig\" ]]; then\n  kubectl --kubeconfig \"$RUNNER_TEMP/cold-work/kubeconfig\" get pod -A -o wide || true\nfi"
+      if: failure()
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: cold-evidence
+        path: ${{ runner.temp }}/cold-evidence
+        retention-days: 5
