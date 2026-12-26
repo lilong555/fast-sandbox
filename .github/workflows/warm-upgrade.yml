@@ -1,0 +1,172 @@
+name: WarmPool member inventory across a controller upgrade
+'on':
+  push:
+    branches:
+    - validation/warm-upgrade-25613a9a
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 19
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: kubernetes-sigs/agent-sandbox
+        ref: 25613a9a6ff61888b1da81f59eea9a3618103217
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.27.4
+        cache-dependency-path: go.sum
+    - name: Build controller
+      run: |-
+        go version
+        git fetch --no-tags --depth=1 https://github.com/kubernetes-sigs/agent-sandbox.git 8aa38cbe4561a1358fa2e085eb572d3f937077af
+        git checkout --detach 8aa38cbe4561a1358fa2e085eb572d3f937077af
+        go build -o /tmp/previous ./cmd/agent-sandbox-controller
+        git checkout --detach 25613a9a6ff61888b1da81f59eea9a3618103217
+        go build -o /tmp/manager ./cmd/agent-sandbox-controller
+    - name: Start kind
+      run: |
+        curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+        echo '517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind' | sha256sum -c -
+        chmod +x /tmp/kind
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+        git checkout --detach 8aa38cbe4561a1358fa2e085eb572d3f937077af
+        kubectl create -f k8s/crds/
+        kubectl wait --for=condition=Established --timeout=50s crd --all
+        docker exec kind-control-plane crictl images
+        pause=$(docker exec kind-control-plane crictl images | awk '$1 ~ /\/pause$/ && $2 != "<none>" {print $1 ":" $2;exit}')
+        test -n "$pause"
+        echo "PAUSE=$pause" >> "$GITHUB_ENV"
+    - name: Observe upgrade, metadata edits, controller restart, steady state and replenishment
+      run: |
+        python3 -u - <<'PY'
+        import json, os, subprocess, time
+        def kubectl(*args, obj=None):
+            p = subprocess.run(['kubectl', *args], capture_output=True, text=True,
+                               input=json.dumps(obj) if obj else None, timeout=40)
+            if p.returncode:
+                raise RuntimeError((args,p.stderr))
+            return p.stdout
+        def get(*args):
+            return json.loads(kubectl("get", *args, "-ojson"))
+        def wait(f, what, seconds=80):
+            deadline = time.monotonic()+seconds
+            while not f():
+                if time.monotonic()>deadline:
+                    raise RuntimeError("timeout waiting for "+what)
+                time.sleep(0.6)
+        def create(kind, name, **spec):
+            return json.loads(kubectl("create","-f","-","-ojson",obj={
+                "apiVersion":"extensions.agents.x-k8s.io/v1beta1", "kind":kind,
+                "metadata":{"name":name}, "spec":spec}))
+        def template(name, version):
+            create("SandboxTemplate",name,podTemplate={"spec":{"containers":[{
+                "name":"runtime","image":os.environ["PAUSE"],"imagePullPolicy":"IfNotPresent",
+                "env":[{"name":"RUNTIME_VERSION","value":version}]}]}})
+        def pool(name,ref):
+            return create("SandboxWarmPool",name,replicas=1,sandboxTemplateRef={"name":ref})["metadata"]["uid"]
+        def ready(name):
+            status=get("sandboxwarmpool",name).get("status",{})
+            return status.get("readyReplicas")==1
+        def owned(uid):
+            return [s for s in get("sandboxes")["items"] if any(o["uid"]==uid and o.get("controller") for o in s["metadata"].get("ownerReferences",[]))]
+        def patch(kind, name, body):
+            return json.loads(kubectl('patch',kind,name,'--type=merge','-p',json.dumps(body),'-ojson'))
+        def fill(name, n):
+            wp=get("sandboxwarmpool",name)
+            st=wp.get("status",{})
+            return (st.get("observedGeneration")==wp["metadata"]["generation"] and
+                    st.get("replicas")==n and st.get("readyReplicas")==n)
+        def dns(sb):
+            return sb["spec"]["podTemplate"]["spec"].get("dnsPolicy","unset")
+        def identity(s):
+            return s["metadata"]["uid"]
+        def counts(name):
+            status=get("sandboxwarmpool",name)["status"]
+            return [status.get(k) for k in ("replicas","readyReplicas","updatedReplicas","updatedReadyReplicas")]
+        def snapshot(name,uid):
+            members=owned(uid)
+            return [(identity(s),dns(s),s["metadata"]["labels"]["agents.x-k8s.io/sandbox-template-hash"]) for s in members]
+        def metadata(name,step):
+            return patch("sandboxtemplate",name,{"spec":{"podTemplate":{"metadata":{"annotations":{"example.org/release":str(step)}}}}})
+
+        def start(path):
+            return subprocess.Popen([path,"--extensions=true","--leader-elect=false"],stdout=log,stderr=subprocess.STDOUT)
+        def stop(p):
+            p.terminate()
+            p.wait(timeout=25)
+        names=['mixed-a','mixed-b','mixed-c','explicit','untouched']
+        log=open('/tmp/controller.log','a')
+        p=start('/tmp/previous')
+        try:
+            pools={}
+            for name in names:
+                spec={'containers':[{'name':'runtime','image':os.environ['PAUSE'],'imagePullPolicy':'IfNotPresent'}]}
+                if name=='explicit':
+                    spec['dnsPolicy']='ClusterFirst'
+                create('SandboxTemplate',name,podTemplate={'spec':spec})
+                pools[name]=pool(name,name)
+            wait(lambda:all(fill(name,1) for name in names),'initial stock')
+            for name in names[:-1]:
+                patch('sandboxtemplate',name,{'spec':{'networkPolicy':{}}})
+            time.sleep(3)
+            for name in names:
+                patch('sandboxwarmpool',name,{'spec':{'replicas':2}})
+            wait(lambda:all(fill(name,2) for name in names),'initial scale')
+            initial={n:sorted(snapshot(n,pools[n])) for n in names}
+            for n,members in initial.items():
+                print('OLD',n,members)
+                assert len(members)==2 and len({s[2] for s in members})==1
+                if n.startswith('mixed'):
+                    assert sorted(s[1] for s in members)==['None','unset']
+            stop(p)
+            subprocess.run(['git','checkout','--detach','25613a9a6ff61888b1da81f59eea9a3618103217'],check=True)
+            kubectl('apply','--server-side','--force-conflicts','-f','k8s/crds/')
+            p=start('/tmp/manager')
+            def observe(tag):
+                for n,uid in pools.items():
+                    snapshot_now=sorted(snapshot(n,uid))
+                    same=sorted((x[0],x[1]) for x in initial[n])==sorted((x[0],x[1]) for x in snapshot_now)
+                    old=sum(x[2] in {s[2] for s in initial[n]} for x in snapshot_now)
+                    expect=sum((d!='None' if n!='untouched' else d=='None') for _,d,_ in snapshot_now)
+                    print('SAMPLE',tag,n,counts(n),'dns_matches',expect,'same_members',same,'old_labels',old)
+            time.sleep(9)
+            observe('upgraded')
+            for n in names: metadata(n,1)
+            time.sleep(5)
+            observe('annotated')
+            for i in range(2,7):
+                for n in names[:3]:
+                    metadata(n,i)
+                time.sleep(1)
+                print('COUNTS',i,[counts(n)[2:] for n in names[:3]])
+            stop(p)
+            p=start('/tmp/manager')
+            time.sleep(12)
+            observe('restarted')
+            time.sleep(22)
+            observe('idle')
+            assert p.poll() is None
+            for i,n in enumerate(names[:3]):
+                old_ids={x[0] for x in initial[n]}
+                claim=create('SandboxClaim','handoff-'+str(i),warmPoolRef={'name':n})
+                wait(lambda:owned(identity(claim)),'claim')
+                selected=owned(identity(claim))[0]
+                print('HANDOFF',n,identity(selected) in old_ids,dns(selected))
+                wait(lambda: fill(n,2) and len(owned(pools[n]))==2,'refill')
+            time.sleep(5)
+            observe('refilled')
+        finally:
+            if p.poll() is None: stop(p)
+            log.close()
+        PY
+    - name: Diagnostics
+      if: failure()
+      run: |
+        tail -80 /tmp/controller.log || true
+        kubectl get sandboxwarmpools,sandboxes,sandboxclaims,pods -owide || true
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -40 || true
+    if: github.repository == 'lilong555/fast-sandbox'
