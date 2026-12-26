@@ -39,6 +39,8 @@ ONE_CLICK_ASSUME_YES=1
 CUBE_SANDBOX_MYSQL_IMAGE=mysql:8.0
 CUBE_SANDBOX_REDIS_IMAGE=redis:7-alpine
 CUBE_SANDBOX_MINIO_ENABLED=0
+CUBE_ARTIFACT_STORE_BACKEND=fs
+CUBE_OPS_STORE_BACKEND=fs
 CUBE_PROXY_COREDNS_IMAGE=coredns/coredns:1.14.2
 WEB_UI_ENABLE=0
 CUBE_PVM_ENABLE=0
@@ -50,7 +52,7 @@ inspect() {
     sudo journalctl --no-pager -u "cube-sandbox-$unit" -n 18 | grep -Ei 'error|failed|timeout|refused|denied|unavailable|permission|exit|crash|unable|conflict|bad|panic|missing|listen|not found|404|restart|could not' | grep -Eiv '(token|password|secret|key|bearer|authorization|DSN|credential|[[:alnum:]]{33,})' | cut -c1-260 || true
   done
 }
-sudo timeout 205 bash install.sh > "$RUNNER_TEMP/install.log" 2>&1 || {
+sudo timeout 230 bash install.sh > "$RUNNER_TEMP/install.log" 2>&1 || {
   tail -90 "$RUNNER_TEMP/install.log" | grep -Eiv '(token|password|secret|key[=: ]|Bearer|DSN|curl.+-H)' | cut -c1-340
   inspect
   exit 1

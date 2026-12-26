@@ -2,7 +2,7 @@ name: CubeSandbox Go SDK and Eino tool lifecycle
 'on':
   push:
     branches:
-    - validation/eino-kvm-go091-b
+    - validation/eino-kvm-go091-c
 permissions:
   contents: read
 jobs:

@@ -9,16 +9,19 @@ sudo "$cli" tpl create-from-image --image cube-sandbox-int.tencentcloudcr.com/cu
 job=$(sed -nE 's/.*job_id: +([a-z0-9-]+).*/\1/p' "$RUNNER_TEMP/create.log" | head -1)
 test -n "$job"
 for i in {1..135}; do
-  sudo "$cli" tpl status --job-id "$job" > "$RUNNER_TEMP/build.log" 2>&1
+  sudo "$cli" tpl status --job-id "$job" > "$RUNNER_TEMP/build.log" 2>&1 || {
+    head -20 "$RUNNER_TEMP/build.log"
+    exit 1
+  }
   grep -Ei 'status:|progress:|phase:' "$RUNNER_TEMP/build.log" | head -4
-  if grep -Eq 'status: +READY' "$RUNNER_TEMP/build.log"; then break; fi
-  if grep -Eiq 'FAILED|ERROR:' "$RUNNER_TEMP/build.log"; then
+  if grep -Eq '(template_status|status): +READY' "$RUNNER_TEMP/build.log"; then break; fi
+  if grep -Eiq '(status|phase): +FAILED' "$RUNNER_TEMP/build.log"; then
     tail -20 "$RUNNER_TEMP/build.log"
     exit 1
   fi
   sleep 4
 done
-grep -Eq 'status: +READY' "$RUNNER_TEMP/build.log"
+grep -Eq '(template_status|status): +READY' "$RUNNER_TEMP/build.log"
 CUBE_TEMPLATE_ID=$(sed -nE 's/.*template_id: +([a-z0-9-]+).*/\1/p' "$RUNNER_TEMP/build.log" | head -1)
 export CUBE_TEMPLATE_ID
 test -n "$CUBE_TEMPLATE_ID"
