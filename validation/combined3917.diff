@@ -1,0 +1,832 @@
+diff --git a/kubernetes/AGENTS.md b/kubernetes/AGENTS.md
+index 70d14828b..284a26270 100644
+--- a/kubernetes/AGENTS.md
++++ b/kubernetes/AGENTS.md
+@@ -48,6 +48,7 @@ The controller communicates allocation state through annotations on BatchSandbox
+ 
+ - `sandbox.opensandbox.io/alloc-status`: current pool allocation. Legacy pods-only JSON such as `{"pods":["pod-1","pod-2"]}` remains accepted and readable. Current controller writes add `poolRef` and `generation`: `{"pods":["pod-1","pod-2"],"poolRef":"pool-a","generation":42}`. `generation` traces the BatchSandbox generation for the write; it is not an evidence-freshness predicate.
+ - `sandbox.opensandbox.io/alloc-release`: JSON `{"pods":["pod-3"]}` — pods released back to pool
++- `sandbox.opensandbox.io/task-bindings`: JSON `{"<sandbox>-0":"pod-1"}` — task name to the Pod name its task was dispatched to, written by the BatchSandbox controller before dispatch. Recovery uses it to fail and release a task whose Pod is terminal (evicted or completed) or gone, which no task-executor can report
+ - `sandbox.opensandbox.io/endpoints`: JSON endpoint list consumed by server-side endpoint resolution
+ 
+ Pod recovery (stuck provisioning pods) deliberately keeps its timer and replacement budget in memory, keyed by pod creation timestamp and sandbox generation — it performs no apiserver writes of its own.
+diff --git a/kubernetes/internal/controller/apis.go b/kubernetes/internal/controller/apis.go
+index 902a6712d..6d344999f 100644
+--- a/kubernetes/internal/controller/apis.go
++++ b/kubernetes/internal/controller/apis.go
+@@ -27,6 +27,7 @@ const (
+ 	annoAllocStatusKey           = utils.AnnotationAllocationStatus
+ 	annoAllocReleaseKey          = "sandbox.opensandbox.io/alloc-release"
+ 	annoAllocReleasedKey         = "sandbox.opensandbox.io/alloc-released"
++	annoTaskBindingsKey          = "sandbox.opensandbox.io/task-bindings"
+ 	labelBatchSandboxPodIndexKey = "batch-sandbox.sandbox.opensandbox.io/pod-index"
+ 	labelBatchSandboxNameKey     = "batch-sandbox.sandbox.opensandbox.io/name"
+ 	labelPrivilegedNodeAccess    = "sandbox.opensandbox.io/privileged-node-access"
+diff --git a/kubernetes/internal/controller/batchsandbox_controller.go b/kubernetes/internal/controller/batchsandbox_controller.go
+index 22667ca94..633bfdc6c 100644
+--- a/kubernetes/internal/controller/batchsandbox_controller.go
++++ b/kubernetes/internal/controller/batchsandbox_controller.go
+@@ -563,7 +563,11 @@ func (r *BatchSandboxReconciler) getTaskScheduler(ctx context.Context, batchSbx
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		sc, err := taskscheduler.NewTaskScheduler(key, taskSpecs, pods, policy, log)
++		bindings, err := parseTaskBindings(batchSbx)
++		if err != nil {
++			return nil, err
++		}
++		sc, err := taskscheduler.NewTaskScheduler(key, taskSpecs, pods, policy, bindings, log)
+ 		if err != nil {
+ 			return nil, fmt.Errorf("new task scheduler err %w", err)
+ 		}
+@@ -615,6 +619,9 @@ func (r *BatchSandboxReconciler) scheduleTasks(ctx context.Context, tSch tasksch
+ 	if err := tSch.Schedule(); err != nil {
+ 		return nil, err
+ 	}
++	if err := r.persistTaskBindings(ctx, tSch, batchSbx); err != nil {
++		return nil, err
++	}
+ 	tasks := tSch.ListTask()
+ 	toReleasedPods := []string{}
+ 	var (
+@@ -664,6 +671,28 @@ func (r *BatchSandboxReconciler) scheduleTasks(ctx context.Context, tSch tasksch
+ 	}, nil
+ }
+ 
++// patchFencedAnnotation sets one annotation, fenced on batchSbx's
++// resourceVersion. On success batchSbx takes the patched metadata, so the
++// status patch later in the same reconcile, guarded by the same
++// resourceVersion, neither conflicts with this write nor overwrites a
++// concurrent one.
++func (r *BatchSandboxReconciler) patchFencedAnnotation(ctx context.Context, batchSbx *sandboxv1alpha1.BatchSandbox, key, value string) error {
++	body := utils.DumpJSON(struct {
++		MetaData metav1.ObjectMeta `json:"metadata"`
++	}{
++		MetaData: metav1.ObjectMeta{
++			ResourceVersion: batchSbx.ResourceVersion,
++			Annotations:     map[string]string{key: value},
++		},
++	})
++	patched := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Namespace: batchSbx.Namespace, Name: batchSbx.Name}}
++	if err := r.Client.Patch(ctx, patched, client.RawPatch(types.MergePatchType, []byte(body))); err != nil {
++		return err
++	}
++	batchSbx.ObjectMeta = patched.ObjectMeta
++	return nil
++}
++
+ func (r *BatchSandboxReconciler) getTasksCleanupUnfinished(batchSbx *sandboxv1alpha1.BatchSandbox, tSch taskscheduler.TaskScheduler) []taskscheduler.Task {
+ 	var notReleased []taskscheduler.Task
+ 	for _, task := range tSch.ListTask() {
+@@ -674,11 +703,7 @@ func (r *BatchSandboxReconciler) getTasksCleanupUnfinished(batchSbx *sandboxv1al
+ 	return notReleased
+ }
+ 
+-// releasePods adds toReleasePods to the release annotation. The patch carries
+-// batchSbx's resourceVersion and, once it succeeds, batchSbx takes the patched
+-// metadata, so the status patch later in this reconcile, which is guarded by
+-// the same resourceVersion, neither conflicts with this write nor overwrites a
+-// concurrent one.
++// releasePods adds toReleasePods to the release annotation.
+ func (r *BatchSandboxReconciler) releasePods(ctx context.Context, batchSbx *sandboxv1alpha1.BatchSandbox, toReleasePods []string) error {
+ 	released, err := parseSandboxReleased(batchSbx)
+ 	if err != nil {
+@@ -697,27 +722,10 @@ func (r *BatchSandboxReconciler) releasePods(ctx context.Context, batchSbx *sand
+ 	if err != nil {
+ 		return fmt.Errorf("Failed to marshal released pod names: %v", err)
+ 	}
+-	body := utils.DumpJSON(struct {
+-		MetaData metav1.ObjectMeta `json:"metadata"`
+-	}{
+-		MetaData: metav1.ObjectMeta{
+-			ResourceVersion: batchSbx.ResourceVersion,
+-			Annotations: map[string]string{
+-				annoAllocReleaseKey: string(raw),
+-			},
+-		},
+-	})
+-	b := &sandboxv1alpha1.BatchSandbox{
+-		ObjectMeta: metav1.ObjectMeta{
+-			Namespace: batchSbx.Namespace,
+-			Name:      batchSbx.Name,
+-		},
+-	}
+-	if err := r.Client.Patch(ctx, b, client.RawPatch(types.MergePatchType, []byte(body))); err != nil {
++	if err := r.patchFencedAnnotation(ctx, batchSbx, annoAllocReleaseKey, string(raw)); err != nil {
+ 		r.Recorder.Eventf(batchSbx, corev1.EventTypeWarning, eventReasonFailedRelease, "Failed to release pods: %v", err)
+ 		return err
+ 	}
+-	batchSbx.ObjectMeta = b.ObjectMeta
+ 	r.Recorder.Eventf(batchSbx, corev1.EventTypeNormal, eventReasonPodReleased, "Released %d pod(s) back to pool: %v", len(newlyReleased), newlyReleased)
+ 	return nil
+ }
+diff --git a/kubernetes/internal/controller/batchsandbox_controller_test.go b/kubernetes/internal/controller/batchsandbox_controller_test.go
+index 29bf5d06c..4736b8c40 100644
+--- a/kubernetes/internal/controller/batchsandbox_controller_test.go
++++ b/kubernetes/internal/controller/batchsandbox_controller_test.go
+@@ -696,6 +696,7 @@ func TestBatchSandboxReconciler_scheduleTasks(t *testing.T) {
+ 				tSch: func() taskscheduler.TaskScheduler {
+ 					mockSche := mock_scheduler.NewMockTaskScheduler(ctrl)
+ 					mockSche.EXPECT().Schedule().Return(nil).Times(1)
++					mockSche.EXPECT().NewBindings().Return(nil).Times(1)
+ 					mockTask := mock_scheduler.NewMockTask(ctrl)
+ 					mockTask.EXPECT().GetState().Return(taskscheduler.SucceedTaskState).Times(1)
+ 					mockTask.EXPECT().IsResourceReleased().Return(true).Times(1)
+diff --git a/kubernetes/internal/controller/batchsandbox_pause_resume.go b/kubernetes/internal/controller/batchsandbox_pause_resume.go
+index 3e7486d2b..e28b6661e 100644
+--- a/kubernetes/internal/controller/batchsandbox_pause_resume.go
++++ b/kubernetes/internal/controller/batchsandbox_pause_resume.go
+@@ -590,6 +590,10 @@ func (r *BatchSandboxReconciler) completePause(ctx context.Context, bs *sandboxv
+ 	}
+ 
+ 	r.deleteTaskScheduler(ctx, bs)
++	// Resume starts new Pods; bindings to the paused ones would fail the tasks.
++	if err := r.clearTaskBindings(ctx, bs); err != nil {
++		return err
++	}
+ 
+ 	var latest *sandboxv1alpha1.BatchSandbox
+ 	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+diff --git a/kubernetes/internal/controller/batchsandbox_pause_resume_test.go b/kubernetes/internal/controller/batchsandbox_pause_resume_test.go
+index 334f03a38..855231160 100644
+--- a/kubernetes/internal/controller/batchsandbox_pause_resume_test.go
++++ b/kubernetes/internal/controller/batchsandbox_pause_resume_test.go
+@@ -100,6 +100,15 @@ func (f *forbiddenTaskScheduler) AddTasks(_ []*taskexecutor.Task) error {
+ 	return nil
+ }
+ 
++func (f *forbiddenTaskScheduler) NewBindings() map[string]string {
++	f.t.Fatalf("task scheduler should not report bindings while sandbox is paused")
++	return nil
++}
++
++func (f *forbiddenTaskScheduler) Dispatch(_ []string) {
++	f.t.Fatalf("task scheduler should not dispatch tasks while sandbox is paused")
++}
++
+ type fakeSchedulerTask struct {
+ 	name     string
+ 	state    taskscheduler.TaskState
+@@ -156,6 +165,12 @@ func (r *recordingTaskScheduler) AddTasks(_ []*taskexecutor.Task) error {
+ 	return nil
+ }
+ 
++func (r *recordingTaskScheduler) NewBindings() map[string]string {
++	return nil
++}
++
++func (r *recordingTaskScheduler) Dispatch(_ []string) {}
++
+ // ---------- dispatchPauseResume 5-case tests ----------
+ 
+ func TestApplyPodLabelOverridesForRecreatedDedicatedPod(t *testing.T) {
+@@ -1732,7 +1747,8 @@ func TestCompletePause_PooledModeClearsTaskScheduler(t *testing.T) {
+ 			Generation: 3,
+ 			UID:        "test-uid",
+ 			Annotations: map[string]string{
+-				annoAllocStatusKey: `{"pods":["pool-pod"]}`,
++				annoAllocStatusKey:  `{"pods":["pool-pod"]}`,
++				annoTaskBindingsKey: `{"test-bs-0":"pool-pod"}`,
+ 			},
+ 		},
+ 		Spec: sandboxv1alpha1.BatchSandboxSpec{
+@@ -1779,6 +1795,7 @@ func TestCompletePause_PooledModeClearsTaskScheduler(t *testing.T) {
+ 	require.NotNil(t, updated.Spec.Template)
+ 	assert.Equal(t, "pool-image:latest", updated.Spec.Template.Spec.Containers[0].Image)
+ 	assert.NotContains(t, updated.Annotations, annoAllocReleaseKey)
++	assert.NotContains(t, updated.Annotations, annoTaskBindingsKey, "resume must not recover bindings to the paused Pods")
+ 
+ 	_, ok := r.taskSchedulers.Load(key)
+ 	assert.False(t, ok, "completePause should clear the stale in-memory task scheduler")
+diff --git a/kubernetes/internal/controller/batchsandbox_task_bindings.go b/kubernetes/internal/controller/batchsandbox_task_bindings.go
+new file mode 100644
+index 000000000..fff7c3bf9
+--- /dev/null
++++ b/kubernetes/internal/controller/batchsandbox_task_bindings.go
+@@ -0,0 +1,77 @@
++// Copyright 2025 The OpenSandbox Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package controller
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"maps"
++	"slices"
++
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/types"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
++	taskscheduler "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/scheduler"
++)
++
++// parseTaskBindings returns a non-nil map even without the annotation, so
++// sandboxes created before it also start recording bindings.
++func parseTaskBindings(obj metav1.Object) (map[string]string, error) {
++	bindings := map[string]string{}
++	if raw := obj.GetAnnotations()[annoTaskBindingsKey]; raw != "" {
++		if err := json.Unmarshal([]byte(raw), &bindings); err != nil {
++			return nil, fmt.Errorf("parse %s: %w", annoTaskBindingsKey, err)
++		}
++	}
++	return bindings, nil
++}
++
++// persistTaskBindings records new task-to-Pod bindings before dispatching
++// them: otherwise only task-executor knows them, and after a controller
++// restart a task on an evicted or deleted Pod could never be released.
++func (r *BatchSandboxReconciler) persistTaskBindings(ctx context.Context, tSch taskscheduler.TaskScheduler, batchSbx *sandboxv1alpha1.BatchSandbox) error {
++	newBindings := tSch.NewBindings()
++	if len(newBindings) == 0 {
++		return nil
++	}
++	bindings, err := parseTaskBindings(batchSbx)
++	if err != nil {
++		return err
++	}
++	maps.Copy(bindings, newBindings)
++	raw, err := json.Marshal(bindings)
++	if err != nil {
++		return err
++	}
++	if err := r.patchFencedAnnotation(ctx, batchSbx, annoTaskBindingsKey, string(raw)); err != nil {
++		return fmt.Errorf("persist task bindings: %w", err)
++	}
++	tSch.Dispatch(slices.Collect(maps.Keys(newBindings)))
++	return nil
++}
++
++func (r *BatchSandboxReconciler) clearTaskBindings(ctx context.Context, batchSbx *sandboxv1alpha1.BatchSandbox) error {
++	if _, ok := batchSbx.GetAnnotations()[annoTaskBindingsKey]; !ok {
++		return nil
++	}
++	patch := fmt.Appendf(nil, `{"metadata":{"annotations":{%q:null}}}`, annoTaskBindingsKey)
++	if err := r.Patch(ctx, batchSbx, client.RawPatch(types.MergePatchType, patch)); err != nil {
++		return fmt.Errorf("clear task bindings: %w", err)
++	}
++	return nil
++}
+diff --git a/kubernetes/internal/controller/batchsandbox_task_bindings_test.go b/kubernetes/internal/controller/batchsandbox_task_bindings_test.go
+new file mode 100644
+index 000000000..1eb1c5a79
+--- /dev/null
++++ b/kubernetes/internal/controller/batchsandbox_task_bindings_test.go
+@@ -0,0 +1,163 @@
++// Copyright 2025 The OpenSandbox Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package controller
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"net"
++	"net/http"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++	corev1 "k8s.io/api/core/v1"
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/types"
++	"k8s.io/utils/ptr"
++	ctrl "sigs.k8s.io/controller-runtime"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
++)
++
++// The executor port is fixed, so a dedicated loopback IP avoids collisions.
++const taskBindingTestPodIP = "127.0.0.42"
++
++// startFakeTaskExecutor serves an executor that reports every set task as
++// running; closing the returned server stops it as an eviction would.
++func startFakeTaskExecutor(t *testing.T) *http.Server {
++	t.Helper()
++	var mu sync.Mutex
++	var tasks []map[string]any
++	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		mu.Lock()
++		defer mu.Unlock()
++		if r.URL.Path == "/setTasks" {
++			_ = json.NewDecoder(r.Body).Decode(&tasks)
++			for _, task := range tasks {
++				task["processStatus"] = map[string]any{"running": map[string]any{"startedAt": time.Now()}}
++			}
++		}
++		_ = json.NewEncoder(w).Encode(tasks)
++	})}
++	ln, err := net.Listen("tcp", net.JoinHostPort(taskBindingTestPodIP, "5758"))
++	require.NoError(t, err)
++	go func() { _ = srv.Serve(ln) }()
++	t.Cleanup(func() { _ = srv.Close() })
++	return srv
++}
++
++// runThenEvictTask starts the sandbox's task, then evicts its Pod the way the
++// kubelet does: the executor stops and the Pod turns terminal but keeps its IP
++// and gets no deletionTimestamp. restart drops the in-memory scheduler.
++func runThenEvictTask(t *testing.T, sandbox *sandboxv1alpha1.BatchSandbox, pod *corev1.Pod, restart bool) (*BatchSandboxReconciler, ctrl.Request) {
++	t.Helper()
++	ctx := context.Background()
++	executor := startFakeTaskExecutor(t)
++	r := newTestReconciler(sandbox, pod)
++	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sandbox)}
++	for i := 0; i < 2; i++ { // dispatch, then observe the task running
++		_, err := r.Reconcile(ctx, req)
++		require.NoError(t, err)
++	}
++	got := &sandboxv1alpha1.BatchSandbox{}
++	require.NoError(t, r.Get(ctx, req.NamespacedName, got))
++	require.Equal(t, int32(1), got.Status.TaskRunning)
++	bindings, err := parseTaskBindings(got)
++	require.NoError(t, err)
++	require.Equal(t, map[string]string{sandbox.Name + "-0": pod.Name}, bindings)
++
++	require.NoError(t, executor.Close())
++	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pod), pod))
++	pod.Status.Phase = corev1.PodSucceeded
++	require.NoError(t, r.Status().Update(ctx, pod))
++	if restart {
++		r.taskSchedulers.Delete(req.String())
++	}
++	return r, req
++}
++
++func taskBindingTestSandbox(name string) (*sandboxv1alpha1.BatchSandbox, *corev1.Pod) {
++	sandbox := &sandboxv1alpha1.BatchSandbox{
++		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: types.UID(name),
++			Finalizers: []string{finalizerTaskCleanup}},
++		Spec: sandboxv1alpha1.BatchSandboxSpec{Replicas: ptr.To(int32(1)),
++			Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "img"}}}},
++			TaskTemplate: &sandboxv1alpha1.TaskTemplateSpec{
++				Spec: sandboxv1alpha1.TaskSpec{Process: &sandboxv1alpha1.ProcessTask{Command: []string{"sleep", "3600"}}},
++			}},
++	}
++	pod := &corev1.Pod{
++		ObjectMeta: metav1.ObjectMeta{Name: name + "-0", Namespace: "default", UID: types.UID(name + "-0"),
++			Labels: map[string]string{labelBatchSandboxNameKey: name, labelBatchSandboxPodIndexKey: "0"},
++			OwnerReferences: []metav1.OwnerReference{{APIVersion: "sandbox.opensandbox.io/v1alpha1", Kind: "BatchSandbox",
++				Name: name, UID: sandbox.UID, Controller: ptr.To(true)}}},
++		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "img"}}},
++		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: taskBindingTestPodIP,
++			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
++	}
++	return sandbox, pod
++}
++
++// A task sandbox whose Pod is evicted must stay deletable, with and without a
++// controller restart in between.
++func TestDeletingTaskSandboxWithEvictedPod(t *testing.T) {
++	for _, restart := range []bool{false, true} {
++		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
++			ctx := context.Background()
++			sandbox, pod := taskBindingTestSandbox("evicted")
++			r, req := runThenEvictTask(t, sandbox, pod, restart)
++			got := &sandboxv1alpha1.BatchSandbox{}
++			require.NoError(t, r.Get(ctx, req.NamespacedName, got))
++			require.NoError(t, r.Delete(ctx, got))
++
++			for i := 0; i < 6; i++ {
++				_, err := r.Reconcile(ctx, req)
++				require.NoError(t, err)
++				if apierrors.IsNotFound(r.Get(ctx, req.NamespacedName, got)) {
++					return
++				}
++			}
++			t.Fatalf("sandbox still terminating with finalizers %v", got.Finalizers)
++		})
++	}
++}
++
++// After a restart, a pooled Release sandbox must fail the task on an evicted
++// Pod and hand that Pod back, instead of failing recovery forever.
++func TestPooledTaskOnEvictedPodIsReleasedAfterRestart(t *testing.T) {
++	sandbox, pod := taskBindingTestSandbox("pooled")
++	sandbox.Spec.Template = nil
++	sandbox.Spec.PoolRef = "pool-a"
++	sandbox.Spec.TaskResourcePolicyWhenCompleted = ptr.To(sandboxv1alpha1.TaskResourcePolicyRelease)
++	setSandboxAllocation(sandbox, sandboxAllocation{Pods: []string{pod.Name}})
++	pod.OwnerReferences = nil
++	pod.Labels = map[string]string{labelPoolName: "pool-a"}
++	r, req := runThenEvictTask(t, sandbox, pod, true)
++
++	ctx := context.Background()
++	_, err := r.Reconcile(ctx, req)
++	require.NoError(t, err)
++	got := &sandboxv1alpha1.BatchSandbox{}
++	require.NoError(t, r.Get(ctx, req.NamespacedName, got))
++	require.Equal(t, int32(1), got.Status.TaskFailed)
++	release, err := parseSandboxReleased(got)
++	require.NoError(t, err)
++	require.Equal(t, []string{pod.Name}, release.Pods)
++}
+diff --git a/kubernetes/internal/scheduler/default_scheduler.go b/kubernetes/internal/scheduler/default_scheduler.go
+index e692f8b17..80b15f6cc 100644
+--- a/kubernetes/internal/scheduler/default_scheduler.go
++++ b/kubernetes/internal/scheduler/default_scheduler.go
+@@ -102,6 +102,10 @@ func (t *taskNode) GetTerminatedMessage() string {
+ 	return ""
+ }
+ 
++func (t *taskNode) awaitingDispatch() bool {
++	return t.newAssignment && !t.IsResourceReleased()
++}
++
+ func (t *taskNode) isTaskCompleted() bool {
+ 	return t.tState == SucceedTaskState || t.tState == FailedTaskState
+ }
+@@ -196,9 +200,10 @@ type defaultTaskScheduler struct {
+ 	resPolicyWhenTaskComplete sandboxv1alpha1.TaskResourcePolicy
+ 	name                      string
+ 	logger                    logr.Logger
++	persistBindings           bool
+ }
+ 
+-func newTaskScheduler(name string, tasks []*api.Task, pods []*corev1.Pod, resPolicyWhenTaskComplete sandboxv1alpha1.TaskResourcePolicy, logger logr.Logger) (*defaultTaskScheduler, error) {
++func newTaskScheduler(name string, tasks []*api.Task, pods []*corev1.Pod, resPolicyWhenTaskComplete sandboxv1alpha1.TaskResourcePolicy, persisted map[string]string, logger logr.Logger) (*defaultTaskScheduler, error) {
+ 	sch := &defaultTaskScheduler{
+ 		allPods:                   pods,
+ 		maxConcurrency:            defaultSchConcurrency,
+@@ -207,6 +212,7 @@ func newTaskScheduler(name string, tasks []*api.Task, pods []*corev1.Pod, resPol
+ 		resPolicyWhenTaskComplete: resPolicyWhenTaskComplete,
+ 		name:                      name,
+ 		logger:                    logger,
++		persistBindings:           persisted != nil,
+ 	}
+ 	taskNodes, err := initTaskNodes(tasks)
+ 	if err != nil {
+@@ -217,7 +223,7 @@ func newTaskScheduler(name string, tasks []*api.Task, pods []*corev1.Pod, resPol
+ 	logger.Info("successfully init task nodes", "scheduler", name, "size", len(taskNodes))
+ 	// TODO: Optimization – skip recovery for a brand-new scheduler.
+ 	// Recovery is unnecessary in this case and incurs significant overhead.
+-	if err := sch.recover(); err != nil {
++	if err := sch.recover(persisted); err != nil {
+ 		return nil, fmt.Errorf("scheduler: failed to recover, err %w", err)
+ 	}
+ 	logger.Info("successfully recover", "scheduler", name)
+@@ -259,6 +265,28 @@ func (sch *defaultTaskScheduler) AddTasks(tasks []*api.Task) error {
+ 	return nil
+ }
+ 
++func (sch *defaultTaskScheduler) NewBindings() map[string]string {
++	bindings := make(map[string]string)
++	for _, tNode := range sch.taskNodes {
++		if tNode.awaitingDispatch() {
++			bindings[tNode.Name] = tNode.PodName
++		}
++	}
++	return bindings
++}
++
++func (sch *defaultTaskScheduler) Dispatch(taskNames []string) {
++	nodes := make([]*taskNode, 0, len(taskNames))
++	for _, name := range taskNames {
++		if tNode := sch.taskNodeByNameIndex[name]; tNode != nil {
++			nodes = append(nodes, tNode)
++		}
++	}
++	sch.forEachConcurrently(nodes, func(node *taskNode) {
++		scheduleSingleTaskNode(node, sch.taskClientCreator, sch.resPolicyWhenTaskComplete, sch.logger)
++	})
++}
++
+ func (sch *defaultTaskScheduler) ListTask() []Task {
+ 	ret := make([]Task, len(sch.taskNodes), len(sch.taskNodes))
+ 	for i := range sch.taskNodes {
+@@ -335,8 +363,10 @@ func (sch *defaultTaskScheduler) collectTaskStatus(taskNodes []*taskNode) {
+ }
+ 
+ // A terminating Pod can still report its IP after its network has been torn down.
++// A Failed or Succeeded Pod (e.g. evicted) keeps its IP but never runs again.
+ func hasTaskEndpoint(pod *corev1.Pod) bool {
+-	return pod.DeletionTimestamp == nil && pod.Status.PodIP != ""
++	return pod.DeletionTimestamp == nil && pod.Status.PodIP != "" &&
++		pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded
+ }
+ 
+ // hasValidPodBinding reports whether the pod the task node is bound to still
+@@ -401,27 +431,35 @@ func parsePodTaskState(status *corev1.PodStatus) TaskState {
+ 
+ func (sch *defaultTaskScheduler) scheduleTaskNodes() error {
+ 	sch.freePods = assignTaskNodes(sch.taskNodes, sch.freePods, sch.logger)
++	sch.forEachConcurrently(sch.taskNodes, func(node *taskNode) {
++		// This sender-side snapshot check can race with Pod replacement; closing
++		// that window requires owner fencing in the task-executor.
++		if node.IP != "" && !node.IsResourceReleased() && !sch.hasValidPodBinding(node) {
++			sch.releaseMissingPod(node)
++		}
++		if sch.persistBindings && node.awaitingDispatch() && node.DeletionTimestamp == nil {
++			return // sent by Dispatch once the binding is recorded
++		}
++		scheduleSingleTaskNode(node, sch.taskClientCreator, sch.resPolicyWhenTaskComplete, sch.logger)
++	})
++	return nil
++}
++
++func (sch *defaultTaskScheduler) forEachConcurrently(nodes []*taskNode, fn func(*taskNode)) {
+ 	semaphore := make(chan struct{}, sch.maxConcurrency)
+ 	var wg sync.WaitGroup
+-	for idx := range sch.taskNodes {
+-		tNode := sch.taskNodes[idx]
++	for _, node := range nodes {
+ 		semaphore <- struct{}{}
+ 		wg.Add(1)
+-		go func(node *taskNode) {
++		go func() {
+ 			defer func() {
+ 				<-semaphore
+ 				wg.Done()
+ 			}()
+-			// This sender-side snapshot check can race with Pod replacement; closing
+-			// that window requires owner fencing in the task-executor.
+-			if node.IP != "" && !node.IsResourceReleased() && !sch.hasValidPodBinding(node) {
+-				sch.releaseMissingPod(node)
+-			}
+-			scheduleSingleTaskNode(node, sch.taskClientCreator, sch.resPolicyWhenTaskComplete, sch.logger)
+-		}(tNode)
++			fn(node)
++		}()
+ 	}
+ 	wg.Wait()
+-	return nil
+ }
+ 
+ func (sch *defaultTaskScheduler) refreshFreePods() {
+@@ -446,7 +484,7 @@ func assignTaskNodes(taskNodes []*taskNode, freePods []*corev1.Pod, log logr.Log
+ 		if len(freePods) == 0 {
+ 			break
+ 		}
+-		if tNode.IP != "" {
++		if tNode.IP != "" || tNode.IsResourceReleased() {
+ 			continue
+ 		}
+ 		pod := freePods[0]
+diff --git a/kubernetes/internal/scheduler/interface.go b/kubernetes/internal/scheduler/interface.go
+index 917884c59..a1b101bee 100644
+--- a/kubernetes/internal/scheduler/interface.go
++++ b/kubernetes/internal/scheduler/interface.go
+@@ -31,8 +31,13 @@ type TaskScheduler interface {
+ 	// Tasks whose names are already tracked are silently skipped, making this
+ 	// safe to call with the full task list during a scale-out reconciliation.
+ 	AddTasks(tasks []*apis.Task) error
++	// NewBindings returns task name to Pod name for tasks assigned but not yet dispatched.
++	NewBindings() map[string]string
++	Dispatch(taskNames []string)
+ }
+ 
+-func NewTaskScheduler(name string, tasks []*apis.Task, pods []*corev1.Pod, resPolicyWhenTaskCompleted sandboxv1alpha1.TaskResourcePolicy, logger logr.Logger) (TaskScheduler, error) {
+-	return newTaskScheduler(name, tasks, pods, resPolicyWhenTaskCompleted, logger)
++// NewTaskScheduler builds a scheduler and recovers its state. persisted maps
++// task names to recorded Pod names; non-nil makes new tasks wait for Dispatch.
++func NewTaskScheduler(name string, tasks []*apis.Task, pods []*corev1.Pod, resPolicyWhenTaskCompleted sandboxv1alpha1.TaskResourcePolicy, persisted map[string]string, logger logr.Logger) (TaskScheduler, error) {
++	return newTaskScheduler(name, tasks, pods, resPolicyWhenTaskCompleted, persisted, logger)
+ }
+diff --git a/kubernetes/internal/scheduler/mock/interface.go b/kubernetes/internal/scheduler/mock/interface.go
+index d0b3c8db2..b817c6b23 100644
+--- a/kubernetes/internal/scheduler/mock/interface.go
++++ b/kubernetes/internal/scheduler/mock/interface.go
+@@ -51,6 +51,18 @@ func (mr *MockTaskSchedulerMockRecorder) AddTasks(tasks interface{}) *gomock.Cal
+ 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddTasks", reflect.TypeOf((*MockTaskScheduler)(nil).AddTasks), tasks)
+ }
+ 
++// Dispatch mocks base method.
++func (m *MockTaskScheduler) Dispatch(taskNames []string) {
++	m.ctrl.T.Helper()
++	m.ctrl.Call(m, "Dispatch", taskNames)
++}
++
++// Dispatch indicates an expected call of Dispatch.
++func (mr *MockTaskSchedulerMockRecorder) Dispatch(taskNames interface{}) *gomock.Call {
++	mr.mock.ctrl.T.Helper()
++	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Dispatch", reflect.TypeOf((*MockTaskScheduler)(nil).Dispatch), taskNames)
++}
++
+ // ListTask mocks base method.
+ func (m *MockTaskScheduler) ListTask() []scheduler.Task {
+ 	m.ctrl.T.Helper()
+@@ -65,6 +77,20 @@ func (mr *MockTaskSchedulerMockRecorder) ListTask() *gomock.Call {
+ 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListTask", reflect.TypeOf((*MockTaskScheduler)(nil).ListTask))
+ }
+ 
++// NewBindings mocks base method.
++func (m *MockTaskScheduler) NewBindings() map[string]string {
++	m.ctrl.T.Helper()
++	ret := m.ctrl.Call(m, "NewBindings")
++	ret0, _ := ret[0].(map[string]string)
++	return ret0
++}
++
++// NewBindings indicates an expected call of NewBindings.
++func (mr *MockTaskSchedulerMockRecorder) NewBindings() *gomock.Call {
++	mr.mock.ctrl.T.Helper()
++	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NewBindings", reflect.TypeOf((*MockTaskScheduler)(nil).NewBindings))
++}
++
+ // Schedule mocks base method.
+ func (m *MockTaskScheduler) Schedule() error {
+ 	m.ctrl.T.Helper()
+diff --git a/kubernetes/internal/scheduler/recovery.go b/kubernetes/internal/scheduler/recovery.go
+index 2c7dc5e85..fcae2dfec 100644
+--- a/kubernetes/internal/scheduler/recovery.go
++++ b/kubernetes/internal/scheduler/recovery.go
+@@ -27,14 +27,36 @@ import (
+ 
+ // recover reconstructs the task scheduler state from existing pods and their endpoints
+ // This function is used to restore the scheduler state after a restart
+-func (sch *defaultTaskScheduler) recover() error {
++func (sch *defaultTaskScheduler) recover(persisted map[string]string) error {
+ 	if err := sch.recoverTaskNodesStatus(); err != nil {
+ 		return err
+ 	}
++	sch.recoverBindingsToDeadPods(persisted)
+ 	sch.logger.Info("task scheduler recovered", "scheduler", sch.name, "task_nodes", len(sch.taskNodes), "all_pods", len(sch.allPods))
+ 	return nil
+ }
+ 
++// recoverBindingsToDeadPods fails and releases tasks whose recorded Pod is
++// terminal or gone: no executor can report them, so they would stay Pending.
++func (sch *defaultTaskScheduler) recoverBindingsToDeadPods(persisted map[string]string) {
++	podsByName := make(map[string]*v1.Pod, len(sch.allPods))
++	for _, pod := range sch.allPods {
++		podsByName[pod.Name] = pod
++	}
++	for taskName, podName := range persisted {
++		tNode := sch.taskNodeByNameIndex[taskName]
++		if tNode == nil || tNode.IP != "" {
++			continue // unknown task, or already recovered from its executor
++		}
++		if pod := podsByName[podName]; pod != nil && hasTaskEndpoint(pod) {
++			continue
++		}
++		tNode.PodName = podName
++		sch.releaseMissingPod(tNode)
++		sch.logger.Info("released task bound to a dead pod during recovery", "scheduler", sch.name, "task", taskName, "pod", podName)
++	}
++}
++
+ func (sch *defaultTaskScheduler) recoverTaskNodesStatus() (err error) {
+ 	ips := make([]string, 0, len(sch.allPods)/2)
+ 	pods := make([]*v1.Pod, 0, len(sch.allPods)/2)
+diff --git a/kubernetes/internal/scheduler/recovery_test.go b/kubernetes/internal/scheduler/recovery_test.go
+index 92168339a..882b0c9b1 100644
+--- a/kubernetes/internal/scheduler/recovery_test.go
++++ b/kubernetes/internal/scheduler/recovery_test.go
+@@ -362,7 +362,7 @@ func Test_defaultTaskScheduler_recoverPropagatesCollectionError(t *testing.T) {
+ 		taskStatusCollector: collector,
+ 		logger:              testLogger,
+ 	}
+-	if err := sch.recover(); !errors.Is(err, queryErr) {
++	if err := sch.recover(nil); !errors.Is(err, queryErr) {
+ 		t.Fatalf("recover() error = %v, want wrapped collection error", err)
+ 	}
+ }
+diff --git a/kubernetes/internal/scheduler/startup_metrics_test.go b/kubernetes/internal/scheduler/startup_metrics_test.go
+index fb65257f2..9b515c5b1 100644
+--- a/kubernetes/internal/scheduler/startup_metrics_test.go
++++ b/kubernetes/internal/scheduler/startup_metrics_test.go
+@@ -48,14 +48,14 @@ func TestStartupMetrics(t *testing.T) {
+ 	const ip = "192.0.2.1"
+ 	collector := NewMocktaskStatusCollector(ctl)
+ 	sch := &defaultTaskScheduler{taskStatusCollector: collector, logger: testLogger}
+-	require.NoError(t, sch.recover())
++	require.NoError(t, sch.recover(nil))
+ 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-1"}, Status: corev1.PodStatus{PodIP: ip}}
+ 	sch.allPods = []*corev1.Pod{pod}
+ 	// An incomplete result fails recovery even if the collector returns no error.
+ 	collector.EXPECT().Collect(gomock.Any(), []string{ip}).Return(nil, nil)
+-	require.Error(t, sch.recover())
++	require.Error(t, sch.recover(nil))
+ 	collector.EXPECT().Collect(gomock.Any(), []string{ip}).Return(map[string]*api.Task{ip: nil}, nil)
+-	require.NoError(t, sch.recover())
++	require.NoError(t, sch.recover(nil))
+ 
+ 	client := NewMocktaskClient(ctl)
+ 	send := func(node *taskNode) {
+diff --git a/kubernetes/internal/scheduler/terminal_pod_binding_test.go b/kubernetes/internal/scheduler/terminal_pod_binding_test.go
+new file mode 100644
+index 000000000..8224f1952
+--- /dev/null
++++ b/kubernetes/internal/scheduler/terminal_pod_binding_test.go
+@@ -0,0 +1,92 @@
++// Copyright 2025 The OpenSandbox Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package scheduler
++
++import (
++	"testing"
++
++	"github.com/golang/mock/gomock"
++	"github.com/stretchr/testify/require"
++	corev1 "k8s.io/api/core/v1"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/types"
++
++	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
++	api "github.com/alibaba/OpenSandbox/sandbox-k8s/pkg/task-executor"
++)
++
++func terminalTestPod(name string, phase corev1.PodPhase) *corev1.Pod {
++	return &corev1.Pod{
++		ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name)},
++		Status: corev1.PodStatus{Phase: phase, PodIP: "192.0.2." + name[len(name)-1:],
++			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
++	}
++}
++
++func terminalTestTasks(names ...string) []*api.Task {
++	tasks := make([]*api.Task, 0, len(names))
++	for _, name := range names {
++		tasks = append(tasks, &api.Task{Name: name, Process: &api.Process{Command: []string{"sleep", "3600"}}})
++	}
++	return tasks
++}
++
++// A recorded Pod that no longer exists cannot report its task on recovery.
++func TestRecoveryReleasesTaskBoundToDeletedPod(t *testing.T) {
++	sch, err := newTaskScheduler("ns/sbx", terminalTestTasks("sbx-0"), nil,
++		sandboxv1alpha1.TaskResourcePolicyRetain, map[string]string{"sbx-0": "pod-0"}, testLogger)
++	require.NoError(t, err)
++
++	task := sch.taskNodeByNameIndex["sbx-0"]
++	require.True(t, task.IsResourceReleased())
++	require.Equal(t, FailedTaskState, task.GetState())
++}
++
++// Only the task recorded against the dead Pod is failed.
++func TestRecoveryReleasesOnlyTheTaskOnTheDeadPod(t *testing.T) {
++	live, dead := terminalTestPod("pod-1", corev1.PodRunning), terminalTestPod("pod-0", corev1.PodFailed)
++	collector := NewMocktaskStatusCollector(gomock.NewController(t))
++	collector.EXPECT().Collect(gomock.Any(), []string{live.Status.PodIP}).Return(map[string]*api.Task{
++		live.Status.PodIP: {Name: "sbx-0", ProcessStatus: &api.ProcessStatus{Running: &api.Running{}}},
++	}, nil)
++	sch := &defaultTaskScheduler{allPods: []*corev1.Pod{dead, live}, taskStatusCollector: collector, logger: testLogger}
++	sch.taskNodes, _ = initTaskNodes(terminalTestTasks("sbx-0", "sbx-1"))
++	sch.taskNodeByNameIndex = indexByName(sch.taskNodes)
++
++	require.NoError(t, sch.recover(map[string]string{"sbx-0": "pod-1", "sbx-1": "pod-0"}))
++
++	onLive, onDead := sch.taskNodeByNameIndex["sbx-0"], sch.taskNodeByNameIndex["sbx-1"]
++	require.Equal(t, RunningTaskState, onLive.GetState())
++	require.False(t, onLive.IsResourceReleased())
++	require.Equal(t, FailedTaskState, onDead.GetState())
++	require.True(t, onDead.IsResourceReleased())
++}
++
++// A task released during recovery must not take a free Pod from a pending one.
++func TestRecoveredReleasedTaskIsNotReassigned(t *testing.T) {
++	free := terminalTestPod("pod-2", corev1.PodRunning)
++	collector := NewMocktaskStatusCollector(gomock.NewController(t))
++	collector.EXPECT().Collect(gomock.Any(), []string{free.Status.PodIP}).Return(map[string]*api.Task{free.Status.PodIP: nil}, nil)
++	sch := &defaultTaskScheduler{allPods: []*corev1.Pod{free}, taskStatusCollector: collector, logger: testLogger}
++	sch.taskNodes, _ = initTaskNodes(terminalTestTasks("sbx-0", "sbx-1"))
++	sch.taskNodeByNameIndex = indexByName(sch.taskNodes)
++	require.NoError(t, sch.recover(map[string]string{"sbx-0": "pod-0"}))
++
++	sch.refreshFreePods()
++	assignTaskNodes(sch.taskNodes, sch.freePods, testLogger)
++
++	require.Equal(t, "pod-0", sch.taskNodeByNameIndex["sbx-0"].PodName)
++	require.Equal(t, "pod-2", sch.taskNodeByNameIndex["sbx-1"].PodName)
++}
