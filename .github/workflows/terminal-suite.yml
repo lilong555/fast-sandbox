@@ -1,0 +1,50 @@
+name: OpenSandbox controller and missing Pool regressions
+'on':
+  push:
+    branches:
+    - validation/pool-terminal-suite-344e27b7
+permissions:
+  contents: read
+jobs:
+  controller:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 614dca01e248af8c9ada1aabb581a07b024c54ca
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Check the candidate merge tree
+      shell: bash
+      run: |-
+        test "$(git rev-parse HEAD)" = 614dca01e248af8c9ada1aabb581a07b024c54ca
+        git apply --index "$RUNNER_TEMP/checks/current.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = 4370c5dca14adbed17582fcfb97c15dd998e4d80
+        git diff --cached --stat
+        git apply --index "$RUNNER_TEMP/checks/change.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = 344e27b7c38aa3e469a53f6a7b842d6b3f417b94
+    - name: Check task and failed Pod cleanup and deletion
+      run: |-
+        cd kubernetes
+        go test ./internal/controller -count=5 -v -run '^Test(MissingPool.*|PoolReconcileDoesNotCleanUp.*|PooledTaskDeletionHandoff|CleanupTerminatingSandboxesForUnavailablePool)$'
+    - name: Check controller lifecycle and recovery
+      shell: bash
+      run: |-
+        cd kubernetes
+        make test ENVTEST_K8S_VERSION=1.36.2
+        git diff --exit-code -- internal
