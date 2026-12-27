@@ -1,0 +1,2299 @@
+diff --git a/cmd/fastlet/main.go b/cmd/fastlet/main.go
+index edb6241..4c9e8af 100644
+--- a/cmd/fastlet/main.go
++++ b/cmd/fastlet/main.go
+@@ -843,7 +843,7 @@ func recoverUntilReady(ctx context.Context, wg *sync.WaitGroup, manager *fastlet
+ 	for attempt := 1; ; attempt++ {
+ 		if err := manager.Recover(ctx); err == nil {
+ 			klog.InfoS("fastlet runtime recovery completed")
+-			spawnTracked(wg, func() { warmCacheUntilReady(ctx, manager) })
++			spawnTracked(wg, func() { manager.RunWarmImageLoop(ctx) })
+ 			spawnTracked(wg, func() { prepareInfraUntilReady(ctx, manager) })
+ 			spawnTracked(wg, func() { watchProxyRoutes(ctx, manager, proxyClient) })
+ 			spawnTracked(wg, func() {
+@@ -865,24 +865,6 @@ func recoverUntilReady(ctx context.Context, wg *sync.WaitGroup, manager *fastlet
+ 	}
+ }
+ 
+-func warmCacheUntilReady(ctx context.Context, manager *fastletsandbox.SandboxManager) {
+-	for attempt := 1; ctx.Err() == nil; attempt++ {
+-		if err := manager.WarmCache(ctx); err == nil {
+-			klog.InfoS("asynchronous warmImages preparation completed")
+-			return
+-		} else if attempt <= 1 {
+-			klog.ErrorS(err, "Asynchronous warmImages preparation failed; retrying")
+-		} else {
+-			klog.V(2).InfoS("asynchronous warmImages preparation still failing", "consecutiveFailures", attempt, "err", err)
+-		}
+-		select {
+-		case <-ctx.Done():
+-			return
+-		case <-time.After(10 * time.Second):
+-		}
+-	}
+-}
+-
+ func prepareInfraUntilReady(ctx context.Context, manager *fastletsandbox.SandboxManager) {
+ 	for attempt := 1; ctx.Err() == nil; attempt++ {
+ 		if err := manager.PrepareInfra(ctx); err == nil {
+diff --git a/internal/fastlet/sandbox/manager.go b/internal/fastlet/sandbox/manager.go
+index bf72eec..6626010 100644
+--- a/internal/fastlet/sandbox/manager.go
++++ b/internal/fastlet/sandbox/manager.go
+@@ -101,10 +101,10 @@ type SandboxManager struct {
+ 	tombstones       map[string]fastletapi.SandboxIdentity
+ 	diagnostics      map[string][]fastletapi.SandboxDiagnosticEvent
+ 	diagnosticOrder  []string
++	cacheEpoch       string
+ 	cacheTracker     *fastletcache.Tracker
+ 	cacheProtection  *fastletcache.ProtectionIndex
+-	warmImages       []string
+-	warmImageStates  map[string]fastletapi.WarmImageState
++	warmReconciler   *warmImageReconciler
+ 	routePublisher   RoutePublisher
+ 	dataPlaneWorkers map[string]dataPlaneWorker
+ 	// deleteWorkers prevents multiple lifecycle callbacks from tearing down
+@@ -208,11 +208,14 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
+ 		cacheSource = backend.Capabilities.Cache
+ 	}
+ 	protection := fastletcache.NewProtectionIndex(config.Clock.Now)
+-	warmImageStates := make(map[string]fastletapi.WarmImageState, len(config.WarmImages))
+-	for _, image := range config.WarmImages {
+-		protection.Protect(image, fastletcache.ProtectWarm)
+-		warmImageStates[image] = fastletapi.WarmImageState{Image: image, State: "Pulling"}
+-	}
++	warmReconciler := newWarmImageReconciler(
++		config.FastletPodUID,
++		config.CacheEpoch,
++		backend.Capabilities.Cache,
++		protection,
++		config.Clock,
++		config.WarmImages,
++	)
+ 	if config.InfraManager != nil {
+ 		if config.InfraRevision != "" && config.InfraManager.Revision() != config.InfraRevision {
+ 			return nil, fmt.Errorf("infra revision %s does not match manager revision %s", config.InfraRevision, config.InfraManager.Revision())
+@@ -232,12 +235,13 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
+ 		fastletPodUID: config.FastletPodUID,
+ 		clock:         config.Clock,
+ 		recovering:    config.RecoverOnStart, runtimeReady: !config.RecoverOnStart,
+-		routeReady:      config.RoutePublisher == nil || !config.RecoverOnStart,
+-		tombstones:      make(map[string]fastletapi.SandboxIdentity),
+-		diagnostics:     make(map[string][]fastletapi.SandboxDiagnosticEvent),
+-		cacheTracker:    fastletcache.NewTracker(cacheSource, config.CacheEpoch, fastletcache.DefaultMaxInventory),
+-		cacheProtection: protection, warmImages: append([]string(nil), config.WarmImages...),
+-		warmImageStates:        warmImageStates,
++		routeReady:             config.RoutePublisher == nil || !config.RecoverOnStart,
++		tombstones:             make(map[string]fastletapi.SandboxIdentity),
++		diagnostics:            make(map[string][]fastletapi.SandboxDiagnosticEvent),
++		cacheEpoch:             config.CacheEpoch,
++		cacheTracker:           fastletcache.NewTracker(cacheSource, config.CacheEpoch, fastletcache.DefaultMaxInventory),
++		cacheProtection:        protection,
++		warmReconciler:         warmReconciler,
+ 		readinessChanged:       make(chan struct{}),
+ 		routePublisher:         config.RoutePublisher,
+ 		dataPlaneWorkers:       make(map[string]dataPlaneWorker),
+@@ -260,74 +264,8 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
+ 	return manager, nil
+ }
+ 
+-func (m *SandboxManager) WarmCache(ctx context.Context) error {
+-	if len(m.warmImages) == 0 {
+-		return nil
+-	}
+-	cache := m.caps.Cache
+-	if cache == nil {
+-		return ErrUnsupportedRuntime
+-	}
+-	semaphore := make(chan struct{}, 2)
+-	var group sync.WaitGroup
+-	var mu sync.Mutex
+-	var result error
+-	for _, state := range m.WarmImageStates() {
+-		// Keep completed prewarms out of later passes to avoid resolving their tags again.
+-		if state.State == "Cached" {
+-			continue
+-		}
+-		image := state.Image
+-		group.Add(1)
+-		go func() {
+-			defer group.Done()
+-			select {
+-			case semaphore <- struct{}{}:
+-				defer func() { <-semaphore }()
+-			case <-ctx.Done():
+-				mu.Lock()
+-				result = errors.Join(result, ctx.Err())
+-				mu.Unlock()
+-				return
+-			}
+-			if err := cache.PullImage(ctx, image); err != nil {
+-				recordWarmImagePull(err)
+-				m.setWarmImageState(image, "Failed", err.Error())
+-				mu.Lock()
+-				result = errors.Join(result, fmt.Errorf("warm image %s: %w", image, err))
+-				mu.Unlock()
+-			} else {
+-				recordWarmImagePull(nil)
+-				m.setWarmImageState(image, "Cached", "")
+-			}
+-		}()
+-	}
+-	group.Wait()
+-	return result
+-}
+-
+-func (m *SandboxManager) setWarmImageState(image, state, message string) {
+-	m.mu.Lock()
+-	defer m.mu.Unlock()
+-	if len(message) > 512 {
+-		message = message[:512]
+-	}
+-	m.warmImageStates[image] = fastletapi.WarmImageState{Image: image, State: state, Message: message}
+-}
+-
+-func (m *SandboxManager) WarmImageStates() []fastletapi.WarmImageState {
+-	m.mu.RLock()
+-	defer m.mu.RUnlock()
+-	result := make([]fastletapi.WarmImageState, 0, len(m.warmImages))
+-	for _, image := range m.warmImages {
+-		state, found := m.warmImageStates[image]
+-		if !found {
+-			state = fastletapi.WarmImageState{Image: image, State: "Pulling"}
+-		}
+-		result = append(result, state)
+-	}
+-	return result
+-}
++// WarmCache, RunWarmImageLoop, SyncWarmImages, WarmImageStates, and
++// WarmImagesSnapshot are implemented in warm_images.go.
+ 
+ // PrepareInfra resolves and verifies the selected profile independently from
+ // ordinary warmImages. Kubernetes Pod readiness may become true before this
+@@ -1165,6 +1103,10 @@ func (m *SandboxManager) FastletPodUID() string {
+ // unwind concurrently. The runtime driver lifecycle is owned by the process
+ // assembly layer, not SandboxManager.
+ func (m *SandboxManager) Close() error {
++	var warmWorkers []chan struct{}
++	if m.warmReconciler != nil {
++		warmWorkers = m.warmReconciler.cancelAllInFlight()
++	}
+ 	publishingWorkers := m.cancelPublishingTasksForShutdown()
+ 	reaperWorkers := m.activeReaperDoneChannels()
+ 	waitShutdown := func(kind string, channels []chan struct{}, timeout time.Duration) {
+@@ -1187,5 +1129,8 @@ func (m *SandboxManager) Close() error {
+ 		waitShutdown("reaper", reaperWorkers, reapShutdownGraceTimeout)
+ 		wg.Wait()
+ 	}
++	if len(warmWorkers) > 0 {
++		waitShutdown("warm-image", warmWorkers, reapShutdownGraceTimeout)
++	}
+ 	return nil
+ }
+diff --git a/internal/fastlet/sandbox/snapshot.go b/internal/fastlet/sandbox/snapshot.go
+index f80bead..7edb754 100644
+--- a/internal/fastlet/sandbox/snapshot.go
++++ b/internal/fastlet/sandbox/snapshot.go
+@@ -105,7 +105,11 @@ func (m *SandboxManager) SnapshotCapabilities() []string {
+ 
+ // Capabilities lists the optional operations this Fastlet can serve.
+ func (m *SandboxManager) Capabilities() []string {
+-	return m.caps.Node.HeartbeatTokens()
++	tokens := m.caps.Node.HeartbeatTokens()
++	if m.caps.Cache != nil {
++		tokens = appendUniqueCapability(tokens, fastletapi.CapabilityInPlaceWarmImages)
++	}
++	return tokens
+ }
+ 
+ // HeartbeatCapabilities returns advertised capabilities gated by live optional
+@@ -115,7 +119,11 @@ func (m *SandboxManager) HeartbeatCapabilities(volumeConfigured, volumeReady boo
+ 	if volumeConfigured && !volumeReady {
+ 		node.Volumes = false
+ 	}
+-	return node.HeartbeatTokens()
++	tokens := node.HeartbeatTokens()
++	if m.caps.Cache != nil {
++		tokens = appendUniqueCapability(tokens, fastletapi.CapabilityInPlaceWarmImages)
++	}
++	return tokens
+ }
+ 
+ func (m *SandboxManager) supportsRootfsBootCreate() bool {
+diff --git a/internal/fastlet/sandbox/warm_images.go b/internal/fastlet/sandbox/warm_images.go
+new file mode 100644
+index 0000000..89575d4
+--- /dev/null
++++ b/internal/fastlet/sandbox/warm_images.go
+@@ -0,0 +1,693 @@
++package sandbox
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"slices"
++	"sync"
++	"time"
++	"unicode/utf8"
++
++	"k8s.io/klog/v2"
++
++	fastletcache "fast-sandbox/internal/fastlet/cache"
++	fastletapi "fast-sandbox/internal/protocol/fastlet"
++	runtimecontract "fast-sandbox/internal/runtime/contract"
++)
++
++const (
++	warmImageStatePulling = "Pulling"
++	warmImageStateCached  = "Cached"
++	warmImageStateFailed  = "Failed"
++
++	defaultWarmPullConcurrency = 2
++	defaultWarmRetryInitial    = 10 * time.Second
++	defaultWarmRetryMax        = 5 * time.Minute
++	defaultWarmHardPullTimeout = 15 * time.Minute
++	warmImageErrorMaxBytes     = 512
++)
++
++type warmPullTask struct {
++	image      string
++	token      uint64
++	hardCancel bool
++	detached   bool
++	cancel     context.CancelFunc
++	done       chan struct{}
++}
++
++// warmImageReconciler owns the Fastlet-local warmImages desired set, pull
++// concurrency, per-image exponential backoff, and tiered cancellation state.
++// It keeps its own mutex decoupled from SandboxManager.mu and never holds any
++// lock across runtime PullImage calls.
++type warmImageReconciler struct {
++	podUID          string
++	cacheEpoch      string
++	cache           runtimecontract.ArtifactCache
++	protection      *fastletcache.ProtectionIndex
++	clock           Clock
++	maxConcurrent   int
++	initialBackoff  time.Duration
++	maxBackoff      time.Duration
++	hardPullTimeout time.Duration
++	shutdownGrace   time.Duration
++
++	mu           sync.Mutex
++	generation   int64
++	revision     string
++	desiredOrder []string
++	desired      map[string]uint64
++	nextToken    uint64
++	states       map[string]fastletapi.WarmImageState
++	backoff      map[string]time.Duration
++	retryAfter   map[string]time.Time
++	inFlight     map[string]*warmPullTask
++	activeSlots  int
++	closed       bool
++	notifyCh     chan struct{}
++}
++
++func newWarmImageReconciler(
++	podUID string,
++	cacheEpoch string,
++	cache runtimecontract.ArtifactCache,
++	protection *fastletcache.ProtectionIndex,
++	clock Clock,
++	initialImages []string,
++) *warmImageReconciler {
++	if clock == nil {
++		clock = realClock{}
++	}
++	canonical := fastletapi.CanonicalWarmImages(initialImages)
++	desired := make(map[string]uint64, len(canonical))
++	states := make(map[string]fastletapi.WarmImageState, len(canonical))
++	var nextToken uint64
++	for _, image := range canonical {
++		nextToken++
++		desired[image] = nextToken
++		states[image] = fastletapi.WarmImageState{Image: image, State: warmImageStatePulling}
++	}
++	if protection != nil {
++		protection.Replace(fastletcache.ProtectWarm, canonical)
++	}
++	return &warmImageReconciler{
++		podUID:          podUID,
++		cacheEpoch:      cacheEpoch,
++		cache:           cache,
++		protection:      protection,
++		clock:           clock,
++		maxConcurrent:   defaultWarmPullConcurrency,
++		initialBackoff:  defaultWarmRetryInitial,
++		maxBackoff:      defaultWarmRetryMax,
++		hardPullTimeout: defaultWarmHardPullTimeout,
++		shutdownGrace:   reapShutdownGraceTimeout,
++		desiredOrder:    canonical,
++		desired:         desired,
++		nextToken:       nextToken,
++		states:          states,
++		backoff:         make(map[string]time.Duration),
++		retryAfter:      make(map[string]time.Time),
++		inFlight:        make(map[string]*warmPullTask),
++		notifyCh:        make(chan struct{}, 1),
++	}
++}
++
++func (w *warmImageReconciler) supportsHardCancel(image string) bool {
++	if policy, ok := w.cache.(runtimecontract.WarmImageCancelPolicy); ok {
++		return policy.SupportsWarmPullCancel(image)
++	}
++	return true
++}
++
++func (w *warmImageReconciler) notify() {
++	select {
++	case w.notifyCh <- struct{}{}:
++	default:
++	}
++}
++
++func (w *warmImageReconciler) snapshot() (generation int64, revision string, states []fastletapi.WarmImageState) {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	return w.snapshotLocked()
++}
++
++func (w *warmImageReconciler) snapshotLocked() (generation int64, revision string, states []fastletapi.WarmImageState) {
++	result := make([]fastletapi.WarmImageState, 0, len(w.desiredOrder))
++	for _, image := range w.desiredOrder {
++		state, found := w.states[image]
++		if !found {
++			state = fastletapi.WarmImageState{Image: image, State: warmImageStatePulling}
++		}
++		result = append(result, state)
++	}
++	return w.generation, w.revision, result
++}
++
++func (w *warmImageReconciler) syncErrorResponse(gen int64, rev string, failure *fastletapi.FastletError) (*fastletapi.SyncWarmImagesResponse, error) {
++	return &fastletapi.SyncWarmImagesResponse{
++		FastletPodUID:  w.podUID,
++		CacheEpoch:     w.cacheEpoch,
++		PoolGeneration: gen,
++		Revision:       rev,
++		Error:          failure,
++	}, failure
++}
++
++func (w *warmImageReconciler) validateSyncRequest(req *fastletapi.SyncWarmImagesRequest) ([]string, *fastletapi.FastletError) {
++	if w.cache == nil {
++		return nil, &fastletapi.FastletError{
++			Code:      fastletapi.ErrorWarmImagesUnsupported,
++			Message:   "runtime does not provide an ArtifactCache for in-place warmImages",
++			Retryable: false,
++		}
++	}
++	if req == nil || req.Images == nil {
++		return nil, &fastletapi.FastletError{
++			Code:      fastletapi.ErrorInvalidRequest,
++			Message:   "sync warmImages request and images list are required",
++			Retryable: false,
++		}
++	}
++	if len(req.Images) > fastletapi.MaxWarmImages {
++		return nil, &fastletapi.FastletError{
++			Code:      fastletapi.ErrorInvalidRequest,
++			Message:   fmt.Sprintf("warmImages count %d exceeds limit %d", len(req.Images), fastletapi.MaxWarmImages),
++			Retryable: false,
++		}
++	}
++	if req.PoolGeneration <= 0 {
++		return nil, &fastletapi.FastletError{
++			Code:      fastletapi.ErrorInvalidRequest,
++			Message:   "poolGeneration must be positive",
++			Retryable: false,
++		}
++	}
++	if req.FastletPodUID == "" || req.FastletPodUID != w.podUID {
++		return nil, &fastletapi.FastletError{
++			Code:      fastletapi.ErrorStaleAssignment,
++			Message:   fmt.Sprintf("fastlet Pod UID mismatch: got %q, want %q", req.FastletPodUID, w.podUID),
++			Retryable: false,
++		}
++	}
++	if req.ExpectedCacheEpoch == "" || req.ExpectedCacheEpoch != w.cacheEpoch {
++		return nil, &fastletapi.FastletError{
++			Code:      fastletapi.ErrorConflict,
++			Message:   fmt.Sprintf("cache epoch mismatch: got %q, want %q", req.ExpectedCacheEpoch, w.cacheEpoch),
++			Retryable: true,
++		}
++	}
++	canonical := fastletapi.CanonicalWarmImages(req.Images)
++	expectedRevision := fastletapi.WarmImagesRevision(canonical)
++	if req.Revision == "" || req.Revision != expectedRevision {
++		return nil, &fastletapi.FastletError{
++			Code:      fastletapi.ErrorInvalidRequest,
++			Message:   fmt.Sprintf("warmImages revision mismatch: got %q, want %q", req.Revision, expectedRevision),
++			Retryable: false,
++		}
++	}
++	return canonical, nil
++}
++
++func (w *warmImageReconciler) sync(req *fastletapi.SyncWarmImagesRequest) (*fastletapi.SyncWarmImagesResponse, error) {
++	canonical, validationErr := w.validateSyncRequest(req)
++	if validationErr != nil {
++		w.mu.Lock()
++		curGen, curRev := w.generation, w.revision
++		w.mu.Unlock()
++		return w.syncErrorResponse(curGen, curRev, validationErr)
++	}
++
++	w.mu.Lock()
++	if w.closed {
++		curGen, curRev := w.generation, w.revision
++		w.mu.Unlock()
++		return w.syncErrorResponse(curGen, curRev, &fastletapi.FastletError{
++			Code:      fastletapi.ErrorDraining,
++			Message:   "fastlet warm-image reconciler is shutting down",
++			Retryable: true,
++		})
++	}
++	switch {
++	case req.PoolGeneration < w.generation:
++		curGen, curRev := w.generation, w.revision
++		w.mu.Unlock()
++		return w.syncErrorResponse(curGen, curRev, &fastletapi.FastletError{
++			Code:      fastletapi.ErrorStaleGeneration,
++			Message:   fmt.Sprintf("stale warmImages poolGeneration %d < current %d", req.PoolGeneration, curGen),
++			Retryable: false,
++		})
++
++	case req.PoolGeneration == w.generation && w.revision != "":
++		curGen, curRev := w.generation, w.revision
++		w.mu.Unlock()
++		if req.Revision == curRev {
++			return &fastletapi.SyncWarmImagesResponse{
++				FastletPodUID: w.podUID, CacheEpoch: w.cacheEpoch, PoolGeneration: curGen, Revision: curRev,
++			}, nil
++		}
++		return w.syncErrorResponse(curGen, curRev, &fastletapi.FastletError{
++			Code:      fastletapi.ErrorConflict,
++			Message:   fmt.Sprintf("conflicting warmImages revision %q for generation %d (current %q)", req.Revision, curGen, curRev),
++			Retryable: true,
++		})
++
++	case req.PoolGeneration > w.generation && w.revision != "" && req.Revision == w.revision:
++		w.generation = req.PoolGeneration
++		w.desiredOrder = canonical
++		curGen, curRev := w.generation, w.revision
++		w.mu.Unlock()
++		return &fastletapi.SyncWarmImagesResponse{
++			FastletPodUID: w.podUID, CacheEpoch: w.cacheEpoch, PoolGeneration: curGen, Revision: curRev,
++		}, nil
++	}
++
++	cancels := w.applyDesiredDiffLocked(req.PoolGeneration, req.Revision, canonical)
++	curGen, curRev := w.generation, w.revision
++	w.mu.Unlock()
++
++	for _, cancel := range cancels {
++		cancel()
++	}
++	w.notify()
++
++	return &fastletapi.SyncWarmImagesResponse{
++		FastletPodUID:  w.podUID,
++		CacheEpoch:     w.cacheEpoch,
++		PoolGeneration: curGen,
++		Revision:       curRev,
++	}, nil
++}
++
++func (w *warmImageReconciler) applyDesiredDiffLocked(generation int64, revision string, canonical []string) []context.CancelFunc {
++	var cancels []context.CancelFunc
++	newSet := make(map[string]struct{}, len(canonical))
++	for _, image := range canonical {
++		newSet[image] = struct{}{}
++	}
++	for oldImage := range w.desired {
++		if _, keep := newSet[oldImage]; keep {
++			continue
++		}
++		delete(w.states, oldImage)
++		delete(w.backoff, oldImage)
++		delete(w.retryAfter, oldImage)
++		if task := w.inFlight[oldImage]; task != nil {
++			task.detached = true
++			if task.hardCancel && task.cancel != nil {
++				cancels = append(cancels, task.cancel)
++			}
++		}
++	}
++
++	newDesired := make(map[string]uint64, len(canonical))
++	for _, image := range canonical {
++		if existingToken, kept := w.desired[image]; kept {
++			newDesired[image] = existingToken
++			continue
++		}
++		w.nextToken++
++		token := w.nextToken
++		newDesired[image] = token
++		w.states[image] = fastletapi.WarmImageState{Image: image, State: warmImageStatePulling}
++		delete(w.backoff, image)
++		delete(w.retryAfter, image)
++		// If a logically-cancelled pull for this image is still running, re-attach
++		// it to the new task token instead of consuming a second concurrency slot.
++		if task := w.inFlight[image]; task != nil && !task.hardCancel && task.detached {
++			task.token = token
++			task.detached = false
++		}
++	}
++
++	w.generation = generation
++	w.revision = revision
++	w.desiredOrder = canonical
++	w.desired = newDesired
++	if w.protection != nil {
++		w.protection.Replace(fastletcache.ProtectWarm, canonical)
++	}
++	return cancels
++}
++
++// run drives background warm-image preparation until ctx is cancelled.
++func (w *warmImageReconciler) run(ctx context.Context) {
++	if w.cache == nil {
++		return
++	}
++	for {
++		if ctx.Err() != nil {
++			w.waitShutdown()
++			return
++		}
++		nextWakeup := w.dispatchAvailable(ctx)
++		if ctx.Err() != nil {
++			w.waitShutdown()
++			return
++		}
++		if nextWakeup.IsZero() {
++			select {
++			case <-ctx.Done():
++				w.waitShutdown()
++				return
++			case <-w.notifyCh:
++			}
++			continue
++		}
++		delay := nextWakeup.Sub(w.clock.Now())
++		if delay <= 0 {
++			continue
++		}
++		timer := time.NewTimer(delay)
++		select {
++		case <-ctx.Done():
++			timer.Stop()
++			w.waitShutdown()
++			return
++		case <-w.notifyCh:
++			timer.Stop()
++		case <-timer.C:
++		}
++	}
++}
++
++type warmDispatchCandidate struct {
++	image   string
++	order   int
++	isRetry bool
++	retryAt time.Time
++}
++
++// selectRunnableLocked chooses runnable images in starvation-free order:
++//  1. Never-failed images (backoff == 0) first, preserving desiredOrder so
++//     cold-start and newly hot-added images are never blocked behind chronic failures.
++//  2. Due retries sorted by earliest retryAfter ascending (tie-broken by
++//     desiredOrder) so every retry makes bounded progress without ping-pong starvation.
++func (w *warmImageReconciler) selectRunnableLocked(now time.Time) ([]warmDispatchCandidate, time.Time) {
++	var candidates []warmDispatchCandidate
++	var earliestRetry time.Time
++	for idx, image := range w.desiredOrder {
++		if w.states[image].State == warmImageStateCached || w.inFlight[image] != nil {
++			continue
++		}
++		retryAt, hasRetry := w.retryAfter[image]
++		if hasRetry && now.Before(retryAt) {
++			if earliestRetry.IsZero() || retryAt.Before(earliestRetry) {
++				earliestRetry = retryAt
++			}
++			continue
++		}
++		candidates = append(candidates, warmDispatchCandidate{
++			image:   image,
++			order:   idx,
++			isRetry: w.backoff[image] > 0 || hasRetry,
++			retryAt: retryAt,
++		})
++	}
++	slices.SortFunc(candidates, func(a, b warmDispatchCandidate) int {
++		if a.isRetry != b.isRetry {
++			if !a.isRetry {
++				return -1
++			}
++			return 1
++		}
++		if a.isRetry && !a.retryAt.Equal(b.retryAt) {
++			if a.retryAt.Before(b.retryAt) {
++				return -1
++			}
++			return 1
++		}
++		if a.order < b.order {
++			return -1
++		}
++		if a.order > b.order {
++			return 1
++		}
++		return 0
++	})
++	return candidates, earliestRetry
++}
++
++func (w *warmImageReconciler) dispatchAvailable(parentCtx context.Context) time.Time {
++	type launchItem struct {
++		task    *warmPullTask
++		pullCtx context.Context
++		cancel  context.CancelFunc
++	}
++	var launches []launchItem
++
++	w.mu.Lock()
++	if w.closed {
++		w.mu.Unlock()
++		return time.Time{}
++	}
++	candidates, earliestRetry := w.selectRunnableLocked(w.clock.Now())
++	for _, candidate := range candidates {
++		if w.activeSlots >= w.maxConcurrent {
++			break
++		}
++		image := candidate.image
++		token := w.desired[image]
++		hardCancel := w.supportsHardCancel(image)
++		var pullCtx context.Context
++		var cancel context.CancelFunc
++		if hardCancel && w.hardPullTimeout > 0 {
++			pullCtx, cancel = context.WithTimeout(parentCtx, w.hardPullTimeout)
++		} else {
++			// Shared-key backends (e.g. Firecracker native agent.PinImage)
++			// coalesce warm pulls with on-demand DeliverImage (30m timeout).
++			// Never impose a shorter warm-only deadline that could abort a
++			// concurrent CreateSandbox delivery.
++			pullCtx, cancel = context.WithCancel(parentCtx)
++		}
++		task := &warmPullTask{
++			image:      image,
++			token:      token,
++			hardCancel: hardCancel,
++			cancel:     cancel,
++			done:       make(chan struct{}),
++		}
++		w.inFlight[image] = task
++		w.activeSlots++
++		w.states[image] = fastletapi.WarmImageState{Image: image, State: warmImageStatePulling}
++		delete(w.retryAfter, image)
++		launches = append(launches, launchItem{task: task, pullCtx: pullCtx, cancel: cancel})
++	}
++	w.mu.Unlock()
++
++	for _, item := range launches {
++		go w.executePull(item.pullCtx, item.cancel, item.task)
++	}
++	return earliestRetry
++}
++
++func (w *warmImageReconciler) executePull(pullCtx context.Context, cancel context.CancelFunc, task *warmPullTask) {
++	defer func() {
++		cancel()
++		close(task.done)
++	}()
++	err := w.cache.PullImage(pullCtx, task.image)
++
++	w.mu.Lock()
++	w.activeSlots--
++	if w.inFlight[task.image] == task {
++		delete(w.inFlight, task.image)
++	}
++	currentToken, stillDesired := w.desired[task.image]
++	if !stillDesired || task.detached || currentToken != task.token {
++		w.mu.Unlock()
++		w.notify()
++		return
++	}
++	if err == nil {
++		recordWarmImagePull(nil)
++		w.states[task.image] = fastletapi.WarmImageState{Image: task.image, State: warmImageStateCached}
++		delete(w.backoff, task.image)
++		delete(w.retryAfter, task.image)
++	} else {
++		recordWarmImagePull(err)
++		msg := truncateWarmError(err.Error())
++		w.states[task.image] = fastletapi.WarmImageState{Image: task.image, State: warmImageStateFailed, Message: msg}
++		firstFailure := w.backoff[task.image] <= 0
++		delay := w.nextBackoffLocked(task.image)
++		w.retryAfter[task.image] = w.clock.Now().Add(delay)
++		if firstFailure {
++			klog.ErrorS(err, "Warm image pull failed; scheduled backoff retry",
++				"image", task.image, "retryIn", delay.String())
++		} else {
++			klog.V(2).InfoS("warm image pull still failing; scheduled backoff retry",
++				"image", task.image, "retryIn", delay.String(), "err", err)
++		}
++	}
++	w.mu.Unlock()
++	w.notify()
++}
++
++func (w *warmImageReconciler) nextBackoffLocked(image string) time.Duration {
++	delay := w.backoff[image]
++	if delay <= 0 {
++		delay = w.initialBackoff
++	} else {
++		delay = min(delay*2, w.maxBackoff)
++	}
++	w.backoff[image] = delay
++	return delay
++}
++
++func (w *warmImageReconciler) waitShutdown() {
++	channels := w.cancelAllInFlight()
++	if len(channels) == 0 {
++		return
++	}
++	grace := w.shutdownGrace
++	if grace <= 0 {
++		grace = reapShutdownGraceTimeout
++	}
++	if !waitDoneChannelsWithTimeout(channels, grace) {
++		klog.Warningf("Fastlet warm-image reconciler timed out waiting for %d active worker(s) after %s", len(channels), grace)
++	}
++}
++
++func (w *warmImageReconciler) cancelAllInFlight() []chan struct{} {
++	w.mu.Lock()
++	w.closed = true
++	cancels := make([]context.CancelFunc, 0, len(w.inFlight))
++	channels := make([]chan struct{}, 0, len(w.inFlight))
++	for _, task := range w.inFlight {
++		task.detached = true
++		if task.cancel != nil {
++			cancels = append(cancels, task.cancel)
++		}
++		if task.done != nil {
++			channels = append(channels, task.done)
++		}
++	}
++	w.mu.Unlock()
++	for _, cancel := range cancels {
++		cancel()
++	}
++	w.notify()
++	return channels
++}
++
++// warmOnce performs one bounded synchronous pass over currently desired
++// non-cached images. It preserves the direct WarmCache(ctx) contract for tests
++// and standalone callers without mutating stale/removed entries.
++func (w *warmImageReconciler) warmOnce(ctx context.Context) error {
++	w.mu.Lock()
++	targets := make([]struct {
++		image string
++		token uint64
++	}, 0, len(w.desiredOrder))
++	for _, image := range w.desiredOrder {
++		if w.states[image].State == warmImageStateCached {
++			continue
++		}
++		targets = append(targets, struct {
++			image string
++			token uint64
++		}{image: image, token: w.desired[image]})
++	}
++	w.mu.Unlock()
++	if len(targets) == 0 {
++		return nil
++	}
++	if w.cache == nil {
++		return ErrUnsupportedRuntime
++	}
++
++	semaphore := make(chan struct{}, w.maxConcurrent)
++	var group sync.WaitGroup
++	var errMu sync.Mutex
++	var result error
++	for _, target := range targets {
++		group.Add(1)
++		go func(image string, token uint64) {
++			defer group.Done()
++			select {
++			case semaphore <- struct{}{}:
++				defer func() { <-semaphore }()
++			case <-ctx.Done():
++				errMu.Lock()
++				result = errors.Join(result, ctx.Err())
++				errMu.Unlock()
++				return
++			}
++			pullErr := w.cache.PullImage(ctx, image)
++			w.mu.Lock()
++			currentToken, stillDesired := w.desired[image]
++			if stillDesired && currentToken == token {
++				if pullErr != nil {
++					recordWarmImagePull(pullErr)
++					msg := truncateWarmError(pullErr.Error())
++					w.states[image] = fastletapi.WarmImageState{Image: image, State: warmImageStateFailed, Message: msg}
++				} else {
++					recordWarmImagePull(nil)
++					w.states[image] = fastletapi.WarmImageState{Image: image, State: warmImageStateCached}
++				}
++			}
++			w.mu.Unlock()
++			if pullErr != nil {
++				errMu.Lock()
++				result = errors.Join(result, fmt.Errorf("warm image %s: %w", image, pullErr))
++				errMu.Unlock()
++			}
++		}(target.image, target.token)
++	}
++	group.Wait()
++	return result
++}
++
++func (m *SandboxManager) WarmCache(ctx context.Context) error {
++	return m.warmReconciler.warmOnce(ctx)
++}
++
++func (m *SandboxManager) RunWarmImageLoop(ctx context.Context) {
++	m.warmReconciler.run(ctx)
++}
++
++func (m *SandboxManager) SyncWarmImages(req *fastletapi.SyncWarmImagesRequest) (*fastletapi.SyncWarmImagesResponse, error) {
++	return m.warmReconciler.sync(req)
++}
++
++func (m *SandboxManager) WarmImageStates() []fastletapi.WarmImageState {
++	_, _, states := m.warmReconciler.snapshot()
++	return states
++}
++
++func (m *SandboxManager) WarmImagesSnapshot() (generation int64, revision string, states []fastletapi.WarmImageState) {
++	return m.warmReconciler.snapshot()
++}
++
++// WarmImagesForHeartbeat assigns the sequence under the snapshot lock so a
++// concurrent heartbeat cannot report an older generation with a higher sequence.
++func (m *SandboxManager) WarmImagesForHeartbeat() (sequence uint64, generation int64, revision string, states []fastletapi.WarmImageState) {
++	w := m.warmReconciler
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	generation, revision, states = w.snapshotLocked()
++	return m.NextHeartbeatSequence(), generation, revision, states
++}
++
++func (m *SandboxManager) CacheEpoch() string {
++	return m.cacheEpoch
++}
++
++func appendUniqueCapability(tokens []string, capability string) []string {
++	if slices.Contains(tokens, capability) {
++		return tokens
++	}
++	return append(tokens, capability)
++}
++
++func truncateWarmError(msg string) string {
++	if len(msg) <= warmImageErrorMaxBytes {
++		return msg
++	}
++	cutoff := warmImageErrorMaxBytes
++	for cutoff > 0 && !utf8.RuneStart(msg[cutoff]) {
++		cutoff--
++	}
++	return msg[:cutoff]
++}
+diff --git a/internal/fastlet/sandbox/warm_images_test.go b/internal/fastlet/sandbox/warm_images_test.go
+new file mode 100644
+index 0000000..b483951
+--- /dev/null
++++ b/internal/fastlet/sandbox/warm_images_test.go
+@@ -0,0 +1,774 @@
++package sandbox
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++	"unicode/utf8"
++
++	"github.com/stretchr/testify/require"
++
++	runtimecatalog "fast-sandbox/internal/catalog/runtime"
++	fastletcache "fast-sandbox/internal/fastlet/cache"
++	fastletapi "fast-sandbox/internal/protocol/fastlet"
++	runtimecontract "fast-sandbox/internal/runtime/contract"
++)
++
++type fakeWarmCacheRuntime struct {
++	fakeBackendRuntime
++	hardCancel func(image string) bool
++	pullFn     func(ctx context.Context, image string) error
++
++	mu    sync.Mutex
++	calls map[string]int
++}
++
++func newFakeWarmCacheRuntime(pullFn func(context.Context, string) error) *fakeWarmCacheRuntime {
++	return &fakeWarmCacheRuntime{
++		pullFn: pullFn,
++		calls:  make(map[string]int),
++	}
++}
++
++func (r *fakeWarmCacheRuntime) ListImages(context.Context) ([]string, error) {
++	return nil, nil
++}
++
++func (r *fakeWarmCacheRuntime) PullImage(ctx context.Context, image string) error {
++	r.mu.Lock()
++	r.calls[image]++
++	r.mu.Unlock()
++	if r.pullFn != nil {
++		return r.pullFn(ctx, image)
++	}
++	return nil
++}
++
++func (r *fakeWarmCacheRuntime) pullCount(image string) int {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	return r.calls[image]
++}
++
++type fakeWarmCancelPolicyCache struct {
++	*fakeWarmCacheRuntime
++}
++
++func (c *fakeWarmCancelPolicyCache) SupportsWarmPullCancel(image string) bool {
++	if c.hardCancel != nil {
++		return c.hardCancel(image)
++	}
++	return true
++}
++
++func newWarmTestManager(t *testing.T, rt runtimecontract.SandboxRuntime, cache runtimecontract.ArtifactCache, cfg SandboxManagerConfig) *SandboxManager {
++	t.Helper()
++	if cfg.Capacity == 0 {
++		cfg.Capacity = 2
++	}
++	if cfg.FastletPodUID == "" {
++		cfg.FastletPodUID = "pod-uid-warm"
++	}
++	if cfg.CacheEpoch == "" {
++		cfg.CacheEpoch = "epoch-warm-1"
++	}
++	probe := func(context.Context) runtimecontract.CapabilityReport {
++		return runtimecontract.CapabilityReport{State: runtimecatalog.CapabilityReady, Reason: "TestReady"}
++	}
++	mgr, err := NewSandboxManagerWithBackend(
++		runtimecontract.Backend{
++			Runtime:      rt,
++			Capabilities: runtimecontract.Capabilities{Cache: cache},
++		},
++		probe,
++		cfg,
++	)
++	require.NoError(t, err)
++	return mgr
++}
++
++func TestSyncWarmImagesValidationAndMonotonicTransitions(t *testing.T) {
++	rt := newFakeWarmCacheRuntime(nil)
++	mgrNoCache := newWarmTestManager(t, rt, nil, SandboxManagerConfig{})
++	require.NotContains(t, mgrNoCache.Capabilities(), fastletapi.CapabilityInPlaceWarmImages)
++	_, err := mgrNoCache.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1",
++		PoolGeneration: 1, Revision: fastletapi.WarmImagesRevision(nil), Images: []string{},
++	})
++	var fe *fastletapi.FastletError
++	require.ErrorAs(t, err, &fe)
++	require.Equal(t, fastletapi.ErrorWarmImagesUnsupported, fe.Code)
++
++	mgr := newWarmTestManager(t, rt, rt, SandboxManagerConfig{})
++	require.Contains(t, mgr.Capabilities(), fastletapi.CapabilityInPlaceWarmImages)
++
++	// Invalid requests (nil images, >128, non-positive generation, bad revision).
++	_, err = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 1,
++		Revision: fastletapi.WarmImagesRevision(nil), Images: nil,
++	})
++	require.ErrorAs(t, err, &fe)
++	require.Equal(t, fastletapi.ErrorInvalidRequest, fe.Code)
++
++	tooMany := make([]string, fastletapi.MaxWarmImages+1)
++	for i := range tooMany {
++		tooMany[i] = fmt.Sprintf("img-%d:latest", i)
++	}
++	_, err = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 1,
++		Revision: fastletapi.WarmImagesRevision(tooMany), Images: tooMany,
++	})
++	require.ErrorAs(t, err, &fe)
++	require.Equal(t, fastletapi.ErrorInvalidRequest, fe.Code)
++
++	// PodUID mismatch and CacheEpoch mismatch.
++	imgA := []string{"alpine:latest"}
++	revA := fastletapi.WarmImagesRevision(imgA)
++	_, err = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "wrong-pod", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 2, Revision: revA, Images: imgA,
++	})
++	require.ErrorAs(t, err, &fe)
++	require.Equal(t, fastletapi.ErrorStaleAssignment, fe.Code)
++
++	_, err = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "wrong-epoch", PoolGeneration: 2, Revision: revA, Images: imgA,
++	})
++	require.ErrorAs(t, err, &fe)
++	require.Equal(t, fastletapi.ErrorConflict, fe.Code)
++
++	_, err = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 2, Revision: "sha256:bad", Images: imgA,
++	})
++	require.ErrorAs(t, err, &fe)
++	require.Equal(t, fastletapi.ErrorInvalidRequest, fe.Code)
++
++	// Accept initial dynamic generation 2 with [alpine:latest].
++	resp, err := mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 2, Revision: revA, Images: imgA,
++	})
++	require.NoError(t, err)
++	require.Equal(t, int64(2), resp.PoolGeneration)
++	require.Equal(t, revA, resp.Revision)
++
++	// Stale generation 1 rejected with no side effects.
++	imgB := []string{"ubuntu:24.04"}
++	revB := fastletapi.WarmImagesRevision(imgB)
++	_, err = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 1, Revision: revB, Images: imgB,
++	})
++	require.ErrorAs(t, err, &fe)
++	require.Equal(t, fastletapi.ErrorStaleGeneration, fe.Code)
++
++	// Idempotent replay (same generation, same revision).
++	resp, err = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 2, Revision: revA, Images: imgA,
++	})
++	require.NoError(t, err)
++	require.Equal(t, int64(2), resp.PoolGeneration)
++
++	// Same generation, conflicting revision rejected.
++	_, err = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 2, Revision: revB, Images: imgB,
++	})
++	require.ErrorAs(t, err, &fe)
++	require.Equal(t, fastletapi.ErrorConflict, fe.Code)
++
++	// Mark alpine Cached, then send higher generation 3 with same revision -> advances gen, keeps Cached.
++	require.NoError(t, mgr.WarmCache(context.Background()))
++	require.Equal(t, 1, rt.pullCount("alpine:latest"))
++
++	resp, err = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 3, Revision: revA, Images: imgA,
++	})
++	require.NoError(t, err)
++	require.Equal(t, int64(3), resp.PoolGeneration)
++	gen, rev, states := mgr.WarmImagesSnapshot()
++	require.Equal(t, int64(3), gen)
++	require.Equal(t, revA, rev)
++	require.Equal(t, []fastletapi.WarmImageState{{Image: "alpine:latest", State: "Cached"}}, states)
++}
++
++func TestWarmImageReconcilerIncrementalDiffAndPinReplacement(t *testing.T) {
++	rt := newFakeWarmCacheRuntime(nil)
++	mgr := newWarmTestManager(t, rt, rt, SandboxManagerConfig{})
++	mgr.cacheProtection.Protect("active-sbx:latest", fastletcache.ProtectActive)
++
++	ctx, cancel := context.WithCancel(context.Background())
++	loopDone := make(chan struct{})
++	go func() {
++		defer close(loopDone)
++		mgr.RunWarmImageLoop(ctx)
++	}()
++	defer func() {
++		cancel()
++		<-loopDone
++	}()
++
++	set1 := []string{"img-a:1", "img-b:1"}
++	rev1 := fastletapi.WarmImagesRevision(set1)
++	_, err := mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 1, Revision: rev1, Images: set1,
++	})
++	require.NoError(t, err)
++
++	require.Eventually(t, func() bool {
++		_, rev, states := mgr.WarmImagesSnapshot()
++		return rev == rev1 && len(states) == 2 && states[0].State == "Cached" && states[1].State == "Cached"
++	}, 2*time.Second, 10*time.Millisecond)
++	require.Empty(t, mgr.PlanCacheEviction([]string{"img-a:1", "img-b:1", "active-sbx:latest"}))
++
++	// Update to [img-b:1, img-c:1]: img-b is not re-pulled; img-a loses ProtectWarm; active-sbx stays protected.
++	set2 := []string{"img-b:1", "img-c:1"}
++	rev2 := fastletapi.WarmImagesRevision(set2)
++	_, err = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 2, Revision: rev2, Images: set2,
++	})
++	require.NoError(t, err)
++
++	require.Eventually(t, func() bool {
++		_, rev, states := mgr.WarmImagesSnapshot()
++		return rev == rev2 && len(states) == 2 && states[0].State == "Cached" && states[1].State == "Cached"
++	}, 2*time.Second, 10*time.Millisecond)
++
++	require.Equal(t, 1, rt.pullCount("img-b:1"), "unchanged cached image must not be re-pulled")
++	require.Equal(t, 1, rt.pullCount("img-c:1"))
++	require.Equal(t, []string{"img-a:1"}, mgr.PlanCacheEviction([]string{"img-a:1", "img-b:1", "img-c:1", "active-sbx:latest"}))
++
++	// Clear to empty []: deterministic non-empty revision, empty states, all ProtectWarm dropped.
++	revEmpty := fastletapi.WarmImagesRevision([]string{})
++	_, err = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 3, Revision: revEmpty, Images: []string{},
++	})
++	require.NoError(t, err)
++	gen, rev, states := mgr.WarmImagesSnapshot()
++	require.Equal(t, int64(3), gen)
++	require.Equal(t, revEmpty, rev)
++	require.Empty(t, states)
++	require.Equal(t, []string{"img-a:1", "img-b:1", "img-c:1"}, mgr.PlanCacheEviction([]string{"img-a:1", "img-b:1", "img-c:1", "active-sbx:latest"}))
++}
++
++func TestWarmImageReconcilerHardCancelAndNoStaleFailed(t *testing.T) {
++	started := make(chan string, 4)
++	cancelled := make(chan string, 4)
++	rt := newFakeWarmCacheRuntime(func(ctx context.Context, image string) error {
++		started <- image
++		if image == "slow:1" {
++			<-ctx.Done()
++			cancelled <- image
++			return ctx.Err()
++		}
++		return nil
++	})
++	mgr := newWarmTestManager(t, rt, rt, SandboxManagerConfig{})
++
++	ctx, cancel := context.WithCancel(context.Background())
++	loopDone := make(chan struct{})
++	go func() {
++		defer close(loopDone)
++		mgr.RunWarmImageLoop(ctx)
++	}()
++	defer func() {
++		cancel()
++		<-loopDone
++	}()
++
++	set1 := []string{"slow:1"}
++	_, err := mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 1,
++		Revision: fastletapi.WarmImagesRevision(set1), Images: set1,
++	})
++	require.NoError(t, err)
++	require.Equal(t, "slow:1", <-started)
++
++	// Replace slow:1 with fast:1 -> slow:1 context cancels and never appears as Failed.
++	set2 := []string{"fast:1"}
++	rev2 := fastletapi.WarmImagesRevision(set2)
++	_, err = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 2,
++		Revision: rev2, Images: set2,
++	})
++	require.NoError(t, err)
++	require.Equal(t, "slow:1", <-cancelled)
++
++	require.Eventually(t, func() bool {
++		_, rev, states := mgr.WarmImagesSnapshot()
++		return rev == rev2 && len(states) == 1 && states[0].Image == "fast:1" && states[0].State == "Cached"
++	}, 2*time.Second, 10*time.Millisecond)
++}
++
++func TestWarmImageReconcilerLogicalCancelAndReattach(t *testing.T) {
++	started := make(chan string, 8)
++	release := map[string]chan struct{}{
++		"native-a:1": make(chan struct{}),
++		"native-b:1": make(chan struct{}),
++	}
++	var nativeCancelled atomic.Bool
++
++	base := newFakeWarmCacheRuntime(func(ctx context.Context, image string) error {
++		started <- image
++		if ch, ok := release[image]; ok {
++			select {
++			case <-ch:
++				return nil
++			case <-ctx.Done():
++				nativeCancelled.Store(true)
++				return ctx.Err()
++			}
++		}
++		return nil
++	})
++	base.hardCancel = func(image string) bool {
++		return image != "native-a:1" && image != "native-b:1"
++	}
++	cache := &fakeWarmCancelPolicyCache{fakeWarmCacheRuntime: base}
++	mgr := newWarmTestManager(t, base, cache, SandboxManagerConfig{})
++
++	ctx, cancel := context.WithCancel(context.Background())
++	loopDone := make(chan struct{})
++	go func() {
++		defer close(loopDone)
++		mgr.RunWarmImageLoop(ctx)
++	}()
++	defer func() {
++		cancel()
++		<-loopDone
++	}()
++
++	set1 := []string{"native-a:1", "native-b:1"}
++	_, err := mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 1,
++		Revision: fastletapi.WarmImagesRevision(set1), Images: set1,
++	})
++	require.NoError(t, err)
++	<-started
++	<-started
++
++	// Remove native-a:1 and add fast-c:1: logical cancel must not cancel native-a:1 ctx.
++	set2 := []string{"native-b:1", "fast-c:1"}
++	_, err = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 2,
++		Revision: fastletapi.WarmImagesRevision(set2), Images: set2,
++	})
++	require.NoError(t, err)
++	require.False(t, nativeCancelled.Load(), "logical cancel must not cancel native pull ctx")
++	require.Equal(t, []string{"native-a:1"}, mgr.PlanCacheEviction([]string{"native-a:1", "native-b:1", "fast-c:1"}))
++
++	// Re-add native-a:1 while still running -> must re-attach without starting a 2nd PullImage.
++	set3 := []string{"native-a:1", "native-b:1", "fast-c:1"}
++	rev3 := fastletapi.WarmImagesRevision(set3)
++	_, err = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 3,
++		Revision: rev3, Images: set3,
++	})
++	require.NoError(t, err)
++
++	close(release["native-a:1"])
++	close(release["native-b:1"])
++
++	require.Eventually(t, func() bool {
++		_, rev, states := mgr.WarmImagesSnapshot()
++		if rev != rev3 || len(states) != 3 {
++			return false
++		}
++		for _, s := range states {
++			if s.State != "Cached" {
++				return false
++			}
++		}
++		return true
++	}, 2*time.Second, 10*time.Millisecond)
++
++	require.Equal(t, 1, base.pullCount("native-a:1"), "re-added native image must re-attach existing in-flight pull")
++	require.Equal(t, 1, base.pullCount("native-b:1"))
++	require.Equal(t, 1, base.pullCount("fast-c:1"))
++	require.False(t, nativeCancelled.Load())
++}
++
++func TestWarmImageReconcilerPerImageBackoffAndPreRecoverSync(t *testing.T) {
++	var badAttempts atomic.Int32
++	rt := newFakeWarmCacheRuntime(func(_ context.Context, image string) error {
++		if image == "flaky:1" && badAttempts.Add(1) == 1 {
++			return errors.New("registry timeout")
++		}
++		return nil
++	})
++	mgr := newWarmTestManager(t, rt, rt, SandboxManagerConfig{
++		WarmImages: []string{"startup-static:1"},
++	})
++	mgr.warmReconciler.initialBackoff = 25 * time.Millisecond
++	mgr.warmReconciler.maxBackoff = 100 * time.Millisecond
++
++	set1 := []string{"flaky:1", "healthy:1"}
++	rev1 := fastletapi.WarmImagesRevision(set1)
++	_, err := mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1", PoolGeneration: 1,
++		Revision: rev1, Images: set1,
++	})
++	require.NoError(t, err)
++	require.Equal(t, 0, rt.pullCount("flaky:1"), "must not pull before loop starts")
++
++	ctx, cancel := context.WithCancel(context.Background())
++	loopDone := make(chan struct{})
++	go func() {
++		defer close(loopDone)
++		mgr.RunWarmImageLoop(ctx)
++	}()
++	defer func() {
++		cancel()
++		<-loopDone
++	}()
++
++	require.Eventually(t, func() bool {
++		_, rev, states := mgr.WarmImagesSnapshot()
++		return rev == rev1 && len(states) == 2 && states[0].State == "Cached" && states[1].State == "Cached"
++	}, 2*time.Second, 10*time.Millisecond)
++	require.Equal(t, 0, rt.pullCount("startup-static:1"))
++	require.GreaterOrEqual(t, badAttempts.Load(), int32(2))
++}
++
++func TestWarmImageReconcilerConcurrentAtomicSnapshots(t *testing.T) {
++	rt := newFakeWarmCacheRuntime(func(ctx context.Context, _ string) error {
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-time.After(2 * time.Millisecond):
++			return nil
++		}
++	})
++	mgr := newWarmTestManager(t, rt, rt, SandboxManagerConfig{})
++
++	ctx, cancel := context.WithCancel(context.Background())
++	loopDone := make(chan struct{})
++	go func() {
++		defer close(loopDone)
++		mgr.RunWarmImageLoop(ctx)
++	}()
++	defer func() {
++		cancel()
++		<-loopDone
++	}()
++
++	var wg sync.WaitGroup
++	wg.Add(1)
++	go func() {
++		defer wg.Done()
++		for i := int64(1); i <= 40; i++ {
++			imgs := []string{fmt.Sprintf("img-%d:1", i%5), fmt.Sprintf("img-%d:2", (i+1)%5)}
++			_, _ = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++				FastletPodUID:      "pod-uid-warm",
++				ExpectedCacheEpoch: "epoch-warm-1",
++				PoolGeneration:     i,
++				Revision:           fastletapi.WarmImagesRevision(imgs),
++				Images:             imgs,
++			})
++		}
++	}()
++
++	for range 80 {
++		gen, rev, states := mgr.WarmImagesSnapshot()
++		if rev != "" {
++			require.Positive(t, gen)
++			names := make([]string, len(states))
++			for i, s := range states {
++				names[i] = s.Image
++			}
++			require.Equal(t, rev, fastletapi.WarmImagesRevision(names), "snapshot revision and state list must stay atomic")
++		}
++		time.Sleep(time.Millisecond)
++	}
++	wg.Wait()
++}
++
++func TestWarmImageReconcilerSyncRejectedAfterClose(t *testing.T) {
++	rt := newFakeWarmCacheRuntime(nil)
++	mgr := newWarmTestManager(t, rt, rt, SandboxManagerConfig{})
++	require.NoError(t, mgr.Close())
++
++	imgs := []string{"alpine:latest"}
++	_, err := mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID:      "pod-uid-warm",
++		ExpectedCacheEpoch: "epoch-warm-1",
++		PoolGeneration:     1,
++		Revision:           fastletapi.WarmImagesRevision(imgs),
++		Images:             imgs,
++	})
++	var failure *fastletapi.FastletError
++	require.ErrorAs(t, err, &failure)
++	require.Equal(t, fastletapi.ErrorDraining, failure.Code)
++	require.True(t, failure.Retryable)
++}
++func TestWarmImageReconcilerValidationErrorReturnsCurrentGenRev(t *testing.T) {
++	rt := newFakeWarmCacheRuntime(nil)
++	mgr := newWarmTestManager(t, rt, rt, SandboxManagerConfig{})
++
++	imgs := []string{"alpine:latest"}
++	rev := fastletapi.WarmImagesRevision(imgs)
++	_, err := mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1",
++		PoolGeneration: 5, Revision: rev, Images: imgs,
++	})
++	require.NoError(t, err)
++
++	// Subsequent validation failure (mismatched revision) must return current (5, rev), not (0, "").
++	resp, err := mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1",
++		PoolGeneration: 6, Revision: "sha256:bad", Images: imgs,
++	})
++	var fe *fastletapi.FastletError
++	require.ErrorAs(t, err, &fe)
++	require.Equal(t, fastletapi.ErrorInvalidRequest, fe.Code)
++	require.Equal(t, int64(5), resp.PoolGeneration)
++	require.Equal(t, rev, resp.Revision)
++}
++
++func TestWarmImageReconcilerLogicalPullHasNoShortDeadline(t *testing.T) {
++	deadlineSeen := make(chan bool, 1)
++	unblock := make(chan struct{})
++	cancelled := make(chan bool, 1)
++	rt := newFakeWarmCacheRuntime(func(ctx context.Context, _ string) error {
++		_, hasDeadline := ctx.Deadline()
++		deadlineSeen <- hasDeadline
++		select {
++		case <-unblock:
++			cancelled <- (ctx.Err() != nil)
++			return nil
++		case <-ctx.Done():
++			cancelled <- true
++			return ctx.Err()
++		}
++	})
++	rt.hardCancel = func(string) bool { return false }
++	mgr := newWarmTestManager(t, rt, &fakeWarmCancelPolicyCache{fakeWarmCacheRuntime: rt}, SandboxManagerConfig{})
++	mgr.warmReconciler.hardPullTimeout = 20 * time.Millisecond // must NOT apply to !hardCancel
++
++	ctx, cancel := context.WithCancel(context.Background())
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		mgr.RunWarmImageLoop(ctx)
++	}()
++
++	set1 := []string{"native-large:v1"}
++	_, err := mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1",
++		PoolGeneration: 1, Revision: fastletapi.WarmImagesRevision(set1), Images: set1,
++	})
++	require.NoError(t, err)
++
++	require.False(t, <-deadlineSeen, "shared !hardCancel pull must not set a warm-only deadline shorter than DeliverImage")
++
++	// Wait past hardPullTimeout and logically remove the image; pull ctx must stay alive.
++	time.Sleep(40 * time.Millisecond)
++	_, err = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1",
++		PoolGeneration: 2, Revision: fastletapi.WarmImagesRevision(nil), Images: []string{},
++	})
++	require.NoError(t, err)
++
++	close(unblock)
++	require.False(t, <-cancelled, "logical cancel must not cancel shared PinImage context")
++
++	cancel()
++	<-done
++}
++
++func TestWarmImageReconcilerHardPullTimeoutReleasesSlot(t *testing.T) {
++	rt := newFakeWarmCacheRuntime(func(ctx context.Context, image string) error {
++		if image == "hung:1" {
++			<-ctx.Done()
++			return ctx.Err()
++		}
++		return nil
++	})
++	mgr := newWarmTestManager(t, rt, rt, SandboxManagerConfig{})
++	mgr.warmReconciler.maxConcurrent = 1
++	mgr.warmReconciler.hardPullTimeout = 40 * time.Millisecond
++	mgr.warmReconciler.initialBackoff = time.Hour
++
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		mgr.RunWarmImageLoop(ctx)
++	}()
++
++	imgs := []string{"hung:1", "fast:2"}
++	_, err := mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1",
++		PoolGeneration: 1, Revision: fastletapi.WarmImagesRevision(imgs), Images: imgs,
++	})
++	require.NoError(t, err)
++
++	require.Eventually(t, func() bool {
++		_, _, states := mgr.WarmImagesSnapshot()
++		return len(states) == 2 && states[0].State == "Failed" && states[1].State == "Cached"
++	}, 2*time.Second, 10*time.Millisecond)
++
++	cancel()
++	<-done
++}
++
++func TestWarmImageReconcilerWaitShutdownBoundedOnHungPull(t *testing.T) {
++	started := make(chan struct{})
++	release := make(chan struct{})
++	rt := newFakeWarmCacheRuntime(func(_ context.Context, _ string) error {
++		close(started)
++		// Deliberately ignore ctx.Done() to simulate a stuck runtime pull.
++		<-release
++		return nil
++	})
++	mgr := newWarmTestManager(t, rt, rt, SandboxManagerConfig{})
++	mgr.warmReconciler.shutdownGrace = 50 * time.Millisecond
++
++	ctx, cancel := context.WithCancel(context.Background())
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		mgr.RunWarmImageLoop(ctx)
++	}()
++
++	imgs := []string{"stuck-shutdown:1"}
++	_, err := mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1",
++		PoolGeneration: 1, Revision: fastletapi.WarmImagesRevision(imgs), Images: imgs,
++	})
++	require.NoError(t, err)
++	<-started
++
++	cancel()
++	select {
++	case <-done:
++	case <-time.After(1 * time.Second):
++		close(release)
++		t.Fatal("RunWarmImageLoop blocked indefinitely on hung PullImage instead of honoring shutdownGrace")
++	}
++	close(release)
++}
++
++func TestHeartbeatCapabilitiesAdvertisesInPlaceWarmImages(t *testing.T) {
++	rt := newFakeWarmCacheRuntime(nil)
++	probe := func(context.Context) runtimecontract.CapabilityReport {
++		return runtimecontract.CapabilityReport{State: runtimecatalog.CapabilityReady, Reason: "Ready"}
++	}
++
++	mgrWithCache, err := NewSandboxManagerWithBackend(
++		runtimecontract.Backend{
++			Runtime: rt,
++			Capabilities: runtimecontract.Capabilities{
++				Cache: rt,
++				Node:  runtimecontract.NodeCapabilities{Volumes: true},
++			},
++		},
++		probe,
++		SandboxManagerConfig{Capacity: 1, FastletPodUID: "uid-cap-1"},
++	)
++	require.NoError(t, err)
++	require.Contains(t, mgrWithCache.HeartbeatCapabilities(true, true), fastletapi.CapabilityInPlaceWarmImages)
++	require.Contains(t, mgrWithCache.HeartbeatCapabilities(true, true), fastletapi.CapabilityVolumes)
++	// Degraded volume probe drops CapabilityVolumes but keeps CapabilityInPlaceWarmImages.
++	degraded := mgrWithCache.HeartbeatCapabilities(true, false)
++	require.Contains(t, degraded, fastletapi.CapabilityInPlaceWarmImages)
++	require.NotContains(t, degraded, fastletapi.CapabilityVolumes)
++
++	mgrWithoutCache, err := NewSandboxManagerWithBackend(
++		runtimecontract.Backend{
++			Runtime:      rt,
++			Capabilities: runtimecontract.Capabilities{Node: runtimecontract.NodeCapabilities{Volumes: true}},
++		},
++		probe,
++		SandboxManagerConfig{Capacity: 1, FastletPodUID: "uid-cap-2"},
++	)
++	require.NoError(t, err)
++	require.NotContains(t, mgrWithoutCache.HeartbeatCapabilities(true, true), fastletapi.CapabilityInPlaceWarmImages)
++}
++
++func TestTruncateWarmErrorPreservesUTF8(t *testing.T) {
++	// 300 three-byte Chinese runes = 900 bytes (> 512).
++	longMsg := strings.Repeat("镜", 300)
++	got := truncateWarmError(longMsg)
++	require.LessOrEqual(t, len(got), warmImageErrorMaxBytes)
++	require.True(t, utf8.ValidString(got), "truncated error must remain valid UTF-8")
++	require.Equal(t, 510, len(got)) // 170 * 3 = 510 <= 512
++}
++func TestWarmImageReconcilerNoStarvationUnderSlowFailingPrefix(t *testing.T) {
++	// Reproduce the exact starvation pattern: maxConcurrent=2, 4 prefix images
++	// whose pull failure takes LONGER than maxBackoff (so bad:0..1's retry timer
++	// expires while bad:2..3 are failing). Both a trailing fresh healthy image
++	// and a trailing image that fails once transiently before recovering must
++	// still be scheduled and reach Cached without starvation.
++	var mu sync.Mutex
++	transientAttempts := 0
++	rt := newFakeWarmCacheRuntime(func(ctx context.Context, image string) error {
++		switch {
++		case strings.HasPrefix(image, "bad:"):
++			select {
++			case <-time.After(35 * time.Millisecond):
++				return errors.New("slow registry timeout")
++			case <-ctx.Done():
++				return ctx.Err()
++			}
++		case image == "recovering:5":
++			mu.Lock()
++			transientAttempts++
++			attempt := transientAttempts
++			mu.Unlock()
++			if attempt == 1 {
++				return errors.New("transient first failure")
++			}
++			return nil
++		default:
++			return nil
++		}
++	})
++
++	mgr := newWarmTestManager(t, rt, rt, SandboxManagerConfig{})
++	mgr.warmReconciler.maxConcurrent = 2
++	mgr.warmReconciler.initialBackoff = 10 * time.Millisecond
++	mgr.warmReconciler.maxBackoff = 10 * time.Millisecond
++
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		mgr.RunWarmImageLoop(ctx)
++	}()
++
++	// Initial list: 4 slow-failing prefix images + 1 trailing healthy + 1 trailing transient-then-healthy.
++	set1 := []string{"bad:0", "bad:1", "bad:2", "bad:3", "healthy:4", "recovering:5"}
++	_, err := mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1",
++		PoolGeneration: 1, Revision: fastletapi.WarmImagesRevision(set1), Images: set1,
++	})
++	require.NoError(t, err)
++
++	require.Eventually(t, func() bool {
++		_, _, states := mgr.WarmImagesSnapshot()
++		if len(states) != 6 {
++			return false
++		}
++		return states[4].State == "Cached" && states[5].State == "Cached"
++	}, 2*time.Second, 10*time.Millisecond, "trailing healthy and recovering images must not starve behind slow-failing prefix")
++
++	// Hot-add another fresh healthy image at the tail while bad:0..3 are continuously failing.
++	set2 := append(append([]string(nil), set1...), "hot-added:6")
++	_, err = mgr.SyncWarmImages(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-warm", ExpectedCacheEpoch: "epoch-warm-1",
++		PoolGeneration: 2, Revision: fastletapi.WarmImagesRevision(set2), Images: set2,
++	})
++	require.NoError(t, err)
++
++	require.Eventually(t, func() bool {
++		_, _, states := mgr.WarmImagesSnapshot()
++		return len(states) == 7 && states[6].State == "Cached"
++	}, 2*time.Second, 10*time.Millisecond, "newly hot-added healthy image must be prioritized ahead of chronically failing prefix")
++
++	cancel()
++	<-done
++}
+diff --git a/internal/fastlet/server/rpc_server.go b/internal/fastlet/server/rpc_server.go
+index 2f9f379..f7d1e84 100644
+--- a/internal/fastlet/server/rpc_server.go
++++ b/internal/fastlet/server/rpc_server.go
+@@ -152,6 +152,7 @@ func (s *FastletServer) Handler() http.Handler {
+ 	mux.HandleFunc("/api/v2/fastlet/diagnostics/sandbox", s.handleSandboxDiagnostics)
+ 	mux.HandleFunc("/api/v2/fastlet/draining", s.handleSetDraining)
+ 	mux.HandleFunc(fastletapi.ReconcileVolumePath, s.handleReconcileVolume)
++	mux.HandleFunc(fastletapi.SyncWarmImagesPath, s.handleSyncWarmImages)
+ 
+ 	klog.InfoS("starting fastlet HTTP server", "addr", s.addr)
+ 	var handler http.Handler = mux
+@@ -360,6 +361,16 @@ func (s *FastletServer) handleReconcileVolume(w http.ResponseWriter, r *http.Req
+ 	writeResponse(w, &fastletapi.ReconcileVolumeResponse{Reconciled: true}, nil)
+ }
+ 
++func (s *FastletServer) handleSyncWarmImages(w http.ResponseWriter, r *http.Request) {
++	var req fastletapi.SyncWarmImagesRequest
++	if !decodePost(w, r, &req) {
++		return
++	}
++	_ = r.WithContext(observability.WithIdentity(r.Context(), observability.Identity{FastletPodUID: req.FastletPodUID}))
++	response, err := s.sandboxManager.SyncWarmImages(&req)
++	writeResponse(w, response, err)
++}
++
+ func (s *FastletServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
+ 	if r.Method != http.MethodGet {
+ 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+@@ -432,6 +443,8 @@ func statusForFastletError(err error) int {
+ 		return http.StatusInternalServerError
+ 	}
+ 	switch failure.Code {
++	case fastletapi.ErrorInvalidRequest:
++		return http.StatusBadRequest
+ 	case fastletapi.ErrorCapacityRejected:
+ 		return http.StatusTooManyRequests
+ 	case fastletapi.ErrorInProgress:
+@@ -444,7 +457,7 @@ func statusForFastletError(err error) int {
+ 		return http.StatusBadRequest
+ 	case fastletapi.ErrorVolumeInUse:
+ 		return http.StatusConflict
+-	case fastletapi.ErrorSnapshotUnsupported, fastletapi.ErrorVolumeReconcileUnsupported:
++	case fastletapi.ErrorSnapshotUnsupported, fastletapi.ErrorVolumeReconcileUnsupported, fastletapi.ErrorWarmImagesUnsupported:
+ 		return http.StatusNotImplemented
+ 	case fastletapi.ErrorSnapshotInProgress:
+ 		return http.StatusConflict
+@@ -468,12 +481,14 @@ func (s *FastletServer) heartbeat(r *http.Request, cursor fastletapi.CacheCursor
+ 	if s.volumeReconciler != nil && !slices.Contains(capabilities, fastletapi.CapabilityVolumeReconcile) {
+ 		capabilities = append(capabilities, fastletapi.CapabilityVolumeReconcile)
+ 	}
++	runtimeReady := s.sandboxManager.RuntimeReady()
++	sequence, warmImagesGeneration, warmImagesRevision, warmImageStates := s.sandboxManager.WarmImagesForHeartbeat()
+ 	status := fastletapi.FastletStatus{
+ 		FastletID:           os.Getenv("POD_NAME"),
+ 		NodeName:            nodeName,
+ 		SandboxStatuses:     sbStatuses,
+ 		Admission:           admission,
+-		RuntimeReady:        s.sandboxManager.RuntimeReady(),
++		RuntimeReady:        runtimeReady,
+ 		Recovering:          recovering,
+ 		Draining:            draining,
+ 		FastletPodUID:       s.sandboxManager.FastletPodUID(),
+@@ -481,7 +496,9 @@ func (s *FastletServer) heartbeat(r *http.Request, cursor fastletapi.CacheCursor
+ 		ResourceProfileHash: s.sandboxManager.ResourceProfileHash(),
+ 		InfraRevision:       infraRevision,
+ 		InfraReady:          infraReady, PreparedArtifacts: preparedArtifacts,
+-		WarmImages:             s.sandboxManager.WarmImageStates(),
++		WarmImagesGeneration:   warmImagesGeneration,
++		WarmImagesRevision:     warmImagesRevision,
++		WarmImages:             warmImageStates,
+ 		Capabilities:           capabilities,
+ 		NodeRuntimeUnavailable: nodeRuntimeUnavailable,
+ 		NodeRuntimeReason:      nodeRuntimeReason,
+@@ -490,7 +507,7 @@ func (s *FastletServer) heartbeat(r *http.Request, cursor fastletapi.CacheCursor
+ 	}
+ 	return fastletapi.HeartbeatResponse{
+ 		FastletStatus: status,
+-		Sequence:      s.sandboxManager.NextHeartbeatSequence(),
++		Sequence:      sequence,
+ 		Cache:         cacheSnapshot,
+ 	}
+ }
+diff --git a/internal/fastlet/server/warm_images_test.go b/internal/fastlet/server/warm_images_test.go
+new file mode 100644
+index 0000000..c77490c
+--- /dev/null
++++ b/internal/fastlet/server/warm_images_test.go
+@@ -0,0 +1,155 @@
++package server
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"sync"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	runtimecatalog "fast-sandbox/internal/catalog/runtime"
++	fastletsandbox "fast-sandbox/internal/fastlet/sandbox"
++	fastletapi "fast-sandbox/internal/protocol/fastlet"
++	runtimecontract "fast-sandbox/internal/runtime/contract"
++)
++
++func TestFastletServerSyncWarmImagesAndHeartbeat(t *testing.T) {
++	rt := newServerRuntime()
++	manager := newServerManager(t, rt, false)
++	srv := NewFastletServer(":0", manager)
++	handler := srv.Handler()
++
++	hbRec := httptest.NewRecorder()
++	handler.ServeHTTP(hbRec, httptest.NewRequest(http.MethodGet, fastletapi.HeartbeatPath, nil))
++	require.Equal(t, http.StatusOK, hbRec.Code)
++
++	var hb fastletapi.HeartbeatResponse
++	require.NoError(t, json.Unmarshal(hbRec.Body.Bytes(), &hb))
++	require.Contains(t, hb.Capabilities, fastletapi.CapabilityInPlaceWarmImages)
++	require.Empty(t, hb.WarmImagesRevision)
++	require.NotEmpty(t, hb.Cache.Epoch)
++
++	// Invalid request -> HTTP 400.
++	badBody, err := json.Marshal(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-a", ExpectedCacheEpoch: hb.Cache.Epoch, PoolGeneration: 0, Images: []string{},
++	})
++	require.NoError(t, err)
++	badRec := httptest.NewRecorder()
++	handler.ServeHTTP(badRec, httptest.NewRequest(http.MethodPost, fastletapi.SyncWarmImagesPath, bytes.NewReader(badBody)))
++	require.Equal(t, http.StatusBadRequest, badRec.Code)
++
++	// Stale CacheEpoch -> HTTP 409.
++	imgs := []string{"alpine:latest", "busybox:latest"}
++	rev := fastletapi.WarmImagesRevision(imgs)
++	conflictBody, err := json.Marshal(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-a", ExpectedCacheEpoch: "stale-epoch", PoolGeneration: 2, Revision: rev, Images: imgs,
++	})
++	require.NoError(t, err)
++	conflictRec := httptest.NewRecorder()
++	handler.ServeHTTP(conflictRec, httptest.NewRequest(http.MethodPost, fastletapi.SyncWarmImagesPath, bytes.NewReader(conflictBody)))
++	require.Equal(t, http.StatusConflict, conflictRec.Code)
++
++	// Valid sync -> HTTP 200 and updated atomic heartbeat.
++	okBody, err := json.Marshal(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-a", ExpectedCacheEpoch: hb.Cache.Epoch, PoolGeneration: 2, Revision: rev, Images: imgs,
++	})
++	require.NoError(t, err)
++	okRec := httptest.NewRecorder()
++	handler.ServeHTTP(okRec, httptest.NewRequest(http.MethodPost, fastletapi.SyncWarmImagesPath, bytes.NewReader(okBody)))
++	require.Equal(t, http.StatusOK, okRec.Code)
++
++	var syncResp fastletapi.SyncWarmImagesResponse
++	require.NoError(t, json.Unmarshal(okRec.Body.Bytes(), &syncResp))
++	require.Equal(t, int64(2), syncResp.PoolGeneration)
++	require.Equal(t, rev, syncResp.Revision)
++
++	hbRec2 := httptest.NewRecorder()
++	handler.ServeHTTP(hbRec2, httptest.NewRequest(http.MethodGet, fastletapi.HeartbeatPath, nil))
++	require.Equal(t, http.StatusOK, hbRec2.Code)
++
++	var hb2 fastletapi.HeartbeatResponse
++	require.NoError(t, json.Unmarshal(hbRec2.Body.Bytes(), &hb2))
++	require.Equal(t, int64(2), hb2.WarmImagesGeneration)
++	require.Equal(t, rev, hb2.WarmImagesRevision)
++	require.Len(t, hb2.WarmImages, 2)
++}
++
++func TestConcurrentHeartbeatsPreserveWarmImagesGenerationOrder(t *testing.T) {
++	manager := newServerManager(t, newServerRuntime(), false)
++	srv := NewFastletServer(":0", manager)
++	const readers, iterations = 2, 1000
++	generations := make([]int64, readers*iterations)
++	start := make(chan struct{})
++	var wg sync.WaitGroup
++	for range readers {
++		wg.Go(func() {
++			r := httptest.NewRequest(http.MethodGet, fastletapi.HeartbeatPath, nil)
++			<-start
++			for range iterations {
++				hb := srv.heartbeat(r, fastletapi.CacheCursor{})
++				// The registry orders observations by sequence, regardless of arrival order.
++				generations[hb.Sequence-1] = hb.WarmImagesGeneration
++			}
++		})
++	}
++
++	images := []string{"alpine:latest"}
++	req := fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: manager.FastletPodUID(), ExpectedCacheEpoch: manager.CacheEpoch(),
++		Images: images, Revision: fastletapi.WarmImagesRevision(images),
++	}
++	close(start)
++	for i := range iterations {
++		req.PoolGeneration = int64(i + 1)
++		_, err := manager.SyncWarmImages(&req)
++		require.NoError(t, err)
++	}
++	wg.Wait()
++	for i := 1; i < len(generations); i++ {
++		if generations[i] < generations[i-1] {
++			t.Fatalf("heartbeat sequence %d to %d regressed warmImages generation from %d to %d", i, i+1, generations[i-1], generations[i])
++		}
++	}
++}
++
++func TestFastletServerSyncWarmImagesUnsupportedReturns501(t *testing.T) {
++	rt := newServerRuntime()
++	probe := func(context.Context) runtimecontract.CapabilityReport {
++		return runtimecontract.CapabilityReport{State: runtimecatalog.CapabilityReady, Reason: "TestRuntimeReady"}
++	}
++	manager, err := fastletsandbox.NewSandboxManagerWithBackend(
++		runtimecontract.Backend{Runtime: rt, Capabilities: runtimecontract.Capabilities{}},
++		probe,
++		fastletsandbox.SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a"},
++	)
++	require.NoError(t, err)
++
++	srv := NewFastletServer(":0", manager)
++	handler := srv.Handler()
++
++	hbRec := httptest.NewRecorder()
++	handler.ServeHTTP(hbRec, httptest.NewRequest(http.MethodGet, fastletapi.HeartbeatPath, nil))
++	require.Equal(t, http.StatusOK, hbRec.Code)
++
++	var hb fastletapi.HeartbeatResponse
++	require.NoError(t, json.Unmarshal(hbRec.Body.Bytes(), &hb))
++	require.NotContains(t, hb.Capabilities, fastletapi.CapabilityInPlaceWarmImages)
++
++	body, err := json.Marshal(&fastletapi.SyncWarmImagesRequest{
++		FastletPodUID: "pod-uid-a", ExpectedCacheEpoch: hb.Cache.Epoch,
++		PoolGeneration: 1, Revision: fastletapi.WarmImagesRevision(nil), Images: []string{},
++	})
++	require.NoError(t, err)
++	rec := httptest.NewRecorder()
++	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, fastletapi.SyncWarmImagesPath, bytes.NewReader(body)))
++	require.Equal(t, http.StatusNotImplemented, rec.Code)
++
++	var resp fastletapi.SyncWarmImagesResponse
++	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
++	require.NotNil(t, resp.Error)
++	require.Equal(t, fastletapi.ErrorWarmImagesUnsupported, resp.Error.Code)
++}
+diff --git a/internal/protocol/fastlet/fastlet_client.go b/internal/protocol/fastlet/fastlet_client.go
+index 1d468b2..fd20c58 100644
+--- a/internal/protocol/fastlet/fastlet_client.go
++++ b/internal/protocol/fastlet/fastlet_client.go
+@@ -221,6 +221,13 @@ func (c *FastletClient) ReconcileVolume(ctx context.Context, fastletIP string, r
+ 	return postFastletJSONWithTimeout[ReconcileVolumeRequest, ReconcileVolumeResponse](c, ctx, fastletIP, ReconcileVolumePath, req, timeout)
+ }
+ 
++func (c *FastletClient) SyncWarmImages(ctx context.Context, fastletIP string, req *SyncWarmImagesRequest) (*SyncWarmImagesResponse, error) {
++	if req != nil {
++		ctx = observability.WithIdentity(ctx, observability.Identity{FastletPodUID: req.FastletPodUID})
++	}
++	return postFastletJSON[SyncWarmImagesRequest, SyncWarmImagesResponse](c, ctx, fastletIP, SyncWarmImagesPath, req)
++}
++
+ func postFastletJSON[Request any, Response any](c *FastletClient, ctx context.Context, fastletIP, path string, request *Request) (_ *Response, resultErr error) {
+ 	return postFastletJSONWithTimeout[Request, Response](c, ctx, fastletIP, path, request, c.timeout)
+ }
+@@ -394,6 +401,8 @@ func responseFastletError(response any) *FastletError {
+ 		return typed.Error
+ 	case *InvokeHandlerResponse:
+ 		return typed.Error
++	case *SyncWarmImagesResponse:
++		return typed.Error
+ 	case *SandboxDiagnosticsResponse:
+ 		return typed.Error
+ 	case *CreateSnapshotResponse:
+diff --git a/internal/protocol/fastlet/types.go b/internal/protocol/fastlet/types.go
+index 4f58873..f49332a 100644
+--- a/internal/protocol/fastlet/types.go
++++ b/internal/protocol/fastlet/types.go
+@@ -295,20 +295,22 @@ type InfraComponentDiagnostic struct {
+ 
+ // FastletStatus represents the current status of a fastlet (internal use).
+ type FastletStatus struct {
+-	FastletID           string           `json:"fastletId"`
+-	NodeName            string           `json:"nodeName"`
+-	SandboxStatuses     []SandboxStatus  `json:"sandboxStatuses"`
+-	Admission           AdmissionStatus  `json:"admission"`
+-	RuntimeReady        bool             `json:"runtimeReady"`
+-	Recovering          bool             `json:"recovering"`
+-	Draining            bool             `json:"draining"`
+-	FastletPodUID       string           `json:"fastletPodUid,omitempty"`
+-	RuntimeProfileHash  string           `json:"runtimeProfileHash,omitempty"`
+-	ResourceProfileHash string           `json:"resourceProfileHash,omitempty"`
+-	InfraRevision       string           `json:"infraRevision,omitempty"`
+-	InfraReady          bool             `json:"infraReady"`
+-	PreparedArtifacts   []string         `json:"preparedArtifacts,omitempty"`
+-	WarmImages          []WarmImageState `json:"warmImages,omitempty"`
++	FastletID            string           `json:"fastletId"`
++	NodeName             string           `json:"nodeName"`
++	SandboxStatuses      []SandboxStatus  `json:"sandboxStatuses"`
++	Admission            AdmissionStatus  `json:"admission"`
++	RuntimeReady         bool             `json:"runtimeReady"`
++	Recovering           bool             `json:"recovering"`
++	Draining             bool             `json:"draining"`
++	FastletPodUID        string           `json:"fastletPodUid,omitempty"`
++	RuntimeProfileHash   string           `json:"runtimeProfileHash,omitempty"`
++	ResourceProfileHash  string           `json:"resourceProfileHash,omitempty"`
++	InfraRevision        string           `json:"infraRevision,omitempty"`
++	InfraReady           bool             `json:"infraReady"`
++	PreparedArtifacts    []string         `json:"preparedArtifacts,omitempty"`
++	WarmImagesGeneration int64            `json:"warmImagesGeneration,omitempty"`
++	WarmImagesRevision   string           `json:"warmImagesRevision,omitempty"`
++	WarmImages           []WarmImageState `json:"warmImages,omitempty"`
+ 	// Capabilities are the explicitly advertised feature capabilities of
+ 	// this Fastlet build (CapabilityXxx constants). The control plane gates
+ 	// dispatch on them: an old Fastlet reports none and must never receive
+@@ -354,6 +356,10 @@ const CapabilityVolumes = "volumes"
+ // reclamation requests for unassigned deleting Sandboxes.
+ const CapabilityVolumeReconcile = "volumeReconcile"
+ 
++// CapabilityInPlaceWarmImages marks a Fastlet that accepts dynamic warm-image
++// synchronization via POST /api/v2/fastlet/warm-images without Pod recreation.
++const CapabilityInPlaceWarmImages = "inPlaceWarmImages"
++
+ const RootfsBootCreatePath = "/api/v2/fastlet/create-rootfs"
+ 
+ // ReconcileVolumePath forwards a single-claim volume orphan reconciliation
+@@ -361,6 +367,12 @@ const RootfsBootCreatePath = "/api/v2/fastlet/create-rootfs"
+ // NodeJanitor over /run/fast-sandbox/janitor/control.sock.
+ const ReconcileVolumePath = "/api/v2/fastlet/volumes/reconcile"
+ 
++// SyncWarmImagesPath is the control-plane push endpoint for dynamic warmImages.
++const SyncWarmImagesPath = "/api/v2/fastlet/warm-images"
++
++// MaxWarmImages matches the SandboxPool.spec.warmImages CRD item limit.
++const MaxWarmImages = 128
++
+ // HeartbeatPath is the periodic heartbeat, excluded from tracing on both sides.
+ const HeartbeatPath = "/api/v2/fastlet/heartbeat"
+ 
+@@ -381,12 +393,31 @@ type WarmImageState struct {
+ 	Message string `json:"message,omitempty"`
+ }
+ 
++// SyncWarmImagesRequest pushes the desired Pool warmImages target to an online Fastlet.
++type SyncWarmImagesRequest struct {
++	FastletPodUID      string   `json:"fastletPodUid"`
++	ExpectedCacheEpoch string   `json:"expectedCacheEpoch"`
++	PoolGeneration     int64    `json:"poolGeneration"`
++	Revision           string   `json:"revision"`
++	Images             []string `json:"images"`
++}
++
++// SyncWarmImagesResponse acknowledges the authoritative warmImages target accepted by Fastlet.
++type SyncWarmImagesResponse struct {
++	FastletPodUID  string        `json:"fastletPodUid"`
++	CacheEpoch     string        `json:"cacheEpoch"`
++	PoolGeneration int64         `json:"poolGeneration"`
++	Revision       string        `json:"revision"`
++	Error          *FastletError `json:"error,omitempty"`
++}
++
+ type FastletErrorCode string
+ 
+ const (
+ 	ErrorCapacityRejected   FastletErrorCode = "CapacityRejected"
+ 	ErrorDraining           FastletErrorCode = "Draining"
+ 	ErrorInProgress         FastletErrorCode = "InProgress"
++	ErrorInvalidRequest     FastletErrorCode = "InvalidRequest"
+ 	ErrorConflict           FastletErrorCode = "Conflict"
+ 	ErrorStaleGeneration    FastletErrorCode = "StaleGeneration"
+ 	ErrorStaleAssignment    FastletErrorCode = "StaleAssignment"
+@@ -411,6 +442,9 @@ const (
+ 	// ErrorVolumeReconcileUnsupported reports that the Fastlet is not configured
+ 	// with a volumeStore + NodeJanitor control socket for volume reclamation.
+ 	ErrorVolumeReconcileUnsupported FastletErrorCode = "VolumeReconcileUnsupported"
++	// ErrorWarmImagesUnsupported reports that the Fastlet runtime does not
++	// provide an ArtifactCache for in-place warmImages synchronization.
++	ErrorWarmImagesUnsupported FastletErrorCode = "WarmImagesUnsupported"
+ 	// ErrorAuthRejected reports that the control authentication middleware
+ 	// rejected the request before admission: the bearer token is missing,
+ 	// malformed, or invalid (HTTP 401).
+diff --git a/internal/protocol/fastlet/warm_images.go b/internal/protocol/fastlet/warm_images.go
+new file mode 100644
+index 0000000..995326b
+--- /dev/null
++++ b/internal/protocol/fastlet/warm_images.go
+@@ -0,0 +1,45 @@
++package fastlet
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"slices"
++	"strings"
++)
++
++// CanonicalWarmImages trims whitespace, drops empty entries, and deduplicates
++// warm image references while preserving first-occurrence display order.
++// It always returns a non-nil slice so JSON marshaling encodes empty sets as [].
++func CanonicalWarmImages(images []string) []string {
++	result := make([]string, 0, len(images))
++	seen := make(map[string]struct{}, len(images))
++	for _, raw := range images {
++		image := strings.TrimSpace(raw)
++		if image == "" {
++			continue
++		}
++		if _, exists := seen[image]; exists {
++			continue
++		}
++		seen[image] = struct{}{}
++		result = append(result, image)
++	}
++	return result
++}
++
++// WarmImagesRevision computes the order-independent SHA-256 revision of a
++// warmImages set. An empty set hashes "[]" to a deterministic non-empty digest,
++// distinguishing an initialized empty target from an uninitialized Fastlet ("").
++func WarmImagesRevision(images []string) string {
++	canonical := CanonicalWarmImages(images)
++	sorted := slices.Clone(canonical)
++	slices.Sort(sorted)
++	encoded, err := json.Marshal(sorted)
++	if err != nil {
++		// Marshaling a string slice cannot fail; keep deterministic empty fallback.
++		encoded = []byte("[]")
++	}
++	digest := sha256.Sum256(encoded)
++	return "sha256:" + hex.EncodeToString(digest[:])
++}
+diff --git a/internal/protocol/fastlet/warm_images_test.go b/internal/protocol/fastlet/warm_images_test.go
+new file mode 100644
+index 0000000..472ce6f
+--- /dev/null
++++ b/internal/protocol/fastlet/warm_images_test.go
+@@ -0,0 +1,102 @@
++package fastlet
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"strconv"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestCanonicalWarmImages(t *testing.T) {
++	require.Equal(t, []string{}, CanonicalWarmImages(nil))
++	require.Equal(t, []string{}, CanonicalWarmImages([]string{"", "   ", "\t\n"}))
++
++	encoded, err := json.Marshal(CanonicalWarmImages(nil))
++	require.NoError(t, err)
++	require.Equal(t, "[]", string(encoded))
++
++	require.Equal(
++		t,
++		[]string{"Repo/App:V1", "alpine:latest", "ubuntu:24.04"},
++		CanonicalWarmImages([]string{"  Repo/App:V1  ", "", "alpine:latest", "Repo/App:V1", "  ", "ubuntu:24.04", " alpine:latest"}),
++	)
++}
++
++func TestWarmImagesRevisionOrderIndependentAndNonEmptyForEmpty(t *testing.T) {
++	revNil := WarmImagesRevision(nil)
++	revEmpty := WarmImagesRevision([]string{})
++	revSpaces := WarmImagesRevision([]string{"  ", ""})
++	require.NotEmpty(t, revNil)
++	require.Equal(t, revNil, revEmpty)
++	require.Equal(t, revNil, revSpaces)
++
++	revAB := WarmImagesRevision([]string{"alpine:latest", "ubuntu:24.04"})
++	revBA := WarmImagesRevision([]string{" ubuntu:24.04 ", "alpine:latest", "alpine:latest"})
++	require.Equal(t, revAB, revBA)
++	require.NotEqual(t, revEmpty, revAB)
++	require.NotEqual(t, revAB, WarmImagesRevision([]string{"alpine:latest"}))
++}
++
++func TestFastletClientSyncWarmImages(t *testing.T) {
++	var received SyncWarmImagesRequest
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		require.Equal(t, http.MethodPost, r.Method)
++		require.Equal(t, SyncWarmImagesPath, r.URL.Path)
++		require.NoError(t, json.NewDecoder(r.Body).Decode(&received))
++		if received.ExpectedCacheEpoch == "stale-epoch" {
++			w.Header().Set("Content-Type", "application/json")
++			w.WriteHeader(http.StatusConflict)
++			_ = json.NewEncoder(w).Encode(&SyncWarmImagesResponse{
++				FastletPodUID: received.FastletPodUID,
++				CacheEpoch:    "epoch-2",
++				Error:         &FastletError{Code: ErrorConflict, Message: "cache epoch mismatch", Retryable: true},
++			})
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		_ = json.NewEncoder(w).Encode(&SyncWarmImagesResponse{
++			FastletPodUID:  received.FastletPodUID,
++			CacheEpoch:     received.ExpectedCacheEpoch,
++			PoolGeneration: received.PoolGeneration,
++			Revision:       received.Revision,
++		})
++	}))
++	defer server.Close()
++
++	parsed, err := url.Parse(server.URL)
++	require.NoError(t, err)
++	port, err := strconv.Atoi(parsed.Port())
++	require.NoError(t, err)
++	client := NewFastletClient(port)
++
++	images := []string{"alpine:latest", "busybox:latest"}
++	rev := WarmImagesRevision(images)
++	resp, err := client.SyncWarmImages(context.Background(), parsed.Hostname(), &SyncWarmImagesRequest{
++		FastletPodUID:      "pod-1",
++		ExpectedCacheEpoch: "epoch-1",
++		PoolGeneration:     3,
++		Revision:           rev,
++		Images:             images,
++	})
++	require.NoError(t, err)
++	require.Equal(t, int64(3), resp.PoolGeneration)
++	require.Equal(t, rev, resp.Revision)
++	require.Equal(t, images, received.Images)
++
++	_, err = client.SyncWarmImages(context.Background(), parsed.Hostname(), &SyncWarmImagesRequest{
++		FastletPodUID:      "pod-1",
++		ExpectedCacheEpoch: "stale-epoch",
++		PoolGeneration:     3,
++		Revision:           rev,
++		Images:             images,
++	})
++	var failure *FastletError
++	require.ErrorAs(t, err, &failure)
++	require.Equal(t, ErrorConflict, failure.Code)
++	require.True(t, failure.Retryable)
++}
+diff --git a/internal/runtime/contract/runtime.go b/internal/runtime/contract/runtime.go
+index e8c1ada..daac5b6 100644
+--- a/internal/runtime/contract/runtime.go
++++ b/internal/runtime/contract/runtime.go
+@@ -55,6 +55,14 @@ type ArtifactCache interface {
+ 	PullImage(ctx context.Context, image string) error
+ }
+ 
++// WarmImageCancelPolicy is an optional ArtifactCache extension indicating
++// whether cancelling the PullImage context for a given reference safely cancels
++// only that warm preheat attempt without disturbing shared node-side delivery
++// or pin operations. Runtimes that omit this interface default to direct cancel.
++type WarmImageCancelPolicy interface {
++	SupportsWarmPullCancel(image string) bool
++}
++
+ // ImageDeliveryStatus reports the delivery state of an image that is not
+ // (yet) present in the local cache.
+ type ImageDeliveryStatus string
+diff --git a/internal/runtime/firecracker/backend.go b/internal/runtime/firecracker/backend.go
+index 4da99c8..9e4acfa 100644
+--- a/internal/runtime/firecracker/backend.go
++++ b/internal/runtime/firecracker/backend.go
+@@ -936,6 +936,13 @@ func (s *firecrackerBackendServices) ListImages(_ context.Context) ([]string, er
+ 	return listCachedImages(s.config.StateRoot)
+ }
+ 
++// SupportsWarmPullCancel allows hard cancellation only for OCI metadata
++// prewarming. Native images share the pod-scoped agent.PinImage request key
++// with on-demand delivery and therefore use logical cancellation in Fastlet.
++func (s *firecrackerBackendServices) SupportsWarmPullCancel(image string) bool {
++	return strings.HasPrefix(image, ocitemplate.Prefix)
++}
++
+ func (s *firecrackerBackendServices) PullImage(ctx context.Context, image string) error {
+ 	if err := validateOCISupport(image); err != nil {
+ 		return err
+diff --git a/internal/runtime/firecracker/warm_cancel_policy_test.go b/internal/runtime/firecracker/warm_cancel_policy_test.go
+new file mode 100644
+index 0000000..2809170
+--- /dev/null
++++ b/internal/runtime/firecracker/warm_cancel_policy_test.go
+@@ -0,0 +1,18 @@
++package firecracker
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	runtimecontract "fast-sandbox/internal/runtime/contract"
++)
++
++func TestFirecrackerWarmPullCancelPolicy(t *testing.T) {
++	services := &firecrackerBackendServices{}
++	var policy runtimecontract.WarmImageCancelPolicy = services
++
++	require.True(t, policy.SupportsWarmPullCancel("oci://registry.example/tpl@sha256:abcdef"))
++	require.False(t, policy.SupportsWarmPullCancel("alpine:3.19"))
++	require.False(t, policy.SupportsWarmPullCancel("docker.io/library/python:3.12"))
++}
