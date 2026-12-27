@@ -1,0 +1,235 @@
+name: OpenSandbox SDK, pool and native publishing checks
+'on':
+  push:
+    branches:
+    - validation/sandbox-runtime-614dca01e
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/fast-sandbox
+        ref: 73595261578818bfdd81a248fa292c361d9cf0b9
+        persist-credentials: false
+        fetch-depth: 240
+    - name: Check KVM and TUN
+      run: |
+        test "$(git rev-parse HEAD)" = '73595261578818bfdd81a248fa292c361d9cf0b9'
+        git fetch --depth=128 --no-tags https://github.com/opensandbox-group/fast-sandbox.git ed30287ecba3d32779f3bcade133f66e537bc83d
+        test "$(git rev-parse FETCH_HEAD)" = 'ed30287ecba3d32779f3bcade133f66e537bc83d'
+        git -c user.name=Validation -c user.email=validation@example.invalid merge --no-ff --no-commit FETCH_HEAD
+        git diff --cached --check
+        git diff --cached --stat
+        test "$(git diff --cached --name-only | wc -l)" = 3
+        test "$(git write-tree)" = a933b631cfe2ce490c23dd0777ea82fc1327c5dd
+        ls -l /dev/kvm /dev/net/tun
+        sudo python3 - <<'PY'
+        import fcntl, os
+        with open('/dev/kvm','rb+', buffering=0) as kvm:
+            assert fcntl.ioctl(kvm,0xae00,0) == 12
+            os.close(fcntl.ioctl(kvm,0xae01,0))
+        PY
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache-dependency-path: go.sum
+    - name: Fetch and verify Firecracker and guest kernel
+      working-directory: ${{ runner.temp }}
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y xfsprogs e2fsprogs iproute2 iptables iputils-ping
+        curl -fLsS --retry 3 -o fc.tgz https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz
+        curl -fLsS --retry 3 -o vmlinux https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260722-38359b8055fc-0/x86_64/vmlinux-6.1.176
+        echo '06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558  fc.tgz' | sha256sum -c -
+        echo '4780aa12733e82b478c161c5e14119232a555e2212f634ebb41e2090522c074e  vmlinux' | sha256sum -c -
+        tar xzf fc.tgz --strip-components=1 release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64
+    - name: Build the guest and race-enabled test
+      run: |
+        mkdir -p "$RUNNER_TEMP/guest"/{proc,dev,run,sbin}
+        CGO_ENABLED=0 go build -o "$RUNNER_TEMP/guest/init" ./internal/runtime/firecracker/testdata/native-publishing-guest
+        ln -s ../init "$RUNNER_TEMP/guest/sbin/init"
+        truncate -s 64M "$RUNNER_TEMP/guest.ext4"
+        mkfs.ext4 -q -F -d "$RUNNER_TEMP/guest" "$RUNNER_TEMP/guest.ext4"
+        go test -c -race -tags firecracker -o "$RUNNER_TEMP/fc.test" ./internal/runtime/firecracker
+    - name: Run the recovery scenario three times
+      working-directory: ${{ runner.temp }}
+      run: |
+        set -eo pipefail
+        sudo mkdir /fc
+        truncate -s 8G state.xfs
+        mkfs.xfs -q -m reflink=1 state.xfs
+        sudo mount -o loop state.xfs /fc
+        trap 'sudo umount /fc' EXIT
+        sudo env FC_BINARY="$PWD/firecracker-v1.17.0-x86_64" FC_KERNEL="$PWD/vmlinux" FC_STATE_ROOT=/fc FC_PUBLISHING_GUEST_ROOTFS="$PWD/guest.ext4" "$PWD/fc.test" -test.run '^TestNativePublishingRecoveryE2E$' -test.count=3 -test.v -test.timeout=5m | tee "$RUNNER_TEMP/recovery.log"
+        test "$(grep -c '^--- PASS: TestNativePublishingRecoveryE2E' "$RUNNER_TEMP/recovery.log")" = 3
+        test "$(grep -c 'recovered native publishing digest=' "$RUNNER_TEMP/recovery.log")" = 3
+        test -z "$(sudo find /fc -name 'publishing-*' -print -quit)"
+    - name: Firecracker packages
+      run: go test -tags firecracker -race -count=1 -p 1 -parallel 1 ./internal/runtime/firecracker/...
+    - name: Vet the runtime and the guest fixture
+      run: go vet -tags firecracker ./internal/runtime/firecracker/... ./internal/runtime/firecracker/testdata/native-publishing-guest
+    if: github.repository == 'lilong555/fast-sandbox'
+  standalone:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 614dca01e248af8c9ada1aabb581a07b024c54ca
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Check tree and prepare Kubernetes 1.36.2
+      shell: bash
+      run: |-
+        test "$(git rev-parse HEAD)" = 614dca01e248af8c9ada1aabb581a07b024c54ca
+        git apply --index "$RUNNER_TEMP/checks/current.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = 4370c5dca14adbed17582fcfb97c15dd998e4d80
+        git diff --cached --stat
+        cd kubernetes
+        make setup-envtest ENVTEST_K8S_VERSION=1.36.2
+    - name: Measure edit, cold recovery and a competing request
+      shell: bash
+      run: |-
+        cd kubernetes
+        cp "$RUNNER_TEMP/checks/pool_edit_restart_test.go" internal/controller/
+        trap 'rm -f internal/controller/pool_edit_restart_test.go' EXIT
+        export KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.36.2 --bin-dir "$PWD/bin" -p path)"
+        export EXPECT_OVERLAP=no
+        go test -v -count=3 -run '^TestEditRestartAndNextRequest$' ./internal/controller/
+    - name: Check controller lifecycle and recovery
+      shell: bash
+      run: |-
+        cd kubernetes
+        make test ENVTEST_K8S_VERSION=1.36.2
+        git diff --exit-code -- internal
+  pair:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: ef412124b0d33d936392b3b2593709051b993078
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Check tree and prepare Kubernetes 1.36.2
+      shell: bash
+      run: |-
+        test "$(git rev-parse HEAD)" = ef412124b0d33d936392b3b2593709051b993078
+        git apply --index "$RUNNER_TEMP/checks/pair.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = ea867a10c88269cbdec8d329792d86fe8af49234
+        git diff --cached --stat
+        cd kubernetes
+        make setup-envtest ENVTEST_K8S_VERSION=1.36.2
+    - name: Measure edit, cold recovery and a competing request with the spec filter
+      shell: bash
+      run: |-
+        cd kubernetes
+        cp "$RUNNER_TEMP/checks/pool_edit_restart_test.go" internal/controller/
+        trap 'rm -f internal/controller/pool_edit_restart_test.go' EXIT
+        export KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.36.2 --bin-dir "$PWD/bin" -p path)"
+        export EXPECT_OVERLAP=yes
+        go test -v -count=3 -run '^TestEditRestartAndNextRequest$' ./internal/controller/
+    - name: Use the same source Pool as the field index
+      shell: bash
+      run: |-
+        git apply --index "$RUNNER_TEMP/checks/scoped.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = ca4b811e3ec9c09630c389817729caf0d273af6b
+    - name: Measure edit, cold recovery and a competing request
+      shell: bash
+      run: |-
+        cd kubernetes
+        cp "$RUNNER_TEMP/checks/pool_edit_restart_test.go" internal/controller/
+        trap 'rm -f internal/controller/pool_edit_restart_test.go' EXIT
+        export KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.36.2 --bin-dir "$PWD/bin" -p path)"
+        export EXPECT_OVERLAP=no
+        go test -v -count=3 -run '^TestEditRestartAndNextRequest$' ./internal/controller/
+    - name: Check controller lifecycle and recovery
+      shell: bash
+      run: |-
+        cd kubernetes
+        make test ENVTEST_K8S_VERSION=1.36.2
+        git diff --exit-code -- internal
+  streams:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        go:
+        - 1.20.14
+        - 1.27.4
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        sparse-checkout: validation
+        persist-credentials: false
+    - name: Prepare candidate patches
+      shell: bash
+      run: cp validation/*.diff "$RUNNER_TEMP/"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 614dca01e248af8c9ada1aabb581a07b024c54ca
+        persist-credentials: false
+    - name: Verify base and candidate tree
+      shell: bash
+      run: |-
+        test "$(git rev-parse HEAD)" = 614dca01e248af8c9ada1aabb581a07b024c54ca
+        git apply --index "$RUNNER_TEMP/streams.diff"
+        git diff --cached --check
+        git diff --cached --stat
+        test "$(git write-tree)" = 532414f84aae0656e2483aa73b81fc0431b5ed0e
+    - uses: actions/setup-go@v6
+      with:
+        go-version: ${{ matrix.go }}
+        cache: false
+    - name: Check code execution and isolated sessions
+      shell: bash
+      run: |-
+        cd sdks/sandbox/go
+        go version
+        test -z "$(gofmt -l sandbox_exec.go code_stream_completion_test.go)"
+        go test -race -count=20 -run '^Test(CodeExecutionStream.*|IsolationSessionRunRequiresTerminalEvent)$' .
+        go test -race -count=1 ./...
+        go vet ./...
+    - name: Exercise pending startup acknowledgement change alongside the SDK fix
+      shell: bash
+      run: |-
+        git apply --index "$RUNNER_TEMP/paired-go.diff"
+        test "$(git write-tree)" = ae37f4c65fb60a33de0a783b2b48e4c3cdf05763
+        git diff --cached --check
+        cd sdks/sandbox/go
+        go test -race -count=1 ./...
+        go vet ./...
