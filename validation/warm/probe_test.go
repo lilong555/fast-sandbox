@@ -242,7 +242,7 @@ func TestNativeWarmPullAndCreate(t *testing.T) {
 	set(4, []string{})
 	require.Empty(t, manager.WarmImageStates())
 	require.Equal(t, before, readGuest(endpoint))
-	_, err = manager.DeleteSandbox(&fastletapi.DeleteSandboxRequest{RequestID: "cleanup", Identity: spec.Identity})
+	_, err = manager.DeleteSandbox(&fastletapi.DeleteSandboxRequest{Identity: spec.Identity, WaitMillis: 10000})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		_, err := os.Stat(filepath.Join(stateRoot, sandboxStateDir, spec.Identity.SandboxUID))

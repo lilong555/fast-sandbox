@@ -2,7 +2,7 @@ name: Fastlet native warm image delivery on KVM
 'on':
   push:
     branches:
-    - validation/warm-565-d70ef25e-a
+    - validation/warm-565-d70ef25e-b
 permissions:
   contents: read
 jobs:
