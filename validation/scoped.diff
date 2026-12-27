@@ -1,0 +1,13 @@
+diff --git a/kubernetes/internal/controller/allocator.go b/kubernetes/internal/controller/allocator.go
+index 42c856b0a..965fa256f 100644
+--- a/kubernetes/internal/controller/allocator.go
++++ b/kubernetes/internal/controller/allocator.go
+@@ -90,7 +90,7 @@ func (store *inMemoryAllocationStore) RecoverPool(ctx context.Context, c client.
+ 	data := make(map[string]string)
+ 	for i := range batchSandboxList.Items {
+ 		sbx := &batchSandboxList.Items[i]
+-		if sbx.Namespace != ns || sbx.Spec.PoolRef != poolName {
++		if sbx.Namespace != ns || utils.EffectivePoolRef(sbx) != poolName {
+ 			continue
+ 		}
+ 		allocation, err := store.syncer.GetAllocation(ctx, sbx)

@@ -1,0 +1,115 @@
+name: OpenSandbox Pool recovery after a poolRef edit
+'on':
+  push:
+    branches:
+    - validation/pool-recovery-ef412124b
+permissions:
+  contents: read
+jobs:
+  standalone:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 583808247534addc7f7fb6ea265bb3c76bc854f7
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Check tree and prepare Kubernetes 1.36.2
+      shell: bash
+      run: |-
+        test "$(git rev-parse HEAD)" = 583808247534addc7f7fb6ea265bb3c76bc854f7
+        git apply --index "$RUNNER_TEMP/checks/standalone.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = bb8aea38617c15851e0c8d029a9fa302832a62ef
+        git diff --cached --stat
+        cd kubernetes
+        make setup-envtest ENVTEST_K8S_VERSION=1.36.2
+    - name: Measure edit, cold recovery and a competing request
+      shell: bash
+      run: |-
+        cd kubernetes
+        cp "$RUNNER_TEMP/checks/pool_edit_restart_test.go" internal/controller/
+        trap 'rm -f internal/controller/pool_edit_restart_test.go' EXIT
+        export KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.36.2 --bin-dir "$PWD/bin" -p path)"
+        export EXPECT_OVERLAP=no
+        go test -v -count=3 -run '^TestEditRestartAndNextRequest$' ./internal/controller/
+    - name: Check controller lifecycle and recovery
+      shell: bash
+      run: |-
+        cd kubernetes
+        make test ENVTEST_K8S_VERSION=1.36.2
+        git diff --exit-code -- internal
+  pair:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: ef412124b0d33d936392b3b2593709051b993078
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Check tree and prepare Kubernetes 1.36.2
+      shell: bash
+      run: |-
+        test "$(git rev-parse HEAD)" = ef412124b0d33d936392b3b2593709051b993078
+        git apply --index "$RUNNER_TEMP/checks/pair.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = ea867a10c88269cbdec8d329792d86fe8af49234
+        git diff --cached --stat
+        cd kubernetes
+        make setup-envtest ENVTEST_K8S_VERSION=1.36.2
+    - name: Measure edit, cold recovery and a competing request with the spec filter
+      shell: bash
+      run: |-
+        cd kubernetes
+        cp "$RUNNER_TEMP/checks/pool_edit_restart_test.go" internal/controller/
+        trap 'rm -f internal/controller/pool_edit_restart_test.go' EXIT
+        export KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.36.2 --bin-dir "$PWD/bin" -p path)"
+        export EXPECT_OVERLAP=yes
+        go test -v -count=3 -run '^TestEditRestartAndNextRequest$' ./internal/controller/
+    - name: Use the same source Pool as the field index
+      shell: bash
+      run: |-
+        git apply --index "$RUNNER_TEMP/checks/scoped.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = ca4b811e3ec9c09630c389817729caf0d273af6b
+    - name: Measure edit, cold recovery and a competing request
+      shell: bash
+      run: |-
+        cd kubernetes
+        cp "$RUNNER_TEMP/checks/pool_edit_restart_test.go" internal/controller/
+        trap 'rm -f internal/controller/pool_edit_restart_test.go' EXIT
+        export KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.36.2 --bin-dir "$PWD/bin" -p path)"
+        export EXPECT_OVERLAP=no
+        go test -v -count=3 -run '^TestEditRestartAndNextRequest$' ./internal/controller/
+    - name: Check controller lifecycle and recovery
+      shell: bash
+      run: |-
+        cd kubernetes
+        make test ENVTEST_K8S_VERSION=1.36.2
+        git diff --exit-code -- internal
