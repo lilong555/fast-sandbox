@@ -1,0 +1,165 @@
+name: OpenSandbox pooled pause, restart and rootfs round trip
+'on':
+  push:
+    branches:
+    - validation/pool-pause-36015d7f8-a
+permissions:
+  contents: read
+jobs:
+  integrated:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 614dca01e248af8c9ada1aabb581a07b024c54ca
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build the controller and rootfs image committer
+      shell: bash
+      run: |-
+        test "$(git rev-parse HEAD)" = 614dca01e248af8c9ada1aabb581a07b024c54ca
+        git apply --index "$RUNNER_TEMP/checks/current.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = 4370c5dca14adbed17582fcfb97c15dd998e4d80
+        git diff --cached --stat
+        git apply --index "$RUNNER_TEMP/checks/4077.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = 5c547d419c3568f1d5bdf99516625f9cd36ae4a5
+        cd kubernetes
+        CGO_ENABLED=0 go build -o "$RUNNER_TEMP/manager" ./cmd/controller
+        mkdir -p "$RUNNER_TEMP/committer"
+        CGO_ENABLED=0 go build -o "$RUNNER_TEMP/committer/image-committer" ./cmd/image-committer
+        cd "$RUNNER_TEMP/committer"
+        docker build -t local/committer:probe . -f - <<'DOCKER'
+        FROM busybox:1.37.0
+        COPY image-committer /usr/local/bin/image-committer
+        ENTRYPOINT ["/usr/local/bin/image-committer"]
+        DOCKER
+        docker pull busybox:1.37.0
+        docker pull registry:2
+    - name: Start a single-node cluster
+      run: |-
+        curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+        echo '517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind' | sha256sum -c -
+        chmod +x /tmp/kind
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+        kubectl create -f kubernetes/config/crd/bases/
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+        /tmp/kind load docker-image local/committer:probe busybox:1.37.0
+        docker run -d --name local-snapshot --network kind registry:2
+        addr=$(docker inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' local-snapshot):5000
+        curl --retry 6 --retry-connrefused -fsS "http://$addr/v2/"
+        node=kind-control-plane
+        docker exec "$node" mkdir -p "/etc/containerd/certs.d/$addr"
+        printf 'server = "http://%s"\n[host."http://%s"]\n  capabilities = ["pull", "resolve"]\n' "$addr" "$addr" | docker exec -i "$node" tee "/etc/containerd/certs.d/$addr/hosts.toml"
+        docker exec "$node" grep -E 'config_path|registry' /etc/containerd/config.toml || true
+        echo "REGISTRY=$addr" >> "$GITHUB_ENV"
+    - name: Pause after a pool edit, resume and verify per-sandbox files
+      env:
+        SCENARIO: integrated
+        POD_NAMESPACE: default
+      run: python3 -u "$RUNNER_TEMP/checks/pause_kind.py"
+    - name: Diagnostics
+      if: failure()
+      run: |-
+        kubectl get pools,batchsandboxes,pods -o wide || true
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -35 || true
+        grep -Eiv 'password|secret|token|bearer|keydata|credential' "$RUNNER_TEMP/manager.log" | tail -40 | cut -c1-310 || true
+        kubectl get sandboxsnapshots,jobs -o wide || true
+        for pod in $(kubectl get pods --no-headers | awk '/commit/{print $1}' | head -4); do kubectl logs "$pod" | grep -Eiv 'token|credential|secret|password|Authorization' | tail -15 | cut -c1-260 || true; done
+    - if: always()
+      name: Remove disposable cluster
+      run: |-
+        if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
+        docker rm -f local-snapshot || true
+  standalone:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 614dca01e248af8c9ada1aabb581a07b024c54ca
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build the controller and rootfs image committer
+      shell: bash
+      run: |-
+        test "$(git rev-parse HEAD)" = 614dca01e248af8c9ada1aabb581a07b024c54ca
+        git apply --index "$RUNNER_TEMP/checks/current.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = 4370c5dca14adbed17582fcfb97c15dd998e4d80
+        git diff --cached --stat
+        cd kubernetes
+        CGO_ENABLED=0 go build -o "$RUNNER_TEMP/manager" ./cmd/controller
+        mkdir -p "$RUNNER_TEMP/committer"
+        CGO_ENABLED=0 go build -o "$RUNNER_TEMP/committer/image-committer" ./cmd/image-committer
+        cd "$RUNNER_TEMP/committer"
+        docker build -t local/committer:probe . -f - <<'DOCKER'
+        FROM busybox:1.37.0
+        COPY image-committer /usr/local/bin/image-committer
+        ENTRYPOINT ["/usr/local/bin/image-committer"]
+        DOCKER
+        docker pull busybox:1.37.0
+        docker pull registry:2
+    - name: Start a single-node cluster
+      run: |-
+        curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+        echo '517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind' | sha256sum -c -
+        chmod +x /tmp/kind
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+        kubectl create -f kubernetes/config/crd/bases/
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+        /tmp/kind load docker-image local/committer:probe busybox:1.37.0
+        docker run -d --name local-snapshot --network kind registry:2
+        addr=$(docker inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' local-snapshot):5000
+        curl --retry 6 --retry-connrefused -fsS "http://$addr/v2/"
+        node=kind-control-plane
+        docker exec "$node" mkdir -p "/etc/containerd/certs.d/$addr"
+        printf 'server = "http://%s"\n[host."http://%s"]\n  capabilities = ["pull", "resolve"]\n' "$addr" "$addr" | docker exec -i "$node" tee "/etc/containerd/certs.d/$addr/hosts.toml"
+        docker exec "$node" grep -E 'config_path|registry' /etc/containerd/config.toml || true
+        echo "REGISTRY=$addr" >> "$GITHUB_ENV"
+    - name: Pause after a pool edit, resume and verify per-sandbox files
+      env:
+        SCENARIO: standalone
+        POD_NAMESPACE: default
+      run: python3 -u "$RUNNER_TEMP/checks/pause_kind.py"
+    - name: Diagnostics
+      if: failure()
+      run: |-
+        kubectl get pools,batchsandboxes,pods -o wide || true
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -35 || true
+        grep -Eiv 'password|secret|token|bearer|keydata|credential' "$RUNNER_TEMP/manager.log" | tail -40 | cut -c1-310 || true
+        kubectl get sandboxsnapshots,jobs -o wide || true
+        for pod in $(kubectl get pods --no-headers | awk '/commit/{print $1}' | head -4); do kubectl logs "$pod" | grep -Eiv 'token|credential|secret|password|Authorization' | tail -15 | cut -c1-260 || true; done
+    - if: always()
+      name: Remove disposable cluster
+      run: |-
+        if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
+        docker rm -f local-snapshot || true
