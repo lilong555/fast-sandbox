@@ -1,0 +1,227 @@
+name: Pool ownership on Kind during edits, controller restarts and handback
+'on':
+  push:
+    branches:
+    - validation/pool-kind-614dca01e
+permissions:
+  contents: read
+jobs:
+  main:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 614dca01e248af8c9ada1aabb581a07b024c54ca
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build controller
+      run: |-
+        test "$(git rev-parse HEAD)" = 614dca01e248af8c9ada1aabb581a07b024c54ca
+        go build -C kubernetes -o "$RUNNER_TEMP/manager" ./cmd/controller
+    - name: Start a single-node cluster
+      run: |-
+        curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+        echo '517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind' | sha256sum -c -
+        chmod +x /tmp/kind
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+        kubectl create -f kubernetes/config/crd/bases/
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+        pause=$(docker exec kind-control-plane crictl images | awk '$1 ~ /\/pause$/ && $2 != "<none>" && !seen {print $1 ":" $2;seen=1}')
+        test -n "$pause"
+        echo "PAUSE=$pause" >> "$GITHUB_ENV"
+    - name: Compare three edited pools and an unchanged control
+      env:
+        SCENARIO: main
+        POD_NAMESPACE: default
+      run: python3 -u "$RUNNER_TEMP/checks/pool_kind.py"
+    - name: Diagnostics
+      if: failure()
+      run: |-
+        kubectl get pools,batchsandboxes,pods -o wide || true
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -35 || true
+        grep -Eiv 'password|secret|token|bearer|keydata|credential' "$RUNNER_TEMP/manager.log" | tail -40 | cut -c1-310 || true
+    - if: always()
+      name: Remove disposable cluster
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
+  standalone:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 614dca01e248af8c9ada1aabb581a07b024c54ca
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build controller
+      run: |-
+        test "$(git rev-parse HEAD)" = 614dca01e248af8c9ada1aabb581a07b024c54ca
+        git apply --index "$RUNNER_TEMP/checks/current.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = 4370c5dca14adbed17582fcfb97c15dd998e4d80
+        git diff --cached --stat
+        go build -C kubernetes -o "$RUNNER_TEMP/manager" ./cmd/controller
+    - name: Start a single-node cluster
+      run: |-
+        curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+        echo '517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind' | sha256sum -c -
+        chmod +x /tmp/kind
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+        kubectl create -f kubernetes/config/crd/bases/
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+        pause=$(docker exec kind-control-plane crictl images | awk '$1 ~ /\/pause$/ && $2 != "<none>" && !seen {print $1 ":" $2;seen=1}')
+        test -n "$pause"
+        echo "PAUSE=$pause" >> "$GITHUB_ENV"
+    - name: Compare three edited pools and an unchanged control
+      env:
+        SCENARIO: standalone
+        POD_NAMESPACE: default
+      run: python3 -u "$RUNNER_TEMP/checks/pool_kind.py"
+    - name: Diagnostics
+      if: failure()
+      run: |-
+        kubectl get pools,batchsandboxes,pods -o wide || true
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -35 || true
+        grep -Eiv 'password|secret|token|bearer|keydata|credential' "$RUNNER_TEMP/manager.log" | tail -40 | cut -c1-310 || true
+    - if: always()
+      name: Remove disposable cluster
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
+  spec:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: ef412124b0d33d936392b3b2593709051b993078
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build controller
+      run: |-
+        test "$(git rev-parse HEAD)" = ef412124b0d33d936392b3b2593709051b993078
+        git apply --index "$RUNNER_TEMP/checks/pair.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = ea867a10c88269cbdec8d329792d86fe8af49234
+        git diff --cached --stat
+        go build -C kubernetes -o "$RUNNER_TEMP/manager" ./cmd/controller
+    - name: Start a single-node cluster
+      run: |-
+        curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+        echo '517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind' | sha256sum -c -
+        chmod +x /tmp/kind
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+        kubectl create -f kubernetes/config/crd/bases/
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+        pause=$(docker exec kind-control-plane crictl images | awk '$1 ~ /\/pause$/ && $2 != "<none>" && !seen {print $1 ":" $2;seen=1}')
+        test -n "$pause"
+        echo "PAUSE=$pause" >> "$GITHUB_ENV"
+    - name: Compare three edited pools and an unchanged control
+      env:
+        SCENARIO: spec
+        POD_NAMESPACE: default
+      run: python3 -u "$RUNNER_TEMP/checks/pool_kind.py"
+    - name: Diagnostics
+      if: failure()
+      run: |-
+        kubectl get pools,batchsandboxes,pods -o wide || true
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -35 || true
+        grep -Eiv 'password|secret|token|bearer|keydata|credential' "$RUNNER_TEMP/manager.log" | tail -40 | cut -c1-310 || true
+    - if: always()
+      name: Remove disposable cluster
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
+  effective:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: ef412124b0d33d936392b3b2593709051b993078
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build controller
+      run: |-
+        test "$(git rev-parse HEAD)" = ef412124b0d33d936392b3b2593709051b993078
+        git apply --index "$RUNNER_TEMP/checks/pair.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = ea867a10c88269cbdec8d329792d86fe8af49234
+        git diff --cached --stat
+        git apply --index "$RUNNER_TEMP/checks/scoped.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = ca4b811e3ec9c09630c389817729caf0d273af6b
+        go build -C kubernetes -o "$RUNNER_TEMP/manager" ./cmd/controller
+    - name: Start a single-node cluster
+      run: |-
+        curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+        echo '517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind' | sha256sum -c -
+        chmod +x /tmp/kind
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+        kubectl create -f kubernetes/config/crd/bases/
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+        pause=$(docker exec kind-control-plane crictl images | awk '$1 ~ /\/pause$/ && $2 != "<none>" && !seen {print $1 ":" $2;seen=1}')
+        test -n "$pause"
+        echo "PAUSE=$pause" >> "$GITHUB_ENV"
+    - name: Compare three edited pools and an unchanged control
+      env:
+        SCENARIO: effective
+        POD_NAMESPACE: default
+      run: python3 -u "$RUNNER_TEMP/checks/pool_kind.py"
+    - name: Diagnostics
+      if: failure()
+      run: |-
+        kubectl get pools,batchsandboxes,pods -o wide || true
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -35 || true
+        grep -Eiv 'password|secret|token|bearer|keydata|credential' "$RUNNER_TEMP/manager.log" | tail -40 | cut -c1-310 || true
+    - if: always()
+      name: Remove disposable cluster
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
