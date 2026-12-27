@@ -1,0 +1,52 @@
+name: Claim readiness and command completion across container restarts
+'on':
+  push:
+    branches:
+    - validation/claim-health-8aa38cbe4-a
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 19
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation
+    - run: cp validation/claim.py "$RUNNER_TEMP/"
+    - uses: actions/checkout@v6
+      with:
+        repository: kubernetes-sigs/agent-sandbox
+        ref: 8aa38cbe4561a1358fa2e085eb572d3f937077af
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.27.4
+        cache-dependency-path: go.sum
+    - name: Build controller
+      run: |
+        test "$(git rev-parse HEAD)" = 8aa38cbe4561a1358fa2e085eb572d3f937077af
+        go version
+        go build -o /tmp/manager ./cmd/agent-sandbox-controller
+    - name: Start kind
+      run: |-
+        curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+        echo '517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind' | sha256sum -c -
+        chmod +x /tmp/kind
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+        kubectl create -f k8s/crds/
+        kubectl wait --for=condition=Established --timeout=50s crd --all
+        docker pull busybox:1.37.0
+        /tmp/kind load docker-image busybox:1.37.0
+    - name: Run claims and check post-Ready commands
+      run: python3 -u "$RUNNER_TEMP/claim.py"
+    - name: Diagnostics
+      if: failure()
+      run: |-
+        kubectl get pods,sandboxes,sandboxclaims,sandboxwarmpools -o wide
+        tail -18 /tmp/claim-manager.log | grep -Eiv 'secret|password|token' | cut -c1-240 || true
+    - name: Remove cluster
+      if: always()
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
+    if: github.repository == 'lilong555/fast-sandbox'
