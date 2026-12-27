@@ -1,0 +1,209 @@
+diff --git a/server/opensandbox_server/services/k8s/batchsandbox_provider.py b/server/opensandbox_server/services/k8s/batchsandbox_provider.py
+index e12d2c290..34bf3e08e 100644
+--- a/server/opensandbox_server/services/k8s/batchsandbox_provider.py
++++ b/server/opensandbox_server/services/k8s/batchsandbox_provider.py
+@@ -64,6 +64,7 @@ from opensandbox_server.services.k8s.client import (
+     OPENSANDBOX_API_GROUP,
+     OPENSANDBOX_API_VERSION,
+     POOL_AUTO_ASSIGN_REF,
++    POOL_KIND,
+     POOL_PLURAL,
+ )
+ from opensandbox_server.services.egress_signing import (
+@@ -438,7 +439,41 @@ class BatchSandboxProvider(WorkloadProvider):
+         return pool
+ 
+     def get_allocation(self, workload: Any) -> Optional[AllocationSummary]:
+-        return extract_confirmed_pool_allocation_from_workload(workload)
++        return extract_confirmed_pool_allocation_from_workload(
++            workload, verify_source=self._source_pool_owns_pods
++        )
++
++    def _source_pool_owns_pods(self, namespace: str, name: str, pods: list[str]) -> bool:
++        try:
++            pool = self.k8s_client.get_custom_object(
++                group=OPENSANDBOX_API_GROUP,
++                version=OPENSANDBOX_API_VERSION,
++                namespace=namespace,
++                plural=POOL_PLURAL,
++                name=name,
++                use_cache=False,
++            )
++            metadata = (pool or {}).get("metadata") or {}
++            uid = metadata.get("uid")
++            if not uid or metadata.get("deletionTimestamp"):
++                return False
++            for pod_name in pods:
++                pod = self.k8s_client.read_pod(namespace, pod_name)
++                if pod is None or pod.metadata.deletion_timestamp:
++                    return False
++                if not any(
++                    ref.controller
++                    and ref.api_version == f"{OPENSANDBOX_API_GROUP}/{OPENSANDBOX_API_VERSION}"
++                    and ref.kind == POOL_KIND
++                    and ref.name == name
++                    and ref.uid == uid
++                    for ref in pod.metadata.owner_references or []
++                ):
++                    return False
++            return True
++        except (ApiException, HTTPError):
++            logger.debug("Could not verify source Pool ownership", exc_info=True)
++            return False
+ 
+     def get_allocated_pod_names(self, workload: Any) -> List[str]:
+         return allocated_pod_names(workload)
+diff --git a/server/opensandbox_server/services/k8s/workload_mapper.py b/server/opensandbox_server/services/k8s/workload_mapper.py
+index 9b26f4df5..20fab1734 100644
+--- a/server/opensandbox_server/services/k8s/workload_mapper.py
++++ b/server/opensandbox_server/services/k8s/workload_mapper.py
+@@ -16,7 +16,7 @@ from __future__ import annotations
+ 
+ import json
+ import re
+-from typing import Any, Optional
++from typing import Any, Callable, Optional
+ 
+ from opensandbox_server.api.schema import (
+     AllocationSummary,
+@@ -27,6 +27,7 @@ from opensandbox_server.api.schema import (
+ )
+ from opensandbox_server.extensions import extract_extensions_from_mapping
+ from opensandbox_server.services.constants import SANDBOX_ID_LABEL, SANDBOX_SNAPSHOT_ID_LABEL
++from opensandbox_server.services.validators import DNS_SUBDOMAIN_RE
+ 
+ 
+ def _is_opensandbox_label(label_key: str) -> bool:
+@@ -107,6 +108,8 @@ _ALLOCATION_RELEASE_ANNOTATION_KEYS = (
+ 
+ def extract_confirmed_pool_allocation_from_workload(
+     workload: Any,
++    *,
++    verify_source: Callable[[str, str, list[str]], bool] | None = None,
+ ) -> Optional[AllocationSummary]:
+     """Extract confirmed BatchSandbox Pool allocation from a workload dict or object."""
+     if workload is None:
+@@ -115,6 +118,7 @@ def extract_confirmed_pool_allocation_from_workload(
+         _field(workload, "metadata"),
+         _field(workload, "spec"),
+         _field(workload, "status"),
++        verify_source,
+     )
+ 
+ 
+@@ -122,10 +126,11 @@ def _extract_confirmed_pool_allocation(
+     metadata: Any,
+     spec: Any,
+     status: Any,
++    verify_source: Callable[[str, str, list[str]], bool] | None,
+ ) -> Optional[AllocationSummary]:
+     """Return a summary only when current pool allocation evidence is complete."""
+-    pool_ref = _field(spec, "poolRef", "pool_ref")
+-    if not isinstance(pool_ref, str) or not pool_ref.strip() or pool_ref == "*":
++    requested = _field(spec, "poolRef", "pool_ref")
++    if not isinstance(requested, str) or not requested.strip():
+         return None
+ 
+     if _field(metadata, "deletionTimestamp", "deletion_timestamp"):
+@@ -147,7 +152,14 @@ def _extract_confirmed_pool_allocation(
+         annotation = json.loads(raw_allocation)
+     except (TypeError, ValueError):
+         return None
+-    if not isinstance(annotation, dict) or annotation.get("poolRef") != pool_ref:
++    if not isinstance(annotation, dict):
++        return None
++    pool_ref = annotation.get("poolRef")
++    if (
++        not isinstance(pool_ref, str)
++        or len(pool_ref) > 253
++        or not DNS_SUBDOMAIN_RE.fullmatch(pool_ref)
++    ):
+         return None
+ 
+     pods = annotation.get("pods")
+@@ -168,6 +180,24 @@ def _extract_confirmed_pool_allocation(
+     if _has_released_or_releasing_allocation_pods(annotations, pods):
+         return None
+ 
++    if pool_ref != requested:
++        # The controller checks ownership on a pool edit. Annotation-only
++        # changes do not advance generation, so also check the current owners.
++        generation = _field(metadata, "generation")
++        observed = _field(status, "observedGeneration", "observed_generation")
++        namespace = _field(metadata, "namespace")
++        if (
++            type(generation) is not int
++            or generation <= 0
++            or type(observed) is not int
++            or observed != generation
++            or not isinstance(namespace, str)
++            or not namespace
++            or verify_source is None
++            or not verify_source(namespace, pool_ref, pods)
++        ):
++            return None
++
+     return AllocationSummary(pool_ref=pool_ref)
+ 
+ 
+diff --git a/server/tests/k8s/test_batchsandbox_provider.py b/server/tests/k8s/test_batchsandbox_provider.py
+index a479a62a9..6b718b26d 100644
+--- a/server/tests/k8s/test_batchsandbox_provider.py
++++ b/server/tests/k8s/test_batchsandbox_provider.py
+@@ -4046,8 +4046,56 @@ spec:
+             "status": {"allocated": 1},
+         }
+         assert provider.get_allocation(workload).pool_ref == "pool-a"
++        mock_k8s_client.get_custom_object.assert_not_called()
++        mock_k8s_client.read_pod.assert_not_called()
+         assert provider.get_allocated_pod_names(workload) == ["pod-1"]
+ 
++    @pytest.mark.parametrize("requested", ["pool-b", "*"])
++    def test_pool_edit_requires_current_source_ownership(self, mock_k8s_client, requested):
++        provider = BatchSandboxProvider(mock_k8s_client)
++        annotations = {
++            "sandbox.opensandbox.io/alloc-status": (
++                '{"pods":["pod-1","pod-2"],"poolRef":"pool-a","generation":1}'
++            )
++        }
++        workload = {
++            "metadata": {
++                "namespace": "test-ns",
++                "generation": 2,
++                "annotations": annotations,
++                "finalizers": ["pool.sandbox.opensandbox.io/pool-allocation"],
++            },
++            "spec": {"poolRef": requested},
++            "status": {"allocated": 2, "observedGeneration": 1},
++        }
++        assert provider.get_allocation(workload) is None
++        workload["status"]["observedGeneration"] = 2
++        annotations["sandbox.opensandbox.io/alloc-release"] = '{"pods":["pod-1"]}'
++        assert provider.get_allocation(workload) is None
++        mock_k8s_client.get_custom_object.assert_not_called()
++        del annotations["sandbox.opensandbox.io/alloc-release"]
++
++        owner = SimpleNamespace(
++            controller=True, api_version="sandbox.opensandbox.io/v1alpha1",
++            kind="Pool", name="pool-a", uid="uid-a",
++        )
++        pod = SimpleNamespace(
++            metadata=SimpleNamespace(owner_references=[owner], deletion_timestamp=None)
++        )
++        mock_k8s_client.get_custom_object.return_value = {"metadata": {"uid": "uid-a"}}
++        mock_k8s_client.read_pod.return_value = pod
++        allocation = provider.get_allocation(workload)
++        assert allocation is not None and allocation.pool_ref == "pool-a"
++        mock_k8s_client.read_pod.assert_called_with("test-ns", "pod-2")
++
++        mock_k8s_client.read_pod.side_effect = [pod, None]
++        assert provider.get_allocation(workload) is None
++        mock_k8s_client.read_pod.side_effect = None
++        mock_k8s_client.get_custom_object.return_value = {"metadata": {"uid": "recreated"}}
++        assert provider.get_allocation(workload) is None
++        mock_k8s_client.get_custom_object.side_effect = ApiException(status=403)
++        assert provider.get_allocation(workload) is None
++
+     def test_validate_create_request_rejects_secure_access_with_pool_ref(
+         self, mock_k8s_client
+     ):

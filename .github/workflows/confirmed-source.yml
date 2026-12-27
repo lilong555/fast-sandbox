@@ -1,0 +1,130 @@
+name: OpenSandbox Pool summary after poolRef edits
+'on':
+  push:
+    branches:
+    - validation/confirmed-source-3a3104a7-a
+permissions:
+  contents: read
+jobs:
+  kind:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 614dca01e248af8c9ada1aabb581a07b024c54ca
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build manager and task executor
+      run: |-
+        test "$(git rev-parse HEAD)" = 614dca01e248af8c9ada1aabb581a07b024c54ca
+        git apply --index "$RUNNER_TEMP/checks/current.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = 4370c5dca14adbed17582fcfb97c15dd998e4d80
+        git diff --cached --stat
+        git apply --index "$RUNNER_TEMP/checks/change.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = 344e27b7c38aa3e469a53f6a7b842d6b3f417b94
+        git apply --index "$RUNNER_TEMP/checks/server.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = 3a3104a74b6e644069ac406f37d3d807e6697696
+        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/manager" ./cmd/controller
+        mkdir -p "$RUNNER_TEMP/exec"
+        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/exec/task-executor" ./cmd/task-executor
+        cp "$RUNNER_TEMP/manager" "$RUNNER_TEMP/exec/"
+        docker build -t local/executor:probe "$RUNNER_TEMP/exec" -f - <<'DOCKER'
+        FROM busybox:1.37.0
+        COPY manager /usr/local/bin/manager
+        COPY task-executor /usr/local/bin/task-executor
+        DOCKER
+    - &id001
+      uses: astral-sh/setup-uv@v7
+      with:
+        enable-cache: false
+    - &id002
+      name: Install locked server dependencies
+      run: |-
+        cd server
+        uv sync --frozen --all-groups --python 3.10
+    - name: Start a single-node cluster
+      run: |
+        curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+        echo '517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind' | sha256sum -c -
+        chmod +x /tmp/kind
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+        kubectl create -f kubernetes/config/crd/bases/
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+        /tmp/kind load docker-image local/executor:probe
+        kubectl create -f kubernetes/config/rbac/role.yaml
+        kubectl create serviceaccount pool-controller
+        kubectl create clusterrolebinding pool-controller --clusterrole=manager-role --serviceaccount=default:pool-controller
+        kubectl run pool-manager --image=local/executor:probe --restart=Never --image-pull-policy=Never --env=POD_NAMESPACE=default --overrides='{"spec":{"serviceAccountName":"pool-controller"}}' --command -- /usr/local/bin/manager --health-probe-bind-address=:18333
+        kubectl wait pod/pool-manager --for=condition=Ready --timeout=80s
+        kubectl logs pool-manager | tail -4
+    - name: Read real workloads before and after edits and removal
+      run: |-
+        cd server
+        export PYTHONPATH="$PWD"
+        .venv/bin/python -u "$RUNNER_TEMP/checks/source.py"
+    - name: Diagnostics
+      if: failure()
+      run: |-
+        kubectl get pods,batchsandboxes,pools -o wide || true
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -20 || true
+        kubectl logs pool-manager | grep -Eiv 'password|secret|token|bearer|keydata|credential' | tail -32 | cut -c1-360 || true
+        kubectl describe pod pool-manager | tail -16 || true
+    - if: always()
+      name: Remove disposable cluster
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
+  server:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 614dca01e248af8c9ada1aabb581a07b024c54ca
+        persist-credentials: false
+    - name: Verify source tree
+      run: |
+        test "$(git rev-parse HEAD)" = 614dca01e248af8c9ada1aabb581a07b024c54ca
+        git apply --index "$RUNNER_TEMP/checks/current.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = 4370c5dca14adbed17582fcfb97c15dd998e4d80
+        git diff --cached --stat
+        git apply --index "$RUNNER_TEMP/checks/change.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = 344e27b7c38aa3e469a53f6a7b842d6b3f417b94
+        git apply --index "$RUNNER_TEMP/checks/server.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = 3a3104a74b6e644069ac406f37d3d807e6697696
+    - *id001
+    - *id002
+    - name: Run server checks
+      run: |-
+        cd server
+        .venv/bin/ruff check
+        .venv/bin/pyright opensandbox_server
+        .venv/bin/python -m pytest -q --cov=opensandbox_server --cov-fail-under=80 > "$RUNNER_TEMP/server.log" || { tail -50 "$RUNNER_TEMP/server.log"; exit 1; }
+        tail -6 "$RUNNER_TEMP/server.log"
