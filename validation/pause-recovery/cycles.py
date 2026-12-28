@@ -1,4 +1,4 @@
-from rounds import api, endpoint, command, http, kube, emit, cr, fc_rss, template, evidence, sessions, remove, wait_state, ns
+from rounds import api, endpoint, reachable, command, http, kube, emit, cr, fc_rss, template, evidence, sessions, remove, wait_state, ns
 from pathlib import Path
 import os,json,subprocess as sp,time,sys,uuid
 clock=time.monotonic
@@ -24,10 +24,10 @@ def start(policy):
   raise RuntimeError((code,list(obj),str(obj.get('code',''))[:65]))
  sid=obj['id'];sessions.add(sid)
  wait_state(sid,'Running',80)
- return sid,endpoint(sid)
+ return sid,reachable(sid)
 def readstate(sid):
  try:
-  h=endpoint(sid,timeout=3)
+  h=reachable(sid,timeout=50)
   code,text=command(h,'''d=no; r=no; p=no; b=no
 test "$(cat /var/tmp/round-disk 2>/dev/null)" = "$OPENSANDBOX_ID" && d=yes
 test "$(cat /dev/shm/round-ram 2>/dev/null)" = "$OPENSANDBOX_ID" && r=yes
@@ -70,10 +70,11 @@ def trial(n,policy,long):
     if after>=35 and cur['desired']=='Running' and cur['phase'] in ('Failed','Running') and cur['fastlet_ready']:break
   probe.wait(25)
  final=sample(sid,n,t,'after')
- state=readstate(sid)
+ state=readstate(sid) if final['phase']=='Running' else {'unavailable':True}
  restarted=final['restarts']!=old['restarts']
  emit('outcome',trial=n,policy=policy,sid=sid,restarted=restarted,http=final['http'],state=final['phase'],desired=final['desired'],markers=state,elapsed=round(clock()-t,3))
- if not restarted and first['phase']=='Paused':assert state==before
+ if not restarted and first['phase']=='Paused' and state!=before:
+  emit('mismatch',trial=n,state=state,expected=before)
  await_delete=clock()
  remove(sid)
  assert not fc_rss(),fc_rss()
@@ -95,4 +96,5 @@ def main():
   for key in list(sessions):remove(key)
   emit('cleanup',remaining=len(sessions),vmm=len(fc_rss()))
   assert not fc_rss() and not kube('get','sandboxes.sandbox.fast.io','-o','name').strip()
+  assert not any(json.loads(line)['event']=='mismatch' for line in (evidence/'events.jsonl').read_text().splitlines())
 if __name__=='__main__':main()

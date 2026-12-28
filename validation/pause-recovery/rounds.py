@@ -133,6 +133,24 @@ def command(headers, script, background=False):
         raise RuntimeError('guest stream '+str(kinds[:6]))
     return status,''.join(e.get('text','') for e in entries if e.get('type')=='stdout').strip()
 
+def reachable(sid,timeout=85):
+    start=clock()
+    failed=[]
+    while clock()-start<timeout:
+        try:
+            h=endpoint(sid,timeout=2)
+            code,data=http(18081,'GET','/ping',headers=h,timeout=6)
+            if code==200:
+                emit('reachable',sid=sid,took_ms=ms(start),retries=len(failed),codes=failed[:12])
+                return h
+            failed.append(code)
+        except (OSError,TimeoutError) as e:
+            failed.append(type(e).__name__)
+        if len(failed) in (1,3,10,50,120):
+            emit('route-wait',sid=sid,attempt=len(failed),code=failed[-1],elapsed_ms=ms(start),cr=cr(sid))
+        time.sleep(.3)
+    raise TimeoutError('gateway before user commands '+str(failed[:12]))
+
 def make_sandbox():
     t=clock()
     code,obj=api('POST','',dict(templateId=template,timeout=2400,extensions={'bootstrap.execd.runtime-init':'enable'},metadata={'origin':'native-latency'}))
@@ -141,7 +159,7 @@ def make_sandbox():
     sid=obj['id']
     sessions.add(sid)
     wait_state(sid,'Running')
-    h=endpoint(sid)
+    h=reachable(sid)
     status,sample=command(h,"printf warm")
     assert status==200 and sample=='warm'
     emit('ready',sid=sid,first_ms=ms(t),rss_kib=fc_rss(),cr=cr(sid))
@@ -237,7 +255,7 @@ def roundtrip(sid,h,token,probe,trial,wait,neighbor):
     assert status==202,status
     wait_state(sid,'Running',180)
     running=ms(start_resume)
-    fresh=endpoint(sid)
+    fresh=reachable(sid)
     route=ms(start_resume)
     ping_status,_=http(18081,'GET','/ping',headers=fresh,timeout=5)
     ping=ms(start_resume)

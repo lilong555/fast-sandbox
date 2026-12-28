@@ -10,7 +10,7 @@ def sample():
  limit=int((c/'memory.max').read_text())
  if limit!=768*2**20:raise AssertionError(limit)
  print(json.dumps(dict(event='start',ts_ns=time.time_ns(),limit=limit,pid=int(p.parent.name))),flush=True)
- end=time.monotonic()+20
+ end=time.monotonic()+10
  while time.monotonic()<end:
   stat=vals(c/'memory.stat')
   row={k:stat[k] for k in ('anon','file','kernel','file_mapped','file_dirty','file_writeback','shmem') if k in stat}

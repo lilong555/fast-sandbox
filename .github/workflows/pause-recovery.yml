@@ -2,7 +2,7 @@ name: Fastlet and guest recovery across the full pause rollback timeout
 'on':
   push:
     branches:
-    - validation/legacy-single-slot-7359526-a
+    - validation/legacy-single-slot-7359526-b
 permissions:
   contents: read
 jobs:
