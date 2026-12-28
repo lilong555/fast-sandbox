@@ -1,0 +1,62 @@
+name: Validate native Firecracker template manifests on KVM and MinIO
+'on':
+  push:
+    branches:
+    - validation/native-manifest-7359526-a
+permissions:
+  contents: read
+jobs:
+  size:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/native-checks
+    - run: cp -r validation/native-checks "$RUNNER_TEMP/"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 597d80c7199a19789ce1f26f412508f9769db173
+        persist-credentials: false
+        sparse-checkout: 'scripts/fast-sandbox-env
+
+          components/execd/configs
+
+          '
+    - name: Prepare the OpenSandbox guest
+      run: 'set -euo pipefail
+
+        test -c /dev/kvm && test -c /dev/net/tun
+
+        docker build -q -t native-size:guest --build-arg EXECD_IMAGE=opensandbox/execd@sha256:86d574d121271a306c79f3ba8ef7db1b9fc2481c3b7556fef089d7ec42eaecb7 -f
+        scripts/fast-sandbox-env/Dockerfile.sandbox-test-image .
+
+        docker save -o "$RUNNER_TEMP/guest.tar" native-size:guest
+
+        '
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/fast-sandbox
+        ref: 73595261578818bfdd81a248fa292c361d9cf0b9
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache: false
+    - name: Test and build the native builder with its pinned converter
+      id: builder
+      run: bash "$RUNNER_TEMP/native-checks/start.sh"
+    - name: Publish a real template and test the layout, file membership and vCPU checks
+      run: bash "$RUNNER_TEMP/native-checks/publish.sh"
+    - name: Run native local E2E with MMIO and PCI
+      if: always() && steps.builder.outcome == 'success'
+      run: bash "$RUNNER_TEMP/native-checks/smoke.sh"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        path: ${{ runner.temp }}/measures
+        name: native-manifests
+        retention-days: 7
