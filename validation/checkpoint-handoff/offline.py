@@ -35,11 +35,32 @@ def place_pair():
     assert len(by_node)==2 and len(fc_rss())==2
     return by_node[worker],by_node[live]
 
-def source_back():
+def container_identity():
+    pods=json.loads(kube('get','pods','-l','app=sandbox-fastlet','--field-selector','spec.nodeName='+worker,'-o','json'))['items']
+    for pod in pods:
+        if pod['metadata'].get('deletionTimestamp'):continue
+        ctrs=pod.get('status',{}).get('containerStatuses',[])
+        if len(ctrs)!=len(pod['spec']['containers']) or not all(c.get('ready') for c in ctrs):continue
+        return next(c.get('containerID') for c in ctrs if c['name']=='fastlet')
+
+def source_back(before):
+    start=clock()
     if not inspect():
         sp.run(['docker','start',worker],check=True,timeout=60)
     wait_until(lambda: ready()=='True',140)
-    wait_until(lambda: set(nodes().values())=={live,worker},250)
+    emit('kube-ready',elapsed_ms=ms(start))
+    def fresh():
+        current=container_identity()
+        if not current or before==current:return False
+        return set(nodes().values())=={live,worker}
+    wait_until(fresh,360)
+    emit('fastlet-ready',elapsed_ms=ms(start),new_container=True)
+    stable=clock()
+    while ms(stable)<12000:
+        if ms(start)>440000:raise TimeoutError("two live Fastlets after restart")
+        if not fresh():stable=clock()
+        time.sleep(1.0)
+    emit('pool-stable',elapsed_ms=ms(start))
 
 def run():
     (sid,h),(blocker,bh)=place_pair()
@@ -67,6 +88,8 @@ def run():
     assert inspect() and ready()=='True'
     emit('published',ms=published,source=worker,source_cached=cached(worker,digest),target=live,
          target_cached=cached(live,digest),uid=base['uid'],digest=digest,checkpoint=paused['id'])
+    before=container_identity()
+    assert before
     lost=clock()
     sp.run(['docker','stop','--time','20',worker],timeout=65,check=True)
     assert not inspect()
@@ -116,7 +139,7 @@ def run():
          first_code=full,accepted_code=ack,attempts=n+1,running_ms=running,ping_ms=ping,command_ms=command_ms,
          duplicate=duplicate,source=worker,dest=live,route_before=base['route'],route_after=after['route'],
          status=after,cache_after=cached(live,digest),markers=True,token_ok=True,advance=value2-value)
-    source_back()
+    source_back(before)
     time.sleep(5)
     assert verify(fresh,token,probe,value2)>value2
     assert cr(sid)==after and len(fc_rss())==1

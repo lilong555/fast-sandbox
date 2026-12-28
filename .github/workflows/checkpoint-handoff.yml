@@ -2,7 +2,7 @@ name: Fast Sandbox main, cross-node cold restore while the source worker is offl
 'on':
   push:
     branches:
-    - validation/worker-offline-7359526-a
+    - validation/worker-offline-7359526-b
 permissions:
   contents: read
 jobs:
@@ -28,7 +28,7 @@ jobs:
       run: bash setup.sh
     - name: Check per-node bytes, repeat the old and new assertions before any guest runs
       run: bash preheat.sh
-    - name: Stop the publishing node and retry after freeing the only compatible slot
+    - name: Restore with the source worker offline, wait for its new Fastlet and reuse both slots
       run: bash offline.sh
     - name: Release the test environment
       if: always()
@@ -36,40 +36,6 @@ jobs:
     - uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: worker-offline
+        name: worker-rejoined
         path: ${{ runner.temp }}/evidence
-        retention-days: 7
-  origin:
-    if: github.repository == 'lilong555/fast-sandbox'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-    - uses: actions/checkout@v6
-      with:
-        persist-credentials: false
-        sparse-checkout: validation/checkpoint-handoff
-    - uses: actions/checkout@v6
-      with:
-        persist-credentials: false
-        repository: opensandbox-group/OpenSandbox
-        ref: 61aac3fe51c0a3a532048275e77d5b9e2321c839
-        path: baseline
-    - uses: actions/checkout@v6
-      with:
-        repository: data-accelerator/dart
-        ref: a85f39f13d81241b3d57f7f7fe7b7c84d58b7aa2
-        path: dart
-        persist-credentials: false
-    - uses: actions/setup-go@v6
-      with:
-        go-version: 1.26.11
-        cache: false
-    - name: Compare origin byte counts to a real loopback server with and without peer sharing
-      run: "set -euo pipefail\nd=validation/checkpoint-handoff\ngit -C baseline apply --check \"$PWD/$d/dart-origin.diff\"\ngit -C baseline apply \"$PWD/$d/dart-origin.diff\"\
-        \n(cd dart && go build -o \"$RUNNER_TEMP/dart\" ./cmd/dart)\nmkdir -p \"$RUNNER_TEMP/measure\"\nfor delay in 0 15;do\n  python3 \"$d/loopback.py\" --dart\
-        \ \"$RUNNER_TEMP/dart\" --repo baseline --delay-ms \"$delay\" --repeat 5 |tee \"$RUNNER_TEMP/measure/cases-$delay.jsonl\"\ndone\n"
-    - uses: actions/upload-artifact@v4
-      with:
-        name: origin-loopback
-        path: ${{ runner.temp }}/measure
         retention-days: 7
