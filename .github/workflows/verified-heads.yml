@@ -1,0 +1,231 @@
+name: OpenSandbox automatic pool selection after restart and native Firecracker warm image delivery
+'on':
+  push:
+    branches:
+    - validation/pool-4286-4fd9923-565-e8a7bce
+permissions:
+  contents: read
+jobs:
+  controller:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/reapply
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/reapply "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 9b2848a5c3ea4c8f9476bd21d684332eb84f7889
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Prepare the current PR and Kubernetes 1.36.2
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 9b2848a5c3ea4c8f9476bd21d684332eb84f7889
+
+        git apply --index "$RUNNER_TEMP/checks/current.diff"
+
+        git diff --cached --check
+
+        git diff --cached --stat
+
+        git write-tree
+
+        test "$(git write-tree)" = 9882124566e26bc85f67dd59dc411babe3b2e64d
+
+        make -C kubernetes setup-envtest ENVTEST_K8S_VERSION=1.36.2
+
+        cd kubernetes
+
+        echo "KUBEBUILDER_ASSETS=$(bin/setup-envtest use 1.36.2 --bin-dir "$PWD/bin" -p path)" >> "$GITHUB_ENV"'
+    - name: Check auto-assignment, edits, cleanup and handback three times
+      run: "set -euo pipefail\ncd kubernetes\nfor trial in 1 2 3;do\n go test -v -count=1 -run '^TestControllers$' ./internal/controller -ginkgo.no-color\
+        \ -ginkgo.focus='should allocate a pod to a BatchSandbox that auto-assigns the Pool with a template|keeps the original allocation after a poolRef\
+        \ edit|should GC allocation when a pooled BatchSandbox detaches' >\"$RUNNER_TEMP/focused-$trial.log\" 2>&1 || { tail -70 \"$RUNNER_TEMP/focused-$trial.log\"\
+        ; exit 1; }\n grep -E 'Ran [0-9]+ of|SUCCESS|[0-9] Passed|^ok' \"$RUNNER_TEMP/focused-$trial.log\"|tail -6\n grep -q '4 Passed' \"$RUNNER_TEMP/focused-$trial.log\"\
+        \ndone\ngo test -count=3 -run '^Test(MissingPool|CleanupTerminatingSandboxesForUnavailablePool|UnavailablePoolWaits|AutoAssign)' ./internal/controller\n"
+    - name: Complete Kubernetes suite
+      run: 'make -C kubernetes test ENVTEST_K8S_VERSION=1.36.2
+
+        git diff --exit-code -- kubernetes/internal
+
+        '
+  kind:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/reapply
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/reapply "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 9b2848a5c3ea4c8f9476bd21d684332eb84f7889
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build controller
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 9b2848a5c3ea4c8f9476bd21d684332eb84f7889
+
+        git apply --index "$RUNNER_TEMP/checks/current.diff"
+
+        git diff --cached --check
+
+        git diff --cached --stat
+
+        git write-tree
+
+        test "$(git write-tree)" = 9882124566e26bc85f67dd59dc411babe3b2e64d
+
+        go build -C kubernetes -o "$RUNNER_TEMP/manager-guard" ./cmd/controller'
+    - name: Start a single-node cluster
+      run: 'curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+
+        echo ''517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind'' | sha256sum -c -
+
+        chmod +x /tmp/kind
+
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+
+        kubectl create -f kubernetes/config/crd/bases/
+
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+
+        pause=$(docker exec kind-control-plane crictl images | awk ''$1 ~ /\/pause$/ && $2 != "<none>" && !seen {print $1 ":" $2;seen=1}'')
+
+        test -n "$pause"
+
+        echo "PAUSE=$pause" >> "$GITHUB_ENV"'
+    - name: Inspect Pod UID retention, deletion, handback, source removal and reassignment
+      env:
+        SCENARIO: main
+        POD_NAMESPACE: default
+      run: python3 -u "$RUNNER_TEMP/checks/latest.py"
+    - name: Diagnostics
+      if: failure()
+      run: 'kubectl get pools,batchsandboxes,pods -A -o wide || true
+
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -35 || true
+
+        grep -Eiv ''password|secret|token|bearer|keydata|credential'' "$RUNNER_TEMP/manager.log" | tail -40 | cut -c1-310 || true'
+    - if: always()
+      name: Remove disposable cluster
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/warm
+    - run: cp -r validation/warm "$RUNNER_TEMP/"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/fast-sandbox
+        ref: 73595261578818bfdd81a248fa292c361d9cf0b9
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Check KVM and TUN
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 73595261578818bfdd81a248fa292c361d9cf0b9
+
+        git apply --index "$RUNNER_TEMP/warm/current.diff"
+
+        git diff --cached --check
+
+        test "$(git write-tree)" = bf58389296dd2662f7a40ce712c8056233a0bbd3
+
+        cp "$RUNNER_TEMP/warm/probe_test.go" internal/runtime/firecracker/warm_roundtrip_test.go
+
+        mkdir -p internal/runtime/firecracker/testdata/native-publishing-guest
+
+        cp "$RUNNER_TEMP/warm/main.go" internal/runtime/firecracker/testdata/native-publishing-guest/
+
+        test -c /dev/kvm
+
+        test -c /dev/net/tun'
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache-dependency-path: go.sum
+    - name: Fetch and verify Firecracker and guest kernel
+      working-directory: ${{ runner.temp }}
+      run: 'sudo apt-get update -qq
+
+        sudo apt-get install -y xfsprogs e2fsprogs iproute2 iptables iputils-ping
+
+        curl -fLsS --retry 3 -o fc.tgz https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz
+
+        curl -fLsS --retry 3 -o vmlinux https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260722-38359b8055fc-0/x86_64/vmlinux-6.1.176
+
+        echo ''06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558  fc.tgz'' | sha256sum -c -
+
+        echo ''4780aa12733e82b478c161c5e14119232a555e2212f634ebb41e2090522c074e  vmlinux'' | sha256sum -c -
+
+        tar xzf fc.tgz --strip-components=1 release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64
+
+        '
+    - name: Build the guest and race-enabled test
+      run: 'mkdir -p "$RUNNER_TEMP/guest"/{proc,dev,run,sbin}
+
+        CGO_ENABLED=0 go build -o "$RUNNER_TEMP/guest/init" ./internal/runtime/firecracker/testdata/native-publishing-guest
+
+        ln -s ../init "$RUNNER_TEMP/guest/sbin/init"
+
+        truncate -s 64M "$RUNNER_TEMP/guest.ext4"
+
+        mkfs.ext4 -q -F -d "$RUNNER_TEMP/guest" "$RUNNER_TEMP/guest.ext4"
+
+        go test -c -race -tags firecracker -o "$RUNNER_TEMP/fc.test" ./internal/runtime/firecracker
+
+        '
+    - name: Retry, cancel and reattach a native warm image during a cold create, three times
+      working-directory: ${{ runner.temp }}
+      run: 'set -eo pipefail
+
+        sudo mkdir /fc
+
+        truncate -s 8G state.xfs
+
+        mkfs.xfs -q -m reflink=1 state.xfs
+
+        sudo mount -o loop state.xfs /fc
+
+        trap ''sudo umount /fc'' EXIT
+
+        sudo env FC_BINARY="$PWD/firecracker-v1.17.0-x86_64" FC_KERNEL="$PWD/vmlinux" FC_STATE_ROOT=/fc FC_PUBLISHING_GUEST_ROOTFS="$PWD/guest.ext4" "$PWD/fc.test"
+        -test.run ''^TestNativeWarmPullAndCreate$'' -test.count=3 -test.v -test.timeout=8m | tee "$RUNNER_TEMP/recovery.log"
+
+        test "$(grep -c ''^--- PASS: TestNativeWarmPullAndCreate'' "$RUNNER_TEMP/recovery.log")" = 3
+
+        test "$(grep -c ''verified shared delivery retry='' "$RUNNER_TEMP/recovery.log")" = 3
+
+        test -z "$(sudo find /fc -name ''publishing-*'' -print -quit)"
+
+        '
+    - name: Warm image race regression tests
+      run: go test -race -count=3 -run 'Warm(Image|Pull)|SyncWarm|InPlaceWarm|TruncateWarm' ./internal/protocol/fastlet ./internal/fastlet/server ./internal/fastlet/sandbox
+        ./internal/runtime/firecracker
+    if: github.repository == 'lilong555/fast-sandbox'
