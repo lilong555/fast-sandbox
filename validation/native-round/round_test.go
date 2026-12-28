@@ -79,12 +79,11 @@ func TestRoundTripS3(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 
-	recorder := observabilitytest.Install(t)
 	user, password := os.Getenv("AWS_ACCESS_KEY_ID"), os.Getenv("AWS_SECRET_ACCESS_KEY")
 	transport := &roundTransport{start: time.Now()}
 	pull, err := agentpull.NewClient("s3://publishing/objects", registryconfig.Credential{
 		Host: "publishing", Username: user, Password: password, WriteUsername: user, WritePassword: password,
-	}, agentpull.WithEndpoint("http://127.0.0.1:19000"), agentpull.WithHTTPClient(&http.Client{Transport: transport, Timeout: 2 * time.Minute}))
+	}, agentpull.WithEndpoint("http://127.0.0.1:19000"), agentpull.WithHTTPClient(&http.Client{Transport: transport, Timeout: 3 * time.Minute}))
 	require.NoError(t, err)
 	journal, err := agentstate.New(filepath.Join(t.TempDir(), "agent"))
 	require.NoError(t, err)
@@ -100,6 +99,7 @@ func TestRoundTripS3(t *testing.T) {
 	env := newE2EEnvironment(t, 2, false)
 	defer env.teardown()
 
+	recorder := observabilitytest.Install(t)
 	backend := env.backend.Backend
 	cfg := fastletsandbox.SandboxManagerConfig{Capacity: 2, FastletPodUID: env.podUID, RuntimeName: apiv1alpha2.RuntimeFirecracker}
 	manager, err := fastletsandbox.NewSandboxManagerWithBackend(backend, env.backend.Probe, cfg)
@@ -149,6 +149,7 @@ func TestRoundTripS3(t *testing.T) {
 
 	cold := os.Getenv("COLD") == "1"
 	start := time.Now()
+	transport.start = start
 	ms := func(t time.Duration) float64 { return float64(t.Microseconds()) / 1000 }
 	row := map[string]any{"version": os.Getenv("VARIANT"), "cold": cold, "trial": os.Getenv("TRIAL")}
 	accepted, err := manager.CreateSnapshot(ctx, snapshot)
@@ -168,7 +169,7 @@ func TestRoundTripS3(t *testing.T) {
 	require.Eventually(t, func() bool {
 		status, err := manager.InspectSnapshot(&fastletapi.InspectSnapshotRequest{Identity: snapshot.Identity})
 		return err == nil && status.Snapshot.Phase == fastletapi.SnapshotPhaseSucceeded
-	}, 2*time.Minute, 5*time.Millisecond)
+	}, 3*time.Minute, 10*time.Millisecond)
 	row["durable_ms"] = ms(time.Since(start))
 	logical, blocks := int64(0), int64(0)
 	for _, path := range []string{rootfsImageName, vmstateSnapshotName, memorySnapshotName, "manifest.json"} {
@@ -212,7 +213,7 @@ func TestRoundTripS3(t *testing.T) {
 		}
 		ip = st.Allocation.Network.IP
 		return true
-	}, time.Minute, 5*time.Millisecond)
+	}, 2*time.Minute, 10*time.Millisecond)
 	row["ip_ms"] = ms(time.Since(started))
 	after := readGuest("http://" + ip + ":44772/state")
 	row["first_ms"] = ms(time.Since(started))
@@ -255,6 +256,14 @@ func TestRoundTripS3(t *testing.T) {
 		}
 	}
 	row["spans"] = spans
+	row["trace_count"] = len(recorder.Ended())
+	row["guest_bytes"] = int64(384 << 20)
+	row["release_to_durable_ms"] = row["durable_ms"].(float64) - row["release_ms"].(float64)
+	require.GreaterOrEqual(t, len(entries), 5)
+	row["first_to_last_put_ms"] = float64(entries[4]["start_ms"].(int64)-entries[0]["start_ms"].(int64)) + entries[4]["elapsed_ms"].(float64)
+	require.Equal(t, "manifest.json", entries[4]["file"])
+	require.Equal(t, "PUT", entries[4]["method"])
+	require.Equal(t, int64(3<<30), row["rootfs"])
 	row["marker_ok"] = true
 	output, e := json.Marshal(row)
 	require.NoError(t, e)

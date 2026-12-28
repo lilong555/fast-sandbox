@@ -2,13 +2,13 @@ name: Native checkpoints with KVM and MinIO
 'on':
   push:
     branches:
-    - validation/roundtrip-7359526-a
+    - validation/roundtrip-7359526-b
 permissions:
   contents: read
 jobs:
   native:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 95
     steps:
     - uses: actions/checkout@v6
       with:
@@ -92,7 +92,7 @@ jobs:
       run: |
         set -euo pipefail
         sudo mkdir /fc
-        truncate -s 14G state.xfs
+        truncate -s 24G state.xfs
         mkfs.xfs -q -m reflink=1 state.xfs
         sudo mount -o loop state.xfs /fc
         trap 'sudo umount /fc' EXIT
@@ -111,19 +111,27 @@ jobs:
           cold=$2
           trial=$3
           echo "Starting $variant cold=$cold trial=$trial"
-          sudo --preserve-env=AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY env FC_BINARY="$PWD/firecracker-v1.17.0-x86_64" FC_KERNEL="$PWD/vmlinux" FC_STATE_ROOT=/fc FC_PUBLISHING_GUEST_ROOTFS="$PWD/guest.ext4" VARIANT="$variant" COLD="$cold" TRIAL="$trial" "$PWD/fc-$variant.test" -test.run '^TestRoundTripS3$' -test.v -test.timeout=4m > "bench-$trial.log" 2>&1 || { tail -45 "bench-$trial.log"; exit 1; }
+          sudo --preserve-env=AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY env FC_BINARY="$PWD/firecracker-v1.17.0-x86_64" FC_KERNEL="$PWD/vmlinux" FC_STATE_ROOT=/fc FC_PUBLISHING_GUEST_ROOTFS="$PWD/guest.ext4" VARIANT="$variant" COLD="$cold" TRIAL="$trial" "$PWD/fc-$variant.test" -test.run '^TestRoundTripS3$' -test.v -test.timeout=7m > "bench-$trial.log" 2>&1 || { tail -45 "bench-$trial.log"; exit 1; }
           grep '^KVM_ROW ' "bench-$trial.log" |tee -a results.log
           grep '^--- PASS: TestRoundTripS3' "bench-$trial.log"
           aws --endpoint-url http://127.0.0.1:19000 s3 rm s3://publishing/objects/ --recursive --quiet
           test -z "$(sudo find /fc -name 'publishing-*' -print -quit)"
         }
-        truncate -s 256M guest.ext4
+        dd if=/dev/urandom of=guest/payload bs=1M count=384 status=none
+        truncate -s 3G guest.ext4
         mkfs.ext4 -q -F -d guest guest.ext4
-        run_round base 0 1
-        run_round base 1 2
-        run_round 297 0 3
-        run_round 298 1 4
-        run_round both 0 5
-        run_round both 1 6
-        test "$(wc -l <results.log)" = 6
+        sha256sum guest.ext4
+        nproc
+        lscpu |head -24
+        df -h /fc /
+        trial=0
+        for order in 'base 297 both 298' '297 298 base both' '298 both 297 base' 'both base 298 297'; do
+          for cold in 0 1; do
+            for variant in $order; do
+              trial=$((trial+1))
+              run_round "$variant" "$cold" "$trial"
+            done
+          done
+        done
+        test "$(wc -l <results.log)" = 32
     if: github.repository == 'lilong555/fast-sandbox'
