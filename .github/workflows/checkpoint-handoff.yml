@@ -1,8 +1,8 @@
-name: DART wire counters and cross-node cold resumes with the OpenSandbox pin
+name: Fast Sandbox main, cross-node cold restore while the source worker is offline
 'on':
   push:
     branches:
-    - validation/dart-origin-61aac3f-a
+    - validation/worker-offline-7359526-a
 permissions:
   contents: read
 jobs:
@@ -28,18 +28,18 @@ jobs:
       run: bash setup.sh
     - name: Check per-node bytes, repeat the old and new assertions before any guest runs
       run: bash preheat.sh
-    - name: Check two live slots, affinity, retry after release, cold restore and first gateway command
-      run: bash handoff.sh
+    - name: Stop the publishing node and retry after freeing the only compatible slot
+      run: bash offline.sh
     - name: Release the test environment
       if: always()
       run: bash clean.sh
     - uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: dart-origin-handoff
+        name: worker-offline
         path: ${{ runner.temp }}/evidence
         retention-days: 7
-  scripts:
+  origin:
     if: github.repository == 'lilong555/fast-sandbox'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -54,21 +54,22 @@ jobs:
         repository: opensandbox-group/OpenSandbox
         ref: 61aac3fe51c0a3a532048275e77d5b9e2321c839
         path: baseline
-    - name: 'Run the Fast Sandbox environment tests, check compatibility with #4292'
-      run: 'set -euo pipefail
-
-        cd baseline
-
-        git apply --index ../validation/checkpoint-handoff/dart-origin.diff
-
-        test "$(git write-tree)" = 535abf6e530bf82a82db11221a51ee36751b82d4
-
-        bash -n scripts/fast-sandbox-env/integration-env.sh
-
-        python3 -m unittest discover -s scripts/fast-sandbox-env/tests
-
-        git apply ../validation/checkpoint-handoff/timing.diff
-
-        python3 -m unittest discover -s scripts/fast-sandbox-env/tests -p test_latency_evidence.py
-
-        '
+    - uses: actions/checkout@v6
+      with:
+        repository: data-accelerator/dart
+        ref: a85f39f13d81241b3d57f7f7fe7b7c84d58b7aa2
+        path: dart
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.11
+        cache: false
+    - name: Compare origin byte counts to a real loopback server with and without peer sharing
+      run: "set -euo pipefail\nd=validation/checkpoint-handoff\ngit -C baseline apply --check \"$PWD/$d/dart-origin.diff\"\ngit -C baseline apply \"$PWD/$d/dart-origin.diff\"\
+        \n(cd dart && go build -o \"$RUNNER_TEMP/dart\" ./cmd/dart)\nmkdir -p \"$RUNNER_TEMP/measure\"\nfor delay in 0 15;do\n  python3 \"$d/loopback.py\" --dart\
+        \ \"$RUNNER_TEMP/dart\" --repo baseline --delay-ms \"$delay\" --repeat 5 |tee \"$RUNNER_TEMP/measure/cases-$delay.jsonl\"\ndone\n"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: origin-loopback
+        path: ${{ runner.temp }}/measure
+        retention-days: 7

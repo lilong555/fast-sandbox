@@ -46,6 +46,7 @@ echo "execd=$EXECD" |tee "$E/execd"
 ) >"$W/env"
 docker build -q -f "$OSB/scripts/fast-sandbox-env/Dockerfile.sandbox-test-image" --build-arg "EXECD_IMAGE=$EXECD" -t "$SBX_IMAGE" "$OSB" |tee "$E/guest"
 docker save -o "$SOURCE_ARCHIVE" "$SBX_IMAGE"
+sed -i 's/^commit: .*/commit: 73595261578818bfdd81a248fa292c361d9cf0b9/' "$OSB/manifests/third-party/fast-sandbox.commit"
 python3 assemble.py
 bash -n "$START"
 bash "$START" up >"$W/start.log" 2>&1 || {
@@ -53,7 +54,7 @@ bash "$START" up >"$W/start.log" 2>&1 || {
   exit 1
 }
 git -C "$FSB_DIR" rev-parse HEAD |tee "$E/fast-sandbox"
-test "$(cat "$E/fast-sandbox")" = e0ff7e48eb6f3c74d634d26641acaece7da74563
+test "$(cat "$E/fast-sandbox")" = 73595261578818bfdd81a248fa292c361d9cf0b9
 df -h / /var/lib/fast-sandbox
 kubectl -n opensandbox-dataplane get sandboxpool -o custom-columns=NAME:.metadata.name,MAX:.spec.maxSandboxesPerPod
 kubectl -n opensandbox-dataplane get sandboxtemplate -o custom-columns=NAME:.metadata.name,STATUS:.status.phase
@@ -66,4 +67,8 @@ test "$(kubectl -n opensandbox-dataplane get pods -l app=sandbox-fastlet -o json
 kubectl get nodes
 grep -E 'warmImages Ready|p2p evidence|P2P evidence' "$W/start.log" |tee "$E/bootstrap.txt"
 grep -Eq 'P2P evidence .*peer=[1-9][0-9]+ bytes, nodes=2' "$E/bootstrap.txt"
+kubectl -n opensandbox-system get pods -o wide
+for app in fast-sandbox-controller opensandbox-server opensandbox-ingress-gateway;do
+  test "$(kubectl -n opensandbox-system get deployment "$app" -o json |jq -r '.spec.template.spec.nodeSelector["kubernetes.io/hostname"]')" = "$KIND_CLUSTER-control-plane"
+done
 touch "$W/ready"
