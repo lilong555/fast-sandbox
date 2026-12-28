@@ -1,0 +1,39 @@
+name: Fastlet and guest recovery across the full pause rollback timeout
+'on':
+  push:
+    branches:
+    - validation/legacy-single-slot-7359526-a
+permissions:
+  contents: read
+jobs:
+  kvm:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    defaults:
+      run:
+        working-directory: validation/pause-recovery
+        shell: bash
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/pause-recovery
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.11
+        cache: false
+    - uses: astral-sh/setup-uv@v7
+    - name: Set up the CLI, server, gateway, Kind, KVM, XFS and RustFS
+      run: bash setup.sh
+    - name: Observe pause outcome, 5-minute rollback, guest markers, deletion and reuse
+      run: bash run.sh
+    - name: Release the test environment
+      if: always()
+      run: bash clean.sh
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: pause-recovery
+        path: ${{ runner.temp }}/evidence
+        retention-days: 7
