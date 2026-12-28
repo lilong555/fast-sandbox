@@ -1,4 +1,4 @@
-"""Agent rounds on a disposable, single-slot OpenSandbox native pool."""
+"""Agent rounds on a disposable, single-Fastlet OpenSandbox native pool."""
 import http.client
 import json
 import os

@@ -2,7 +2,7 @@ name: OpenSandbox pause, gateway probes and resume on Firecracker
 'on':
   push:
     branches:
-    - validation/pause-window-614dca0-b
+    - validation/pause-window-614dca0-c
 permissions:
   contents: read
 jobs:
@@ -26,8 +26,6 @@ jobs:
     - uses: astral-sh/setup-uv@v7
     - name: Set up the CLI, server, gateway, Kind, KVM, XFS and RustFS
       run: bash setup.sh
-    - name: Measure the actual CLI invocations and state waits
-      run: bash check.sh
     - name: Time real agent rounds across the server, FastPath, Firecracker and signed
         gateway
       if: always() && !cancelled()
@@ -43,7 +41,21 @@ jobs:
 
         prune_artifact_store
 
-        python3 rounds.py'
+        bash diagnostics.sh summary
+
+        rc=0
+
+        python3 rounds.py || rc=$?
+
+        if [[ $rc != 0 ]];then bash diagnostics.sh api |tee "$E/api.state"; python3
+        finalize.py; fi
+
+        exit "$rc"'
+    - name: Measure the actual CLI invocations and state waits
+      run: 'test -f "$RUNNER_TEMP/round/ready" || exit 1
+
+        bash check.sh'
+      if: always() && !cancelled()
     - name: Release the test environment
       if: always()
       run: bash clean.sh
