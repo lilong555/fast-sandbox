@@ -1,0 +1,20 @@
+diff --git a/extensions/controllers/sandboxclaim_controller.go b/extensions/controllers/sandboxclaim_controller.go
+index bcda5af..e50a6cc 100644
+--- a/extensions/controllers/sandboxclaim_controller.go
++++ b/extensions/controllers/sandboxclaim_controller.go
+@@ -1362,6 +1362,7 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
+ 		}
+ 	}()
+ 
++	strategy, refHash, hash, _, minReadyDuration, _ := resolveStrategy()
+ 	// Strategy helper to pick candidate using fresh-first tiering (for RollingUpdate),
+ 	// in-memory NodeSpread, and FIFO tie-breaking.
+ 	pickSmart := func(keys []queue.SandboxKey) (queue.SandboxKey, bool) {
+@@ -1372,7 +1373,6 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
+ 			return keys[0], true
+ 		}
+ 
+-		strategy, refHash, hash, _, minReadyDuration, _ := resolveStrategy()
+ 		if strategy == extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType && hash != "" {
+ 			now := time.Now()
+ 			var availableFresh, availableStale, stabilizingFresh, unreadyFresh, unreadyStale []queue.SandboxKey

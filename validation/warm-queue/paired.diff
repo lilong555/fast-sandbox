@@ -1,0 +1,912 @@
+diff --git a/extensions/controllers/queue/simple_sandbox_queue.go b/extensions/controllers/queue/simple_sandbox_queue.go
+index 6288c38..6e6d406 100644
+--- a/extensions/controllers/queue/simple_sandbox_queue.go
++++ b/extensions/controllers/queue/simple_sandbox_queue.go
+@@ -15,6 +15,7 @@
+ package queue
+ 
+ import (
++	"slices"
+ 	"sync"
+ 	"time"
+ )
+@@ -31,12 +32,24 @@ type SandboxKey struct {
+ 	ReadySince      time.Time
+ }
+ 
++// sandboxID uniquely identifies a sandbox within a queue without string
++// concatenation allocations on map lookups.
++type sandboxID struct {
++	namespace string
++	name      string
++}
++
+ // SandboxQueue defines the interface for managing a thread-safe,
+ // highly concurrent queue of adoptable warm pool sandboxes.
+ type SandboxQueue interface {
+ 	Add(namespacedWarmPoolName string, item SandboxKey)
+ 	UpdateIfPresent(namespacedWarmPoolName string, item SandboxKey)
+ 	Get(namespacedWarmPoolName string) (SandboxKey, bool)
++	// GetWithStrategy pops an item from the pool's queue selected by pick.
++	// Implementations may invoke pick while holding the queue lock with a
++	// read-only view of the queued items. The callback must be fast and purely
++	// in-memory, and must not mutate elements, retain the slice, perform
++	// blocking I/O, or re-enter the queue.
+ 	GetWithStrategy(namespacedWarmPoolName string, pick func([]SandboxKey) (SandboxKey, bool)) (SandboxKey, bool)
+ 	RemoveQueue(namespacedWarmPoolName string)
+ 	RemoveItem(namespacedWarmPoolName string, item SandboxKey)
+@@ -44,7 +57,7 @@ type SandboxQueue interface {
+ 
+ // SimpleSandboxQueue implements SandboxQueue using simple synchronized slices.
+ type SimpleSandboxQueue struct {
+-	// queues is a thread-safe dictionary from warm pool name to a synchronizedQueue
++	// queues is a thread-safe dictionary from warm pool name to a synchronizedQueue.
+ 	queues sync.Map
+ }
+ 
+@@ -55,7 +68,10 @@ func NewSimpleSandboxQueue() *SimpleSandboxQueue {
+ 
+ // Add pushes an item to the specific warm pool's queue.
+ func (s *SimpleSandboxQueue) Add(namespacedWarmPoolName string, item SandboxKey) {
+-	q, _ := s.queues.LoadOrStore(namespacedWarmPoolName, newSynchronizedQueue())
++	q, ok := s.queues.Load(namespacedWarmPoolName)
++	if !ok {
++		q, _ = s.queues.LoadOrStore(namespacedWarmPoolName, newSynchronizedQueue())
++	}
+ 	q.(*synchronizedQueue).Push(item)
+ }
+ 
+@@ -76,8 +92,15 @@ func (s *SimpleSandboxQueue) Get(namespacedWarmPoolName string) (SandboxKey, boo
+ 	return q.(*synchronizedQueue).Pop()
+ }
+ 
+-// GetWithStrategy pops an item from the specific warm pool's queue using a custom strategy.
++// GetWithStrategy pops an item from the specific warm pool's queue using a
++// custom strategy. The callback runs while holding the pool's mutex with a
++// read-only view of the queued items. It must be fast and purely in-memory,
++// and must not mutate elements, retain the slice, perform blocking I/O, or
++// re-enter the queue.
+ func (s *SimpleSandboxQueue) GetWithStrategy(namespacedWarmPoolName string, pick func([]SandboxKey) (SandboxKey, bool)) (SandboxKey, bool) {
++	if pick == nil {
++		return SandboxKey{}, false
++	}
+ 	q, ok := s.queues.Load(namespacedWarmPoolName)
+ 	if !ok {
+ 		return SandboxKey{}, false
+@@ -98,21 +121,24 @@ func (q *synchronizedQueue) Remove(key SandboxKey) {
+ 	q.mu.Lock()
+ 	defer q.mu.Unlock()
+ 
+-	uniqueID := key.Namespace + "/" + key.Name
+-	if _, exists := q.set[uniqueID]; !exists {
++	id := sandboxID{namespace: key.Namespace, name: key.Name}
++	if _, exists := q.set[id]; !exists {
+ 		return
+ 	}
+ 
+-	delete(q.set, uniqueID)
++	delete(q.set, id)
+ 
+ 	for i, k := range q.items {
+ 		if k.Namespace == key.Namespace && k.Name == key.Name {
+ 			// Shift left and clear the tail slot so removed keys don't linger.
+-			// Same pattern as Pop()
++			// Same pattern as Pop().
+ 			last := len(q.items) - 1
+ 			copy(q.items[i:], q.items[i+1:])
+ 			q.items[last] = SandboxKey{}
+ 			q.items = q.items[:last]
++			if len(q.items) == 0 {
++				q.items = nil
++			}
+ 			break
+ 		}
+ 	}
+@@ -123,13 +149,12 @@ func (q *synchronizedQueue) Remove(key SandboxKey) {
+ type synchronizedQueue struct {
+ 	mu    sync.Mutex
+ 	items []SandboxKey
+-	set   map[string]struct{} // Used for O(1) deduplication by namespace/name
++	set   map[sandboxID]struct{} // Used for O(1) deduplication by namespace/name.
+ }
+ 
+ func newSynchronizedQueue() *synchronizedQueue {
+ 	return &synchronizedQueue{
+-		items: make([]SandboxKey, 0),
+-		set:   make(map[string]struct{}),
++		set: make(map[sandboxID]struct{}),
+ 	}
+ }
+ 
+@@ -137,9 +162,9 @@ func newSynchronizedQueue() *synchronizedQueue {
+ func (q *synchronizedQueue) Push(key SandboxKey) {
+ 	q.mu.Lock()
+ 	defer q.mu.Unlock()
+-	uniqueID := key.Namespace + "/" + key.Name
+-	if _, exists := q.set[uniqueID]; !exists {
+-		q.set[uniqueID] = struct{}{}
++	id := sandboxID{namespace: key.Namespace, name: key.Name}
++	if _, exists := q.set[id]; !exists {
++		q.set[id] = struct{}{}
+ 		q.items = append(q.items, key)
+ 	} else {
+ 		// Key already exists. Update placement, readiness, and template hash
+@@ -154,8 +179,8 @@ func (q *synchronizedQueue) Push(key SandboxKey) {
+ func (q *synchronizedQueue) UpdateIfPresent(key SandboxKey) {
+ 	q.mu.Lock()
+ 	defer q.mu.Unlock()
+-	uniqueID := key.Namespace + "/" + key.Name
+-	if _, exists := q.set[uniqueID]; !exists {
++	id := sandboxID{namespace: key.Namespace, name: key.Name}
++	if _, exists := q.set[id]; !exists {
+ 		return
+ 	}
+ 	q.updateLocked(key)
+@@ -189,66 +214,69 @@ func (q *synchronizedQueue) Pop() (SandboxKey, bool) {
+ 		return SandboxKey{}, false
+ 	}
+ 
+-	// Grab the first item
++	// Grab the first item.
+ 	item := q.items[0]
+ 
+-	// This removes the pointer references so the Garbage Collector
+-	// can free the strings in memory!
++	// Clear pointer references so the Garbage Collector can free the strings.
+ 	q.items[0] = SandboxKey{}
+ 
+-	// Remove it from slice and set
++	// Remove it from slice and set.
+ 	q.items = q.items[1:]
+-	delete(q.set, item.Namespace+"/"+item.Name)
++	if len(q.items) == 0 {
++		q.items = nil
++	}
++	delete(q.set, sandboxID{namespace: item.Namespace, name: item.Name})
+ 
+ 	return item, true
+ }
+ 
+ // PopWithStrategy applies the strategy function to pick an item from the queue,
+-// removes it thread-safely, and returns it.
++// removes it thread-safely, and returns it. The callback executes while holding
++// the queue mutex with a capacity-capped read-only view of q.items. It must be
++// fast and purely in-memory, and must not mutate elements, retain the slice,
++// perform blocking I/O, or re-enter the queue.
+ func (q *synchronizedQueue) PopWithStrategy(pick func([]SandboxKey) (SandboxKey, bool)) (SandboxKey, bool) {
+-	for {
+-		q.mu.Lock()
+-		if len(q.items) == 0 {
+-			q.mu.Unlock()
+-			return SandboxKey{}, false
+-		}
++	if pick == nil {
++		return SandboxKey{}, false
++	}
+ 
+-		// Snapshot the queue items
+-		snapshot := make([]SandboxKey, len(q.items))
+-		copy(snapshot, q.items)
+-		q.mu.Unlock()
++	q.mu.Lock()
++	defer q.mu.Unlock()
+ 
+-		key, ok := pick(snapshot)
+-		if !ok {
+-			return SandboxKey{}, false
+-		}
++	if len(q.items) == 0 {
++		return SandboxKey{}, false
++	}
+ 
+-		q.mu.Lock()
+-		uniqueID := key.Namespace + "/" + key.Name
+-		// Verify the key is still present in the queue
+-		if _, exists := q.set[uniqueID]; !exists {
+-			// The picked key was concurrently popped by another goroutine.
+-			// Unlock and retry snapshot and pick.
+-			q.mu.Unlock()
+-			continue
+-		}
++	// Pass a capacity-capped view so append inside pick cannot overwrite
++	// backing storage, while avoiding a full-slice snapshot copy and
++	// deterministic concurrent retry storms across workers.
++	key, ok := pick(slices.Clip(q.items))
++	if !ok {
++		return SandboxKey{}, false
++	}
+ 
+-		// Find the picked key in q.items and remove it
+-		for i, k := range q.items {
+-			if k.Namespace == key.Namespace && k.Name == key.Name {
+-				// Shift left and clear the tail slot
+-				last := len(q.items) - 1
+-				copy(q.items[i:], q.items[i+1:])
+-				q.items[last] = SandboxKey{}
+-				q.items = q.items[:last]
+-				break
++	id := sandboxID{namespace: key.Namespace, name: key.Name}
++	if _, exists := q.set[id]; !exists {
++		return SandboxKey{}, false
++	}
++
++	delete(q.set, id)
++
++	for i, k := range q.items {
++		if k.Namespace == key.Namespace && k.Name == key.Name {
++			removed := k
++			last := len(q.items) - 1
++			copy(q.items[i:], q.items[i+1:])
++			q.items[last] = SandboxKey{}
++			q.items = q.items[:last]
++			if len(q.items) == 0 {
++				q.items = nil
+ 			}
++			return removed, true
+ 		}
+-		delete(q.set, uniqueID)
+-		q.mu.Unlock()
+-
+-		return key, true
+ 	}
++
++	return SandboxKey{}, false
+ }
+ 
+ // RemoveQueue completely deletes a warm pool's queue from the sync.Map
+diff --git a/extensions/controllers/queue/simple_sandbox_queue_test.go b/extensions/controllers/queue/simple_sandbox_queue_test.go
+index 85c02e5..efb3455 100644
+--- a/extensions/controllers/queue/simple_sandbox_queue_test.go
++++ b/extensions/controllers/queue/simple_sandbox_queue_test.go
+@@ -15,6 +15,8 @@
+ package queue
+ 
+ import (
++	"fmt"
++	"sync"
+ 	"testing"
+ 	"time"
+ )
+@@ -236,6 +238,236 @@ func TestSimpleSandboxQueue_NoLegacyFallback(t *testing.T) {
+ 	}
+ }
+ 
++func TestSimpleSandboxQueue_GetWithStrategy_EdgeCases(t *testing.T) {
++	pool := "default/pool"
++	key1 := SandboxKey{Namespace: "default", Name: "sb-1", NodeName: "node-1"}
++	key2 := SandboxKey{Namespace: "default", Name: "sb-2", NodeName: "node-2"}
++	key3 := SandboxKey{Namespace: "default", Name: "sb-3", NodeName: "node-3"}
++
++	t.Run("nil strategy returns false without modifying queue", func(t *testing.T) {
++		q := NewSimpleSandboxQueue()
++		q.Add(pool, key1)
++		if _, ok := q.GetWithStrategy(pool, nil); ok {
++			t.Fatalf("expected nil strategy to return false")
++		}
++		got, ok := q.Get(pool)
++		if !ok || got != key1 {
++			t.Fatalf("expected %v to remain in queue, got %v (ok=%v)", key1, got, ok)
++		}
++	})
++
++	t.Run("strategy returning false leaves queue intact", func(t *testing.T) {
++		q := NewSimpleSandboxQueue()
++		q.Add(pool, key1)
++		if _, ok := q.GetWithStrategy(pool, func([]SandboxKey) (SandboxKey, bool) {
++			return SandboxKey{}, false
++		}); ok {
++			t.Fatalf("expected false when strategy declines")
++		}
++		got, ok := q.Get(pool)
++		if !ok || got != key1 {
++			t.Fatalf("expected %v to remain in queue, got %v (ok=%v)", key1, got, ok)
++		}
++	})
++
++	t.Run("strategy returning nonexistent key terminates without looping", func(t *testing.T) {
++		q := NewSimpleSandboxQueue()
++		q.Add(pool, key1)
++		calls := 0
++		got, ok := q.GetWithStrategy(pool, func([]SandboxKey) (SandboxKey, bool) {
++			calls++
++			return SandboxKey{Namespace: "default", Name: "does-not-exist"}, true
++		})
++		if ok || got != (SandboxKey{}) {
++			t.Fatalf("expected (zero, false), got (%v, %v)", got, ok)
++		}
++		if calls != 1 {
++			t.Fatalf("expected strategy to be called once, got %d", calls)
++		}
++		rem, remOK := q.Get(pool)
++		if !remOK || rem != key1 {
++			t.Fatalf("expected %v to remain in queue, got %v (ok=%v)", key1, rem, remOK)
++		}
++	})
++
++	t.Run("returns canonical queued key even when strategy omits NodeName", func(t *testing.T) {
++		q := NewSimpleSandboxQueue()
++		q.Add(pool, key1)
++		q.Add(pool, key2)
++		got, ok := q.GetWithStrategy(pool, func([]SandboxKey) (SandboxKey, bool) {
++			return SandboxKey{Namespace: key2.Namespace, Name: key2.Name}, true
++		})
++		if !ok || got != key2 {
++			t.Fatalf("expected canonical key %v, got %v (ok=%v)", key2, got, ok)
++		}
++	})
++
++	t.Run("existing empty queue does not invoke strategy", func(t *testing.T) {
++		q := NewSimpleSandboxQueue()
++		q.Add(pool, key1)
++		if got, ok := q.Get(pool); !ok || got != key1 {
++			t.Fatalf("expected %v, got %v (ok=%v)", key1, got, ok)
++		}
++		called := false
++		if got, ok := q.GetWithStrategy(pool, func([]SandboxKey) (SandboxKey, bool) {
++			called = true
++			return SandboxKey{}, false
++		}); ok || got != (SandboxKey{}) {
++			t.Fatalf("expected (zero, false), got (%v, %v)", got, ok)
++		}
++		if called {
++			t.Fatalf("expected strategy not to be invoked on empty queue")
++		}
++	})
++
++	t.Run("append inside strategy does not corrupt queue backing array", func(t *testing.T) {
++		q := NewSimpleSandboxQueue()
++		q.Add(pool, key1)
++		q.Add(pool, key2)
++		q.Add(pool, key3)
++		// Remove one element so len < cap on the underlying slice.
++		q.RemoveItem(pool, key3)
++
++		raw, ok := q.queues.Load(pool)
++		if !ok {
++			t.Fatalf("expected queue to exist")
++		}
++		sq := raw.(*synchronizedQueue)
++
++		got, ok := q.GetWithStrategy(pool, func(items []SandboxKey) (SandboxKey, bool) {
++			if cap(items) != len(items) {
++				t.Errorf("expected capacity-capped slice (len=%d cap=%d)", len(items), cap(items))
++			}
++			_ = append(items, SandboxKey{Namespace: "evil", Name: "clobber"})
++			return items[0], true
++		})
++		if !ok || got != key1 {
++			t.Fatalf("expected %v, got %v (ok=%v)", key1, got, ok)
++		}
++		// Ensure cleared tail slots remain zeroed.
++		backing := sq.items[:cap(sq.items)]
++		for i := len(sq.items); i < len(backing); i++ {
++			if backing[i] != (SandboxKey{}) {
++				t.Errorf("expected backing slot %d to remain zeroed, got %+v", i, backing[i])
++			}
++		}
++		// Verify remaining element is untouched.
++		rem, remOK := q.Get(pool)
++		if !remOK || rem != key2 {
++			t.Fatalf("expected remaining item %v, got %v (ok=%v)", key2, rem, remOK)
++		}
++	})
++}
++
++func TestSimpleSandboxQueue_ReleaseBackingArrayOnEmpty(t *testing.T) {
++	pool := "default/pool"
++	key1 := SandboxKey{Namespace: "default", Name: "sb-1", NodeName: "node-1"}
++	key2 := SandboxKey{Namespace: "default", Name: "sb-2", NodeName: "node-2"}
++
++	checkReleased := func(t *testing.T, drain func(q *SimpleSandboxQueue)) {
++		t.Helper()
++		q := NewSimpleSandboxQueue()
++		q.Add(pool, key1)
++		q.Add(pool, key2)
++		drain(q)
++
++		raw, ok := q.queues.Load(pool)
++		if !ok {
++			t.Fatalf("expected queue entry to exist")
++		}
++		sq := raw.(*synchronizedQueue)
++		if sq.items != nil {
++			t.Fatalf("expected nil backing slice when drained, got len=%d cap=%d", len(sq.items), cap(sq.items))
++		}
++		// Ensure queue remains reusable after draining.
++		q.Add(pool, key1)
++		got, ok := q.Get(pool)
++		if !ok || got != key1 {
++			t.Fatalf("expected %v after re-add, got %v (ok=%v)", key1, got, ok)
++		}
++	}
++
++	t.Run("via Get", func(t *testing.T) {
++		checkReleased(t, func(q *SimpleSandboxQueue) {
++			if got, ok := q.Get(pool); !ok || got != key1 {
++				t.Fatalf("expected %v, got %v (ok=%v)", key1, got, ok)
++			}
++			if got, ok := q.Get(pool); !ok || got != key2 {
++				t.Fatalf("expected %v, got %v (ok=%v)", key2, got, ok)
++			}
++		})
++	})
++	t.Run("via RemoveItem", func(t *testing.T) {
++		checkReleased(t, func(q *SimpleSandboxQueue) {
++			q.RemoveItem(pool, key1)
++			q.RemoveItem(pool, key2)
++		})
++	})
++	t.Run("via GetWithStrategy", func(t *testing.T) {
++		checkReleased(t, func(q *SimpleSandboxQueue) {
++			pickFirst := func(items []SandboxKey) (SandboxKey, bool) { return items[0], true }
++			if got, ok := q.GetWithStrategy(pool, pickFirst); !ok || got != key1 {
++				t.Fatalf("expected %v, got %v (ok=%v)", key1, got, ok)
++			}
++			if got, ok := q.GetWithStrategy(pool, pickFirst); !ok || got != key2 {
++				t.Fatalf("expected %v, got %v (ok=%v)", key2, got, ok)
++			}
++		})
++	})
++}
++
++func TestSimpleSandboxQueue_ConcurrentGetWithStrategy(t *testing.T) {
++	const (
++		totalItems = 500
++		workers    = 32
++	)
++	q := NewSimpleSandboxQueue()
++	pool := "default/concurrent-pool"
++	for i := range totalItems {
++		q.Add(pool, SandboxKey{
++			Namespace: "default",
++			Name:      fmt.Sprintf("sb-%04d", i),
++			NodeName:  fmt.Sprintf("node-%02d", i%10),
++		})
++	}
++
++	var (
++		mu      sync.Mutex
++		popped  = make(map[string]int, totalItems)
++		wg      sync.WaitGroup
++		startCh = make(chan struct{})
++	)
++	wg.Add(workers)
++	for range workers {
++		go func() {
++			defer wg.Done()
++			<-startCh
++			for {
++				key, ok := q.GetWithStrategy(pool, func(items []SandboxKey) (SandboxKey, bool) {
++					return items[0], true
++				})
++				if !ok {
++					return
++				}
++				mu.Lock()
++				popped[key.Name]++
++				mu.Unlock()
++			}
++		}()
++	}
++	close(startCh)
++	wg.Wait()
++
++	if len(popped) != totalItems {
++		t.Fatalf("expected %d unique popped items, got %d", totalItems, len(popped))
++	}
++	for name, count := range popped {
++		if count != 1 {
++			t.Errorf("item %s popped %d times, want 1", name, count)
++		}
++	}
++}
++
+ func TestSimpleSandboxQueue_PushUpdatesMetadata(t *testing.T) {
+ 	q := NewSimpleSandboxQueue()
+ 	pool := GetNamespacedWarmPoolName("default", "wp")
+diff --git a/extensions/controllers/sandboxclaim_controller.go b/extensions/controllers/sandboxclaim_controller.go
+index 73e65b9..bcda5af 100644
+--- a/extensions/controllers/sandboxclaim_controller.go
++++ b/extensions/controllers/sandboxclaim_controller.go
+@@ -1210,6 +1210,75 @@ func ensureClaimIdentityLabels(labels map[string]string, claim *extensionsv1beta
+ 	return labels
+ }
+ 
++type nodeStat struct {
++	count    int
++	firstIdx int
++}
++
++// maxPooledNodeStats bounds the size of node-count maps retained in
++// nodeStatsPool so a temporary spike in distinct node names does not pin large
++// map bucket arrays in memory indefinitely.
++const maxPooledNodeStats = 1024
++
++var nodeStatsPool = sync.Pool{
++	New: func() any {
++		return make(map[string]nodeStat)
++	},
++}
++
++// pickByNodeSpread selects a candidate using in-memory NodeSpread with
++// oldest-first tie-breaking. It prefers scheduled nodes that have the most
++// remaining warm sandboxes, and falls back to oldest-first when no candidates
++// are scheduled.
++//
++// It executes under the warm sandbox queue lock and must remain purely
++// in-memory without mutating or retaining keys.
++func pickByNodeSpread(keys []queue.SandboxKey) (queue.SandboxKey, bool) {
++	if len(keys) == 0 {
++		return queue.SandboxKey{}, false
++	}
++	if len(keys) == 1 {
++		return keys[0], true
++	}
++
++	stats := nodeStatsPool.Get().(map[string]nodeStat)
++	for i, key := range keys {
++		if key.NodeName == "" {
++			continue
++		}
++		if st, ok := stats[key.NodeName]; ok {
++			st.count++
++			stats[key.NodeName] = st
++		} else {
++			stats[key.NodeName] = nodeStat{count: 1, firstIdx: i}
++		}
++	}
++
++	if len(stats) == 0 {
++		// All candidates are unscheduled; fall back to oldest first (FIFO).
++		nodeStatsPool.Put(stats)
++		return keys[0], true
++	}
++
++	bestCount := 0
++	bestIdx := len(keys)
++	for _, st := range stats {
++		if st.count > bestCount || (st.count == bestCount && st.firstIdx < bestIdx) {
++			bestCount = st.count
++			bestIdx = st.firstIdx
++		}
++	}
++
++	// Check the cap before clear(stats), since clear resets len to 0 without
++	// shrinking the map's underlying bucket array.
++	if len(stats) <= maxPooledNodeStats {
++		clear(stats)
++		nodeStatsPool.Put(stats)
++	}
++
++	return keys[bestIdx], true
++}
++
+ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extensionsv1beta1.SandboxClaim) (*v1beta1.Sandbox, queue.SandboxKey, int, error) {
+ 	logger := log.FromContext(ctx)
+ 
+@@ -1293,54 +1362,6 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
+ 		}
+ 	}()
+ 
+-	// pickByNodeSpread selects a candidate from keys using NodeSpread (preferring
+-	// scheduled nodes with the most remaining warm sandboxes) and FIFO tie-breaking.
+-	pickByNodeSpread := func(keys []queue.SandboxKey) (queue.SandboxKey, bool) {
+-		if len(keys) == 0 {
+-			return queue.SandboxKey{}, false
+-		}
+-		if len(keys) == 1 {
+-			return keys[0], true
+-		}
+-
+-		var scheduledKeys []queue.SandboxKey
+-		var unscheduledKeys []queue.SandboxKey
+-		for _, key := range keys {
+-			if key.NodeName != "" {
+-				scheduledKeys = append(scheduledKeys, key)
+-			} else {
+-				unscheduledKeys = append(unscheduledKeys, key)
+-			}
+-		}
+-
+-		if len(scheduledKeys) > 0 {
+-			nodeCounts := make(map[string]int)
+-			for _, key := range scheduledKeys {
+-				nodeCounts[key.NodeName]++
+-			}
+-
+-			maxCount := 0
+-			for _, count := range nodeCounts {
+-				if count > maxCount {
+-					maxCount = count
+-				}
+-			}
+-
+-			var bestCandidates []queue.SandboxKey
+-			for _, key := range scheduledKeys {
+-				if nodeCounts[key.NodeName] == maxCount {
+-					bestCandidates = append(bestCandidates, key)
+-				}
+-			}
+-
+-			// Ties (equal counts) are resolved using oldest first (first in the slice)
+-			return bestCandidates[0], true
+-		}
+-
+-		// Fall back to oldest first (FIFO) for unscheduled keys
+-		return unscheduledKeys[0], true
+-	}
+-
+ 	// Strategy helper to pick candidate using fresh-first tiering (for RollingUpdate),
+ 	// in-memory NodeSpread, and FIFO tie-breaking.
+ 	pickSmart := func(keys []queue.SandboxKey) (queue.SandboxKey, bool) {
+diff --git a/extensions/controllers/sandboxclaim_selection_test.go b/extensions/controllers/sandboxclaim_selection_test.go
+new file mode 100644
+index 0000000..5c79cb8
+--- /dev/null
++++ b/extensions/controllers/sandboxclaim_selection_test.go
+@@ -0,0 +1,265 @@
++// Copyright 2026 The Kubernetes Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package controllers
++
++import (
++	"fmt"
++	"sync"
++	"sync/atomic"
++	"testing"
++
++	"sigs.k8s.io/agent-sandbox/extensions/controllers/queue"
++)
++
++func TestPickByNodeSpread(t *testing.T) {
++	t.Run("empty slice", func(t *testing.T) {
++		got, ok := pickByNodeSpread(nil)
++		if ok || got != (queue.SandboxKey{}) {
++			t.Fatalf("expected (zero, false), got (%v, %v)", got, ok)
++		}
++	})
++
++	t.Run("single scheduled item", func(t *testing.T) {
++		want := queue.SandboxKey{Namespace: "default", Name: "sb-1", NodeName: "node-1"}
++		got, ok := pickByNodeSpread([]queue.SandboxKey{want})
++		if !ok || got != want {
++			t.Fatalf("expected (%v, true), got (%v, %v)", want, got, ok)
++		}
++	})
++
++	t.Run("single unscheduled item", func(t *testing.T) {
++		want := queue.SandboxKey{Namespace: "default", Name: "sb-1"}
++		got, ok := pickByNodeSpread([]queue.SandboxKey{want})
++		if !ok || got != want {
++			t.Fatalf("expected (%v, true), got (%v, %v)", want, got, ok)
++		}
++	})
++
++	t.Run("all unscheduled falls back to FIFO", func(t *testing.T) {
++		keys := []queue.SandboxKey{
++			{Namespace: "default", Name: "sb-oldest"},
++			{Namespace: "default", Name: "sb-middle"},
++			{Namespace: "default", Name: "sb-newest"},
++		}
++		got, ok := pickByNodeSpread(keys)
++		if !ok || got != keys[0] {
++			t.Fatalf("expected %v, got %v (ok=%v)", keys[0], got, ok)
++		}
++	})
++
++	t.Run("scheduled preferred over older unscheduled", func(t *testing.T) {
++		keys := []queue.SandboxKey{
++			{Namespace: "default", Name: "sb-unsched-1"},
++			{Namespace: "default", Name: "sb-node-a", NodeName: "node-a"},
++			{Namespace: "default", Name: "sb-unsched-2"},
++		}
++		got, ok := pickByNodeSpread(keys)
++		if !ok || got != keys[1] {
++			t.Fatalf("expected %v, got %v (ok=%v)", keys[1], got, ok)
++		}
++	})
++
++	t.Run("highest count node wins with oldest FIFO tie-breaking", func(t *testing.T) {
++		keys := []queue.SandboxKey{
++			{Namespace: "default", Name: "sb-a1", NodeName: "node-a"},
++			{Namespace: "default", Name: "sb-b1", NodeName: "node-b"},
++			{Namespace: "default", Name: "sb-c1", NodeName: "node-c"},
++			{Namespace: "default", Name: "sb-b2", NodeName: "node-b"},
++			{Namespace: "default", Name: "sb-a2", NodeName: "node-a"},
++			{Namespace: "default", Name: "sb-c2", NodeName: "node-c"},
++		}
++		// Run repeatedly to verify deterministic tie-breaking despite randomized
++		// Go map iteration order across tied nodes (node-a, node-b, node-c all have count 2).
++		for range 200 {
++			got, ok := pickByNodeSpread(keys)
++			if !ok || got != keys[0] {
++				t.Fatalf("expected %v, got %v (ok=%v)", keys[0], got, ok)
++			}
++		}
++	})
++
++	t.Run("preserves original FIFO order after in-place NodeName update", func(t *testing.T) {
++		q := queue.NewSimpleSandboxQueue()
++		pool := "default/pool"
++		q.Add(pool, queue.SandboxKey{Namespace: "default", Name: "sb-1"})
++		q.Add(pool, queue.SandboxKey{Namespace: "default", Name: "sb-2", NodeName: "node-a"})
++		// Updating NodeName in place keeps sb-1 ahead of sb-2 in FIFO order.
++		q.Add(pool, queue.SandboxKey{Namespace: "default", Name: "sb-1", NodeName: "node-a"})
++
++		got, ok := q.GetWithStrategy(pool, pickByNodeSpread)
++		want := queue.SandboxKey{Namespace: "default", Name: "sb-1", NodeName: "node-a"}
++		if !ok || got != want {
++			t.Fatalf("expected %v, got %v (ok=%v)", want, got, ok)
++		}
++	})
++
++	t.Run("distinct nodes exceeding maxPooledNodeStats", func(t *testing.T) {
++		n := maxPooledNodeStats + 64
++		keys := make([]queue.SandboxKey, 0, n+1)
++		for i := range n {
++			keys = append(keys, queue.SandboxKey{
++				Namespace: "default",
++				Name:      fmt.Sprintf("sb-%04d", i),
++				NodeName:  fmt.Sprintf("node-%04d", i),
++			})
++		}
++		// Give node-0042 count=2 so it must win unambiguously.
++		keys = append(keys, queue.SandboxKey{
++			Namespace: "default",
++			Name:      "sb-extra",
++			NodeName:  "node-0042",
++		})
++		got, ok := pickByNodeSpread(keys)
++		if !ok || got != keys[42] {
++			t.Fatalf("expected %v, got %v (ok=%v)", keys[42], got, ok)
++		}
++	})
++
++	t.Run("pooled stats map cleared between calls of shrinking lengths", func(t *testing.T) {
++		// Call 1 populates node-a with a high count and higher indices; call 2
++		// passes a shorter slice containing only node-b. A stale pooled entry
++		// would either pick node-a or panic indexing out of bounds.
++		longKeys := []queue.SandboxKey{
++			{Namespace: "default", Name: "sb-0", NodeName: "node-x"},
++			{Namespace: "default", Name: "sb-1", NodeName: "node-x"},
++			{Namespace: "default", Name: "sb-2", NodeName: "node-a"},
++			{Namespace: "default", Name: "sb-3", NodeName: "node-a"},
++			{Namespace: "default", Name: "sb-4", NodeName: "node-a"},
++			{Namespace: "default", Name: "sb-5", NodeName: "node-a"},
++		}
++		shortKeys := []queue.SandboxKey{
++			{Namespace: "default", Name: "sb-b1", NodeName: "node-b"},
++			{Namespace: "default", Name: "sb-b2", NodeName: "node-b"},
++		}
++		for range 50 {
++			gotLong, ok := pickByNodeSpread(longKeys)
++			if !ok || gotLong != longKeys[2] {
++				t.Fatalf("expected %v, got %v (ok=%v)", longKeys[2], gotLong, ok)
++			}
++			gotShort, ok := pickByNodeSpread(shortKeys)
++			if !ok || gotShort != shortKeys[0] {
++				t.Fatalf("expected %v, got %v (ok=%v)", shortKeys[0], gotShort, ok)
++			}
++		}
++	})
++}
++
++func TestPickByNodeSpread_Concurrent(t *testing.T) {
++	const workers = 16
++	var wg sync.WaitGroup
++	wg.Add(workers)
++	for w := range workers {
++		go func(id int) {
++			defer wg.Done()
++			winNode := fmt.Sprintf("node-win-%d", id)
++			otherNode := fmt.Sprintf("node-other-%d", id)
++			keys := []queue.SandboxKey{
++				{Namespace: "default", Name: "sb-other", NodeName: otherNode},
++				{Namespace: "default", Name: "sb-win-1", NodeName: winNode},
++				{Namespace: "default", Name: "sb-win-2", NodeName: winNode},
++			}
++			for range 200 {
++				got, ok := pickByNodeSpread(keys)
++				if !ok || got != keys[1] {
++					t.Errorf("worker %d: expected %v, got %v (ok=%v)", id, keys[1], got, ok)
++					return
++				}
++			}
++		}(w)
++	}
++	wg.Wait()
++}
++
++func seedBenchmarkQueue(pool string, poolSize, numNodes int) *queue.SimpleSandboxQueue {
++	q := queue.NewSimpleSandboxQueue()
++	for i := range poolSize {
++		q.Add(pool, queue.SandboxKey{
++			Namespace: "default",
++			Name:      fmt.Sprintf("sb-%05d", i),
++			NodeName:  fmt.Sprintf("node-%03d", i%numNodes),
++		})
++	}
++	return q
++}
++
++func BenchmarkWarmSandboxQueue_GetWithStrategy_Serial(b *testing.B) {
++	for _, poolSize := range []int{150, 1050, 3700} {
++		b.Run(fmt.Sprintf("N=%d_K=100", poolSize), func(b *testing.B) {
++			pool := "default/pool"
++			q := seedBenchmarkQueue(pool, poolSize, 100)
++			b.ReportAllocs()
++			for b.Loop() {
++				key, ok := q.GetWithStrategy(pool, pickByNodeSpread)
++				if !ok {
++					b.Fatal("queue unexpectedly empty")
++				}
++				q.Add(pool, key)
++			}
++		})
++	}
++}
++
++func BenchmarkWarmSandboxQueue_GetWithStrategy_ConcurrentBurst(b *testing.B) {
++	cases := []struct {
++		poolSize int
++		nodes    int
++		workers  int
++		claims   int
++	}{
++		{poolSize: 1050, nodes: 100, workers: 50, claims: 750},
++		{poolSize: 1050, nodes: 100, workers: 150, claims: 750},
++		{poolSize: 3700, nodes: 100, workers: 150, claims: 1000},
++		{poolSize: 1050, nodes: 100, workers: 500, claims: 750},
++	}
++	for _, tc := range cases {
++		name := fmt.Sprintf("N=%d_K=%d_W=%d_Claims=%d", tc.poolSize, tc.nodes, tc.workers, tc.claims)
++		b.Run(name, func(b *testing.B) {
++			pool := "default/pool"
++			var totalPicks atomic.Int64
++			b.ReportAllocs()
++			for b.Loop() {
++				b.StopTimer()
++				q := seedBenchmarkQueue(pool, tc.poolSize, tc.nodes)
++				var remaining atomic.Int64
++				remaining.Store(int64(tc.claims))
++				start := make(chan struct{})
++				var ready, wg sync.WaitGroup
++				ready.Add(tc.workers)
++				wg.Add(tc.workers)
++				for range tc.workers {
++					go func() {
++						defer wg.Done()
++						ready.Done()
++						<-start
++						for remaining.Add(-1) >= 0 {
++							_, ok := q.GetWithStrategy(pool, func(keys []queue.SandboxKey) (queue.SandboxKey, bool) {
++								totalPicks.Add(1)
++								return pickByNodeSpread(keys)
++							})
++							if !ok {
++								return
++							}
++						}
++					}()
++				}
++				ready.Wait()
++				b.StartTimer()
++				close(start)
++				wg.Wait()
++			}
++			b.ReportMetric(float64(totalPicks.Load())/float64(b.N*tc.claims), "pickCalls/claim")
++		})
++	}
++}
