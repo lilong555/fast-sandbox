@@ -1,8 +1,8 @@
-name: Go SDK stream outcomes on Go 1.20, 1.27 and live execd
+name: Go SDK background startup, interrupt and reaping on execd 61aac3fe
 'on':
   push:
     branches:
-    - validation/execd-3589-4253-3923-a
+    - validation/execd-3589-on-3834-a
 permissions:
   contents: read
 jobs:
@@ -21,14 +21,13 @@ jobs:
     - uses: actions/checkout@v6
       with:
         repository: opensandbox-group/OpenSandbox
-        ref: 614dca01e248af8c9ada1aabb581a07b024c54ca
+        ref: 61aac3fe51c0a3a532048275e77d5b9e2321c839
         persist-credentials: false
     - uses: actions/setup-go@v6
       with:
         go-version: ${{ matrix.go }}
         cache-dependency-path: sdks/sandbox/go/go.sum
-    - name: Verify combined SDK tree, stream results, cancellation and background
-        command exit
+    - name: Verify combined SDK tree, stream results, cancellation and background command exit
       run: bash "$RUNNER_TEMP/checks/check.sh"
       env:
         GO_TARGET: ${{ matrix.go }}
