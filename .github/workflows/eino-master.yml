@@ -1,0 +1,38 @@
+name: CubeSandbox guide on f83b0eb
+'on':
+  push:
+    branches: [validation/eino-master-f83b0eb]
+permissions:
+  contents: read
+jobs:
+  documentation:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation
+    - run: cp validation/eino.diff "$RUNNER_TEMP/eino.diff"
+    - uses: actions/checkout@v6
+      with:
+        repository: TencentCloud/CubeSandbox
+        ref: f83b0ebcd1d1abcaa184672b9afae9ee71d50f5d
+        persist-credentials: false
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Validate the merge tree and bilingual pages
+      run: |
+        git apply --index "$RUNNER_TEMP/eino.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = 1fc8a77a653ee891c7414e7dd1d4f25163983f9e
+        cd docs
+        npm ci --no-fund --no-audit
+        npm run docs:test
+        npm run docs:build
+        cd ..
+        bash docs/scripts/check-crawler-discovery.sh
+        test -s docs/.vitepress/dist/guide/integrations/eino.html
+        test -s docs/.vitepress/dist/zh/guide/integrations/eino.html
