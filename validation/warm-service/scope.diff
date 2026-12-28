@@ -1,0 +1,28 @@
+diff --git a/extensions/controllers/sandboxwarmpool_controller.go b/extensions/controllers/sandboxwarmpool_controller.go
+index 46d58420..b851868d 100644
+--- a/extensions/controllers/sandboxwarmpool_controller.go
++++ b/extensions/controllers/sandboxwarmpool_controller.go
+@@ -1646,6 +1646,11 @@ func computeSandboxBlueprintHash(template *extensionsv1beta1.SandboxTemplate) (s
+ 	if err != nil {
+ 		return "", fmt.Errorf("failed to marshal sandbox blueprint for hashing: %w", err)
+ 	}
++	// Previous controllers hashed the raw blueprint even when they
++	// injected DNSNone. Keep the Pod-default case distinct from those labels.
++	if bp.PodTemplate.Spec.DNSPolicy == "" {
++		return sandboxcontrollers.NameHash("pod-default-dns:" + string(specJSON)), nil
++	}
+ 	return sandboxcontrollers.NameHash(string(specJSON)), nil
+ }
+ 
+@@ -1825,8 +1830,10 @@ func (r *SandboxWarmPoolReconciler) isSandboxStale(
+ 		return false
+ 	}
+ 
+-	// Check if we've already evaluated this specific old version.
++	// An older controller could give the same label to members created
++	// before and after a network policy edit. Their DNS policies differ.
+ 	if sandboxHash != "" {
++		sandboxHash += "/" + string(sandbox.Spec.PodTemplate.Spec.DNSPolicy)
+ 		if isStale, found := vettedHashes[sandboxHash]; found {
+ 			return isStale
+ 		}
