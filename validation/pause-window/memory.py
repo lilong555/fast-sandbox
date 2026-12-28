@@ -17,7 +17,7 @@ def sample(p):
             if limit!='max':
                 st=items(cg_path/'memory.stat')
                 groups.append({**{k:st[k] for k in ('anon','file','kernel','shmem','file_dirty','file_writeback') if k in st},
-                    'id':cg_path.name[-20:],'max':int(limit),'current':int(read(cg_path/'memory.current')),'events':items(cg_path/'memory.events')})
+                    'id':cg_path.name[-20:],'peak':int(read(cg_path/'memory.peak')) if (cg_path/'memory.peak').exists() else None,'max':int(limit),'current':int(read(cg_path/'memory.current')),'events':items(cg_path/'memory.events')})
             cg_path=cg_path.parent
     return groups
 t=time.monotonic()
@@ -26,11 +26,11 @@ while time.monotonic()-t<duration:
     for path in Path('/proc').glob('[0-9]*/comm'):
         try:
             cmd=read(path)
-            if cmd not in ('fastlet','firecracker','egress','firecracker-age'):continue
+            if cmd not in ('fastlet','firecracker'):continue
             info=read(path.parent/'status')
             rss=int(next((s.split()[1] for s in info.splitlines() if s.startswith('VmRSS:')),0))
             processes.append(dict(comm=cmd,pid=int(path.parent.name),rss_kib=rss,mem=sample(path.parent/'cgroup')))
         except (FileNotFoundError,ProcessLookupError,PermissionError,ValueError):
             pass
     print(json.dumps(dict(ts_ns=time.time_ns(),processes=processes)),flush=True)
-    time.sleep(.5)
+    time.sleep(.055 if any(p['comm']=='firecracker' for p in processes) else .25)

@@ -56,4 +56,7 @@ kubectl -n opensandbox-dataplane get sandboxpool -o custom-columns=NAME:.metadat
 kubectl -n opensandbox-dataplane get sandboxtemplate -o custom-columns=NAME:.metadata.name,STATUS:.status.phase
 test "$(kubectl -n opensandbox-dataplane get sandboxpool -o json|jq -r '.items[0].spec.maxSandboxesPerPod')" = "1"
 test "$(kubectl -n opensandbox-dataplane get pods -l app=sandbox-fastlet -o json|jq -r '.items | length')" = "1"
+limit="$(kubectl -n opensandbox-dataplane get pods -l app=sandbox-fastlet -o json|jq -r '.items[0].spec.containers[]|select(.name=="fastlet")|.resources.limits.memory')"
+echo "Fastlet: $limit"
+test "$limit" = 1536Mi
 touch "$W/ready"

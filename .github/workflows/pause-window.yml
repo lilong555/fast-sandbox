@@ -1,8 +1,8 @@
-name: Single-slot KVM with policy-first CLI and API checks
+name: One Fastlet slot with 1536 MiB, 512 MiB guest and controlled pause windows
 'on':
   push:
     branches:
-    - validation/pause-window-614dca0-d
+    - validation/pause-window-614dca0-e
 permissions:
   contents: read
 jobs:

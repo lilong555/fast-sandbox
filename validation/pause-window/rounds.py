@@ -1,5 +1,5 @@
 """Agent rounds on a disposable, single-Fastlet OpenSandbox native pool."""
-import http.client
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -34,7 +34,7 @@ def emit(kind, **kv):
     return row
 
 def http(port, method, path, obj=None, headers=None, timeout=90):
-    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+    conn = HTTPConnection('127.0.0.1', port, timeout=timeout)
     try:
         h = dict(headers or {})
         if obj is not None:
@@ -137,7 +137,7 @@ def make_sandbox():
     t=clock()
     code,obj=api('POST','',dict(templateId=template,timeout=2400,extensions={'bootstrap.execd.runtime-init':'enable'},metadata={'origin':'native-latency'}))
     if code not in (200,201,202) or not obj.get('id'):
-        raise RuntimeError(f'create returned {code}')
+        raise RuntimeError(f'create returned {code}, fields {list(obj)[:3]}, reason {str(obj.get("code"))[:80]}')
     sid=obj['id']
     sessions.add(sid)
     wait_state(sid,'Running')
@@ -214,6 +214,7 @@ def roundtrip(sid,h,token,probe,trial,wait,neighbor):
     if neighbor:
         tt=clock()
         peer,peer_h=make_sandbox()
+        assert current['placement']==cr(peer)['placement'] and current['placement']
         emit('slot-reused',sid=sid,trial=trial,peer=peer,since_pause_ms=ms(start_pause),neighbor_ms=ms(tt),source=cr(sid))
         remove(peer)
     if wait=='durable':

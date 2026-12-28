@@ -66,3 +66,15 @@ rep("--resource cpu=1 --resource memory=512Mi --resource disk=2Gi\n\t\t--warmup-
 lib = start.with_name("lib.sh")
 lib.write_text(lib.read_text().replace('SERVER_API_KEY="fast-sandbox-env"', 'SERVER_API_KEY="$NATIVE_API_KEY"'))
 start.write_text(source)
+
+# Reserve additional room only for the single Fastlet process group.
+manifest = start.parent / "manifests/pool/firecracker-egress-pool.yaml"
+before = manifest.read_text()
+line = '        image: "@FASTLET_IMAGE@"'
+assert before.count(line) == 1
+manifest.write_text(before.replace(line, line + """
+        resources:
+          requests:
+            memory: 768Mi
+          limits:
+            memory: 1536Mi"""))

@@ -4,7 +4,7 @@ source "$RUNNER_TEMP/round/env"
 test -f "$W/ready"
 for secret in "$NATIVE_API_KEY" "$RUSTFS_AK" "$RUSTFS_SK";do echo "::add-mask::$secret";done
 code=0
-for shape in standalone inline; do
+for shape in inline standalone; do
  for mode in fixed original; do
     if [[ "$mode" == fixed ]];then
       git -C "$OSB" apply "$FIX"
