@@ -1,8 +1,8 @@
-name: Agent calls on a single eight-slot Fastlet using the OpenSandbox pin
+name: Eight-slot Fastlet, pause recovery and neighboring guest continuity
 'on':
   push:
     branches:
-    - validation/eight-slot-e0ff7e4-a
+    - validation/eight-slot-retry-e0ff7e4-b
 permissions:
   contents: read
 jobs:
@@ -26,7 +26,7 @@ jobs:
     - uses: astral-sh/setup-uv@v7
     - name: Set up the CLI, server, gateway, Kind, KVM, XFS and RustFS
       run: bash setup.sh
-    - name: Check 1, 4 and 8 live guests, concurrent pauses and remaining neighbors
+    - name: Retry declined resumes and measure the time to regain routes and guest state
       run: bash eight.sh
     - name: Release the test environment
       if: always()
@@ -34,6 +34,6 @@ jobs:
     - uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: eight-slot
+        name: eight-retry
         path: ${{ runner.temp }}/evidence
         retention-days: 7

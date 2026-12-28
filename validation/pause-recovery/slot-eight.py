@@ -16,6 +16,32 @@ def member():
     token,probe=seed(h)
     return sid,h,token,probe,verify(h,token,probe)
 
+def reason_group(body):
+    value=str(body).lower()
+    for keyword in ("not ready or is draining", "heartbeat is missing or stale",
+                    "resource admission telemetry", "connection refused", "no fastlet",
+                    "not ready", "deadline exceeded", "insufficient", "timed out",
+                    "affinityfastletnotready", "retry", "unavailable"):
+        if keyword in value:
+            return keyword
+    return ""
+
+def status_watch(stop, trial, start):
+    previous=None
+    while not stop.is_set():
+        try:
+            pod,=json.loads(kube('get','pods','-l','app=sandbox-fastlet','-o','json'))['items']
+            statuses=pod['status']['containerStatuses']
+            ready={c['name']:c['ready'] for c in statuses}
+            restarts={c['name']:c['restartCount'] for c in statuses}
+            bound=pod['metadata'].get('deletionTimestamp') is None
+            if (ready,restarts,bound)!=previous:
+                emit('readiness',trial=trial,elapsed_ms=ms(start),ready=ready,restarts=restarts,bound=bound)
+                previous=ready,restarts,bound
+        except Exception as err:
+            emit('sampling-error',error=type(err).__name__)
+        stop.wait(1)
+
 def op(items,verb):
     gate=threading.Barrier(len(items),timeout=20)
     def call(item):
@@ -24,7 +50,7 @@ def op(items,verb):
         t=clock()
         try:
             code,status=api('POST','/'+sid+'/'+verb)
-            outcome=dict(code=code,reason=str(status.get('code',''))[:60])
+            outcome=dict(code=code,reason=str(status.get('code',''))[:60],category=reason_group(status))
         except Exception as err:
             outcome=dict(code=0,reason=type(err).__name__)
         return emit('response',verb=verb,sid=sid,ms=ms(t),**outcome)
@@ -60,6 +86,9 @@ def test_case(num,slots,count,direct):
     time.sleep(5)
     assert len(fc_rss())==slots
     active,neighbors=items[:count],items[count:]
+    stop=threading.Event()
+    watcher=threading.Thread(target=status_watch,args=(stop,num,clock()),daemon=True)
+    watcher.start()
     with (evidence/f'pause-{num}.jsonl').open('w') as file:
         sampler=sp.Popen(['sudo','env','-i','PATH='+os.environ['PATH'],'GITHUB_ACTIONS=true',sys.executable,'sample-eight.py'],stdout=file)
         time.sleep(.35)
@@ -76,25 +105,57 @@ def test_case(num,slots,count,direct):
             except Exception as err:
                 emit('state-error',sid=sid,error=type(err).__name__)
         elapsed=ms(t)
-        assert sampler.wait(timeout=32)==0, "memory sampler failed"
+        assert sampler.wait(timeout=40)==0, "memory sampler failed"
     after=fastlet()
     emit('sample',trial=num,settled_ms=elapsed,codes=codes,ceased=len(paused),
          vms=len(fc_rss()),fastlet=after,states=[cr(v[0]) for v in items])
     prior=probe_members(neighbors)
-    if len(paused)==count:
-        # Keep the same VM state across a tool idle interval, then verify the first command.
-        time.sleep(8)
-        restored=op(active,'resume')
-        for r in restored:
-            if r['code']==202:
-                try:wait_state(r['sid'],'Running',125)
-                except Exception as err:emit('state-error',sid=r['sid'],error=type(err).__name__)
-    else:
-        time.sleep(35)
-        restored=[]
+    started=clock()
+    assert len(paused)==count, (num,codes,fastlet(),len(paused))
+    time.sleep(8)
+    pending=active[:]
+    attempts=[]
+    first={}
+    accepted={}
+    rt=clock()
+    for seq,sec in enumerate([0,2,5,10,18,30,45,65,90,120,155,190,230,280],1):
+        if not pending:break
+        time.sleep(max(0,rt+sec-clock()))
+        st=fastlet()
+        replies_now=op(pending,'resume')
+        mapped={x['sid']:x for x in replies_now}
+        next_pending=[]
+        for item in pending:
+            sid=item[0]
+            row=mapped[sid]
+            code=row['code']
+            first.setdefault(sid,code)
+            status=cr(sid)
+            if code==202 or status.get('placement') or status.get('state') in ('Ready','Resuming'):
+                accepted[sid]=ms(rt)
+                continue
+            if code not in (409,429,503,504) or not status.get('id'):
+                emit('resume-error',trial=num,attempt=seq,sid=sid,code=code,state=status)
+                continue
+            next_pending.append(item)
+        attempt=dict(seq=seq,t=round(ms(rt)/1000,3),codes=[r['code'] for r in replies_now],reasons=[r.get('category') for r in replies_now],
+                     ready=st['ready'],restarts=st['restarts'],remaining=len(next_pending))
+        emit('resume-check',trial=num,**attempt)
+        attempts.append(attempt)
+        pending=next_pending
+    for sid in accepted:
+        try:wait_state(sid,'Running',155)
+        except Exception as err:emit('state-error',sid=sid,error=type(err).__name__)
     current=probe_members(items)
+    stop.set()
+    watcher.join(5)
+    elapsed_resume=ms(rt)
+    emit('retry-window',trial=num,accepted=len(accepted),first_codes=list(first.values()),attempts=attempts,
+         last_accepted_ms=max(accepted.values()) if accepted else None,markers_at_ms=elapsed_resume)
+    restored=replies_now
+    sp.run(['bash','health.sh',str(num)],timeout=55,check=True)
     report=emit('eight-result',trial=num,resident=slots,concurrent=count,direct=direct,codes=codes,
-         pause_ms=[x['ms'] for x in replies],resume_codes=[x['code'] for x in restored],
+         pause_ms=[x['ms'] for x in replies],resume_codes=list(first.values()),
          resume_ms=[x['ms'] for x in restored],after_s=round(ms(t)/1000,2),neighbors=prior,markers=current,
          fastlet_before=start,fastlet_after=fastlet(),remaining_vms=len(fc_rss()))
     free_all()
@@ -105,8 +166,7 @@ def main():
     assert os.environ.get('GITHUB_ACTIONS')=='true' and os.environ['KIND_CLUSTER']=='native-latency'
     proc,thread=spawn_watch()
     try:
-        cases=[(1,1,False),(4,1,False),(8,1,False),(8,2,False),(8,4,False),
-               (8,4,True),(8,2,True),(8,1,True),(4,1,True),(1,1,True)]
+        cases=[(8,4,False),(8,4,True),(8,2,True),(8,2,False),(8,4,True),(8,4,False)]
         for num,args in enumerate(cases,1):
             result=test_case(num,*args)
             if not all(result["markers"]):raise AssertionError("guest unavailable after pause or resume")
