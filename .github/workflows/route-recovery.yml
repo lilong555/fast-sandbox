@@ -1,0 +1,71 @@
+name: Concurrent Firecracker pauses, heartbeat cancellation and sibling routes
+'on':
+  push:
+    branches:
+    - validation/route-recovery-7359526-a
+permissions:
+  contents: read
+jobs:
+  kvm:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    defaults:
+      run:
+        working-directory: validation/route-recovery
+        shell: bash
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/route-recovery
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.11
+        cache: false
+    - uses: astral-sh/setup-uv@v7
+    - name: Set up the CLI, server, gateway, Kind, KVM, XFS and RustFS
+      run: bash setup.sh
+    - name: Check four simultaneous pauses, fresh and existing routes and guest state
+      run: bash eight.sh
+    - name: Release the test environment
+      if: always()
+      run: bash clean.sh
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: route-${{ matrix.variant }}
+        path: ${{ runner.temp }}/evidence
+        retention-days: 7
+    env:
+      VARIANT: ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+        - base
+        - isolate
+        - heal
+        - both
+  race:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/route-recovery
+    - name: Stage the two PRs and the combined controller
+      run: cp -r validation/route-recovery "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/fast-sandbox
+        ref: 73595261578818bfdd81a248fa292c361d9cf0b9
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.11
+        cache: false
+    - name: Exercise Fastlet, route store, proxy and readiness with the race detector
+      run: bash "$RUNNER_TEMP/checks/race.sh"

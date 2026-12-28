@@ -1,0 +1,443 @@
+diff --git a/internal/fastlet/sandbox/admission_test.go b/internal/fastlet/sandbox/admission_test.go
+index 2bae2a1a..44b8e57f 100644
+--- a/internal/fastlet/sandbox/admission_test.go
++++ b/internal/fastlet/sandbox/admission_test.go
+@@ -468,6 +468,7 @@ type admissionRoutePublisher struct {
+ 	applyBlock     chan struct{}
+ 	removeError    error
+ 	reconcileError error
++	suspendHook    func(context.Context) error
+ }
+ 
+ func (p *admissionRoutePublisher) ApplyRoute(_ context.Context, route RoutePublication) error {
+@@ -1611,6 +1612,14 @@ func TestDeleteBeforeCreateFencesDelayedAdmission(t *testing.T) {
+ }
+ 
+ func (p *admissionRoutePublisher) SuspendRoute(ctx context.Context, route RoutePublication) error {
++	p.mu.Lock()
++	hook := p.suspendHook
++	p.mu.Unlock()
++	if hook != nil {
++		if err := hook(ctx); err != nil {
++			return err
++		}
++	}
+ 	return p.RemoveRoute(ctx, route)
+ }
+ func (p *admissionRoutePublisher) ResumeRoute(context.Context, RoutePublication) error { return nil }
+diff --git a/internal/fastlet/sandbox/backend_wiring_test.go b/internal/fastlet/sandbox/backend_wiring_test.go
+index 62e98520..3e731e77 100644
+--- a/internal/fastlet/sandbox/backend_wiring_test.go
++++ b/internal/fastlet/sandbox/backend_wiring_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"errors"
+ 	"path/filepath"
+ 	"sync"
++	"sync/atomic"
+ 	"testing"
+ 	"time"
+ 
+@@ -1559,3 +1560,250 @@ func TestBackendSuspendRecoveryRouteSkipsAfterFenceClears(t *testing.T) {
+ 	assert.GreaterOrEqual(t, len(publisher.applied), 2)
+ 	publisher.mu.Unlock()
+ }
++
++// A failed route suspension for one unverified Sandbox must not revoke route
++// readiness for the Fastlet or its verified siblings.
++func TestBackendFailedRouteSuspensionIsolatesUnverifiedSandbox(t *testing.T) {
++	tests := []struct {
++		name string
++		// suspend runs inside the proxy's SuspendRoute; call counts from 1.
++		suspend                func(ctx context.Context, cancelHeartbeat context.CancelFunc, call int) error
++		wantSuspendedFirstBeat bool
++	}{
++		{
++			name: "heartbeat cancelled during suspension",
++			suspend: func(ctx context.Context, cancelHeartbeat context.CancelFunc, _ int) error {
++				cancelHeartbeat()
++				return ctx.Err()
++			},
++			wantSuspendedFirstBeat: true,
++		},
++		{
++			name: "proxy fails first suspension",
++			suspend: func(_ context.Context, _ context.CancelFunc, call int) error {
++				if call == 1 {
++					return errors.New("proxy unavailable")
++				}
++				return nil
++			},
++			wantSuspendedFirstBeat: false,
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			const unverifiedUID, siblingUID = "sb-unverified", "sb-sibling"
++			rt := &fakeBackendRuntime{}
++			publisher := &admissionRoutePublisher{}
++			manager, err := NewSandboxManagerWithBackend(
++				runtimecontract.Backend{Runtime: rt, Capabilities: runtimecontract.Capabilities{Access: rt}},
++				readyProbe,
++				SandboxManagerConfig{Capacity: 2, FastletPodUID: "pod-uid-a", RoutePublisher: publisher},
++			)
++			require.NoError(t, err)
++			for _, uid := range []string{unverifiedUID, siblingUID} {
++				_, err = manager.CreateSandbox(t.Context(), ensureRequest(uid, 1, 1))
++				require.NoError(t, err)
++			}
++			require.Eventually(t, func() bool {
++				manager.mu.RLock()
++				defer manager.mu.RUnlock()
++				for _, uid := range []string{unverifiedUID, siblingUID} {
++					if manager.sandboxes[uid].Phase != sandboxStateRunning {
++						return false
++					}
++				}
++				return true
++			}, time.Second, 5*time.Millisecond)
++
++			rt.mu.Lock()
++			rt.inspectFn = func(_ context.Context, id fastletapi.SandboxIdentity) (*runtimecontract.Sandbox, error) {
++				state := runtimecontract.ObservationRunningVerified
++				if id.SandboxUID == unverifiedUID {
++					state = runtimecontract.ObservationUnknown
++				}
++				return &runtimecontract.Sandbox{
++					Config:      fastletapi.RuntimeSandboxConfig{Identity: id},
++					Observation: runtimecontract.RuntimeObservation{State: state},
++				}, nil
++			}
++			rt.mu.Unlock()
++
++			heartbeat, cancelHeartbeat := context.WithCancel(t.Context())
++			defer cancelHeartbeat()
++			var calls atomic.Int32
++			publisher.mu.Lock()
++			publisher.suspendHook = func(ctx context.Context) error {
++				return tt.suspend(ctx, cancelHeartbeat, int(calls.Add(1)))
++			}
++			publisher.mu.Unlock()
++			suspended := func() bool {
++				publisher.mu.Lock()
++				defer publisher.mu.Unlock()
++				for _, route := range publisher.removed {
++					if route.SandboxUID == unverifiedUID && route.Suspended {
++						return true
++					}
++				}
++				return false
++			}
++			retryIdle := func() bool {
++				manager.mu.RLock()
++				defer manager.mu.RUnlock()
++				return !manager.routeSuspendRetrying
++			}
++
++			manager.GetSandboxStatuses(heartbeat)
++			assert.True(t, manager.Ready(), "one Sandbox's suspension failure must not revoke Fastlet route readiness")
++			assert.Equal(t, tt.wantSuspendedFirstBeat, suspended(), "route suspended after first heartbeat")
++
++			statuses := manager.GetSandboxStatuses(t.Context())
++			require.Len(t, statuses, 2)
++			for _, status := range statuses {
++				switch status.SandboxID {
++				case siblingUID:
++					assert.Equal(t, fastletapi.RuntimeStateReady, status.Runtime.State)
++					assert.Equal(t, fastletapi.DataPlaneStateReady, status.DataPlane.State, status.DataPlane.Message)
++				case unverifiedUID:
++					assert.Equal(t, fastletapi.RuntimeStateUnavailable, status.Runtime.State)
++					assert.Equal(t, fastletapi.DataPlaneStateUnavailable, status.DataPlane.State)
++				}
++			}
++			require.Eventually(t, suspended, time.Second, 5*time.Millisecond,
++				"a later heartbeat must suspend the unverified Sandbox's route")
++			require.Eventually(t, retryIdle, time.Second, 5*time.Millisecond)
++
++			want := calls.Load()
++			manager.GetSandboxStatuses(t.Context())
++			require.Eventually(t, retryIdle, time.Second, 5*time.Millisecond)
++			assert.Equal(t, want, calls.Load(), "a completed suspension must not be retried")
++		})
++	}
++}
++
++// A suspension that finishes after its owner was replaced must leave the newer
++// owner's queued retry in place, whether the stale attempt failed or not.
++func TestBackendStaleRouteSuspensionKeepsNewerOwnerQueued(t *testing.T) {
++	tests := []struct {
++		name     string
++		staleErr error
++	}{
++		{name: "stale attempt fails", staleErr: errors.New("proxy unavailable")},
++		{name: "stale attempt succeeds", staleErr: nil},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			rt := &fakeBackendRuntime{}
++			publisher := &admissionRoutePublisher{}
++			manager, err := NewSandboxManagerWithBackend(
++				runtimecontract.Backend{Runtime: rt, Capabilities: runtimecontract.Capabilities{Access: rt}},
++				readyProbe,
++				SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", RoutePublisher: publisher},
++			)
++			require.NoError(t, err)
++			req := ensureRequest("sb-replaced", 1, 1)
++			uid := req.Identity.SandboxUID
++			_, err = manager.CreateSandbox(t.Context(), req)
++			require.NoError(t, err)
++			require.Eventually(t, func() bool {
++				manager.mu.RLock()
++				defer manager.mu.RUnlock()
++				return manager.sandboxes[uid].Phase == sandboxStateRunning
++			}, time.Second, 5*time.Millisecond)
++
++			manager.mu.Lock()
++			stale := manager.sandboxes[uid]
++			stale.Phase = sandboxStateRuntimeUnavailable
++			manager.mu.Unlock()
++			newer := &SandboxMetadata{}
++			publisher.mu.Lock()
++			publisher.suspendHook = func(context.Context) error {
++				manager.mu.Lock()
++				*newer = *stale
++				manager.sandboxes[uid] = newer
++				manager.routeSuspendRetry[uid] = newer
++				manager.mu.Unlock()
++				return tt.staleErr
++			}
++			publisher.mu.Unlock()
++
++			manager.suspendUnavailableRoute(t.Context(), uid, stale)
++			manager.mu.RLock()
++			got := manager.routeSuspendRetry[uid]
++			manager.mu.RUnlock()
++			assert.Same(t, newer, got, "the stale owner must not replace or drop the newer owner's retry")
++		})
++	}
++}
++
++// A suspension that completes while the same owner goes through promotion and a
++// new outage must not drop the retry queued by that newer outage.
++func TestBackendRouteSuspensionCompletionKeepsLaterOutageRetry(t *testing.T) {
++	rt := &fakeBackendRuntime{}
++	publisher := &admissionRoutePublisher{}
++	manager, err := NewSandboxManagerWithBackend(
++		runtimecontract.Backend{Runtime: rt, Capabilities: runtimecontract.Capabilities{Access: rt}},
++		readyProbe,
++		SandboxManagerConfig{Capacity: 1, FastletPodUID: "pod-uid-a", RoutePublisher: publisher},
++	)
++	require.NoError(t, err)
++	req := ensureRequest("sb-flapping", 1, 1)
++	uid := req.Identity.SandboxUID
++	_, err = manager.CreateSandbox(t.Context(), req)
++	require.NoError(t, err)
++	require.Eventually(t, func() bool {
++		manager.mu.RLock()
++		defer manager.mu.RUnlock()
++		return manager.sandboxes[uid].Phase == sandboxStateRunning
++	}, time.Second, 5*time.Millisecond)
++	manager.mu.Lock()
++	owner := manager.sandboxes[uid]
++	owner.Phase = sandboxStateRuntimeUnavailable
++	manager.mu.Unlock()
++
++	inFirst, releaseFirst := make(chan struct{}), make(chan struct{})
++	var calls atomic.Int32
++	publisher.mu.Lock()
++	publisher.suspendHook = func(context.Context) error {
++		if calls.Add(1) == 1 {
++			close(inFirst)
++			<-releaseFirst
++			return nil
++		}
++		return errors.New("proxy unavailable")
++	}
++	publisher.mu.Unlock()
++	firstDone := make(chan struct{})
++	go func() {
++		defer close(firstDone)
++		manager.suspendUnavailableRoute(t.Context(), uid, owner)
++	}()
++
++	// Hold mu so the first attempt stops before its queue update, then see
++	// whether the newer outage's route work can still take routeMu.
++	<-inFirst
++	manager.mu.Lock()
++	close(releaseFirst)
++	interleaved := false
++	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
++		if manager.routeMu.TryLock() {
++			interleaved = true
++			break
++		}
++	}
++	if interleaved {
++		// Promotion, route resumption, and the newer failed suspension all
++		// complete here; only their queued retry matters to this test.
++		manager.routeSuspendRetry[uid] = owner
++		manager.routeMu.Unlock()
++	}
++	manager.mu.Unlock()
++	<-firstDone
++	if !interleaved {
++		manager.suspendUnavailableRoute(t.Context(), uid, owner)
++	}
++
++	manager.mu.RLock()
++	got := manager.routeSuspendRetry[uid]
++	manager.mu.RUnlock()
++	assert.Same(t, owner, got, "the newer outage's failed suspension must stay queued")
++}
+diff --git a/internal/fastlet/sandbox/manager.go b/internal/fastlet/sandbox/manager.go
+index bf72eece..c7ccff27 100644
+--- a/internal/fastlet/sandbox/manager.go
++++ b/internal/fastlet/sandbox/manager.go
+@@ -124,6 +124,10 @@ type SandboxManager struct {
+ 	// terminalFailureWorkers reclaim an unexpectedly exited runtime without
+ 	// deleting the durable identity that the Controller still has to observe.
+ 	terminalFailureWorkers map[string]*SandboxMetadata
++	// routeSuspendRetry holds RuntimeUnavailable owners whose proxy route
++	// suspension failed; heartbeats retry it.
++	routeSuspendRetry    map[string]*SandboxMetadata
++	routeSuspendRetrying bool
+ 	// imageBootWorkers drives cold Sandboxes from the image-pending phase to
+ 	// a committed runtime: once the async artifact delivery reports
+ 	// Delivered, the worker boots the runtime (EnsureSandbox) and commits it
+@@ -248,6 +252,7 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
+ 		reaping:                make(map[string]*reapingEntry),
+ 		reapingChanged:         make(chan struct{}),
+ 		terminalFailureWorkers: make(map[string]*SandboxMetadata),
++		routeSuspendRetry:      make(map[string]*SandboxMetadata),
+ 		imageBootWorkers:       make(map[string]imageBootWorker),
+ 		runtimeMessages:        make(map[string]string),
+ 		sandboxes:              make(map[string]*SandboxMetadata),
+@@ -660,7 +665,8 @@ func canPreserveConfirmedExit(phase string) bool {
+ // unverified observation (ObservationUnknown/ObservationStarting) without
+ // RecoveryRequired. When suspendRoute is true it also reversibly suspends the
+ // proxy route so InspectSandbox, Create(READY), heartbeats, and proxy traffic
+-// share one coherent fence without tombstoning RouteGeneration.
++// share one coherent fence without tombstoning RouteGeneration. A failed
++// suspension stays scoped to this Sandbox and is retried by heartbeats.
+ func (m *SandboxManager) markRuntimeUnavailable(ctx context.Context, sandboxID string, identity fastletapi.SandboxIdentity, message string, suspendRoute bool) {
+ 	m.mu.Lock()
+ 	metadata := m.sandboxes[sandboxID]
+@@ -678,10 +684,7 @@ func (m *SandboxManager) markRuntimeUnavailable(ctx context.Context, sandboxID s
+ 	m.signalReadinessChangedLocked()
+ 	m.mu.Unlock()
+ 	if suspendRoute {
+-		if err := m.suspendRecoveryRoute(ctx, metadata); err != nil {
+-			m.MarkProxyRouteUnavailable()
+-			klog.FromContext(ctx).Error(err, "cannot suspend route for unverified Sandbox", "sandboxUID", sandboxID)
+-		}
++		m.suspendUnavailableRoute(ctx, sandboxID, metadata)
+ 	}
+ }
+ 
+@@ -803,6 +806,7 @@ func (m *SandboxManager) GetSandboxStatuses(ctx context.Context) []fastletapi.Sa
+ 	}
+ 	proxyReady := m.routePublisher == nil || m.routeReady
+ 	m.mu.RUnlock()
++	m.retryRouteSuspensions(ctx)
+ 
+ 	result := make([]fastletapi.SandboxStatus, 0, len(snapshots))
+ 	for sandboxID, meta := range snapshots {
+diff --git a/internal/fastlet/sandbox/route_lifecycle.go b/internal/fastlet/sandbox/route_lifecycle.go
+index ab5fcc2f..b04d09ab 100644
+--- a/internal/fastlet/sandbox/route_lifecycle.go
++++ b/internal/fastlet/sandbox/route_lifecycle.go
+@@ -4,17 +4,23 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"maps"
+ 	"slices"
+ 	"time"
+ 
+ 	"k8s.io/klog/v2"
+ 
+ 	dataplane "fast-sandbox/internal/dataplane/contract"
++	"fast-sandbox/internal/observability"
+ 	actionapi "fast-sandbox/internal/protocol/action"
+ 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+ 	runtimecontract "fast-sandbox/internal/runtime/contract"
+ )
+ 
++// routeSuspendTimeout bounds one Fastlet Proxy route suspension, a local
++// snapshot read plus one write; a timed-out attempt is retried.
++const routeSuspendTimeout = time.Second
++
+ // ReconcileProxyRoutes is invoked after Fastlet Proxy reconnects. It rebuilds
+ // the volatile RouteStore from runtime-backed manager state and is the only
+ // operation that restores route readiness after a proxy control disconnect.
+@@ -427,6 +433,11 @@ func (m *SandboxManager) suspendRecoveryRoute(ctx context.Context, metadata *San
+ 	}
+ 	m.routeMu.Lock()
+ 	defer m.routeMu.Unlock()
++	return m.suspendRecoveryRouteLocked(ctx, metadata)
++}
++
++// suspendRecoveryRouteLocked is suspendRecoveryRoute for callers holding routeMu.
++func (m *SandboxManager) suspendRecoveryRouteLocked(ctx context.Context, metadata *SandboxMetadata) error {
+ 	m.mu.RLock()
+ 	current := m.sandboxes[metadata.Config.Identity.SandboxUID] == metadata &&
+ 		runtimeLiveRecoveryPhase(metadata.Phase) &&
+@@ -441,6 +452,59 @@ func (m *SandboxManager) suspendRecoveryRoute(ctx context.Context, metadata *San
+ 	return m.suspendRoute(ctx, suspendedRoutePublication(identity))
+ }
+ 
++// suspendUnavailableRoute suspends an unverified Sandbox's route on a detached context. A failure queues a
++// retry for this owner only; the queue changes under routeMu so a stale attempt cannot drop a newer retry.
++func (m *SandboxManager) suspendUnavailableRoute(ctx context.Context, sandboxID string, metadata *SandboxMetadata) {
++	if m.routePublisher == nil {
++		return
++	}
++	suspendCtx, cancel := context.WithTimeout(
++		observability.InheritTrace(observability.DetachRequest(ctx), ctx), routeSuspendTimeout)
++	defer cancel()
++	m.routeMu.Lock()
++	err := m.suspendRecoveryRouteLocked(suspendCtx, metadata)
++	m.mu.Lock()
++	repeated := m.routeSuspendRetry[sandboxID] == metadata
++	if err != nil && m.sandboxes[sandboxID] == metadata {
++		m.routeSuspendRetry[sandboxID] = metadata
++	} else if err == nil && repeated {
++		delete(m.routeSuspendRetry, sandboxID)
++	}
++	m.mu.Unlock()
++	m.routeMu.Unlock()
++	if err == nil {
++		return
++	}
++	logger := klog.FromContext(ctx)
++	if repeated {
++		logger.V(2).Info("route suspension for unverified Sandbox still failing", "sandboxUID", sandboxID, "err", err)
++		return
++	}
++	logger.Error(err, "cannot suspend route for unverified Sandbox; retrying from heartbeats", "sandboxUID", sandboxID)
++}
++
++// retryRouteSuspensions retries queued suspensions in one background worker so a stalled
++// proxy cannot stall heartbeats. A promoted, replaced, or deleted owner leaves the queue.
++func (m *SandboxManager) retryRouteSuspensions(ctx context.Context) {
++	m.mu.Lock()
++	if m.routeSuspendRetrying || len(m.routeSuspendRetry) == 0 {
++		m.mu.Unlock()
++		return
++	}
++	m.routeSuspendRetrying = true
++	pending := maps.Clone(m.routeSuspendRetry)
++	m.mu.Unlock()
++	ctx = observability.DetachRequest(ctx)
++	go func() {
++		for sandboxID, metadata := range pending {
++			m.suspendUnavailableRoute(ctx, sandboxID, metadata)
++		}
++		m.mu.Lock()
++		m.routeSuspendRetrying = false
++		m.mu.Unlock()
++	}()
++}
++
+ func (m *SandboxManager) suspendRoute(ctx context.Context, publication RoutePublication) error {
+ 	publisher, ok := m.routePublisher.(dataplane.RecoveryRoutePublisher)
+ 	if !ok {
