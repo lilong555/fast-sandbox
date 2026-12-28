@@ -1,0 +1,129 @@
+name: Source pool and automatic selection with a reapplied matching template
+'on':
+  push:
+    branches:
+    - validation/reapply-3542-a
+permissions:
+  contents: read
+jobs:
+  controller:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/reapply
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/reapply "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: ed4517460ea0030e3122087e7e879dee3917c0cf
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Prepare the current PR and Kubernetes 1.36.2
+      run: |-
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = ed4517460ea0030e3122087e7e879dee3917c0cf
+        git apply --index "$RUNNER_TEMP/checks/reapply-test.diff"
+        git diff --cached --check
+        make -C kubernetes setup-envtest ENVTEST_K8S_VERSION=1.36.2
+        cd kubernetes
+        echo "KUBEBUILDER_ASSETS=$(bin/setup-envtest use 1.36.2 --bin-dir "$PWD/bin" -p path)" >> "$GITHUB_ENV"
+    - name: Observe scale and handback on the original production code
+      run: |
+        set -euo pipefail
+        cd kubernetes
+        out="$RUNNER_TEMP/unedited.log"
+        rc=0
+        go test -v -count=1 -run '^TestControllers$' ./internal/controller -ginkgo.no-color -ginkgo.focus='keeps the original allocation after a poolRef edit' >"$out" 2>&1 || rc=$?
+        grep -E 'auto-assignment template|Ran [0-9]+ of|Failed|failed|FAIL|Timed out|Got unexpected|length|original allocation' "$out" |tail -17 || true
+        tail -36 "$out"
+        test "$rc" != 0
+        grep -F 'when the auto-assignment template is reapplied' "$out"
+        grep -E 'Timed out|Expected|expected' "$out" |tail -6
+    - name: Verify the allocation and source on both edits
+      run: |
+        set -euo pipefail
+        git apply --index "$RUNNER_TEMP/checks/reapply-change.diff"
+        git diff --cached --check
+        git diff --cached --stat
+        git write-tree
+        cd kubernetes
+        for trial in 1 2 3;do
+          go test -v -count=1 -run '^TestControllers$' ./internal/controller -ginkgo.no-color -ginkgo.focus='keeps the original allocation after a poolRef edit|should GC allocation when a pooled BatchSandbox detaches' >"$RUNNER_TEMP/focused-$trial.log" 2>&1 || { tail -55 "$RUNNER_TEMP/focused-$trial.log"; exit 1; }
+          grep -E 'Ran [0-9]+ of|SUCCESS|[0-9] Passed|^ok' "$RUNNER_TEMP/focused-$trial.log"|tail -6
+        done
+    - name: Complete Kubernetes suite
+      run: |
+        make -C kubernetes test ENVTEST_K8S_VERSION=1.36.2
+        git diff --exit-code -- kubernetes/internal
+  kind:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/reapply
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/reapply "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 614dca01e248af8c9ada1aabb581a07b024c54ca
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build controller
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = 614dca01e248af8c9ada1aabb581a07b024c54ca
+        git apply --index "$RUNNER_TEMP/checks/3542.diff"
+        test "$(git write-tree)" = 3a3104a74b6e644069ac406f37d3d807e6697696
+        go build -C kubernetes -o "$RUNNER_TEMP/manager-submitted" ./cmd/controller
+        git apply --index "$RUNNER_TEMP/checks/reapply-change.diff"
+        go build -C kubernetes -o "$RUNNER_TEMP/manager-candidate" ./cmd/controller
+        git apply -R --index "$RUNNER_TEMP/checks/reapply-change.diff"
+        git apply --index "$RUNNER_TEMP/checks/4286.diff"
+        test "$(git write-tree)" = 53b9d943afea65d23958f0ac7827d943bdd8685e
+        go build -C kubernetes -o "$RUNNER_TEMP/manager-pair" ./cmd/controller
+        git apply --index "$RUNNER_TEMP/checks/reapply-change.diff"
+        git diff --cached --check
+        go build -C kubernetes -o "$RUNNER_TEMP/manager-guard" ./cmd/controller
+    - name: Start a single-node cluster
+      run: |-
+        curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+        echo '517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind' | sha256sum -c -
+        chmod +x /tmp/kind
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+        kubectl create -f kubernetes/config/crd/bases/
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+        pause=$(docker exec kind-control-plane crictl images | awk '$1 ~ /\/pause$/ && $2 != "<none>" && !seen {print $1 ":" $2;seen=1}')
+        test -n "$pause"
+        echo "PAUSE=$pause" >> "$GITHUB_ENV"
+    - name: Check live Pod UIDs, competing allocations and finalizer removal across restarts
+      env:
+        SCENARIO: main
+        POD_NAMESPACE: default
+      run: python3 -u "$RUNNER_TEMP/checks/requests.py"
+    - name: Diagnostics
+      if: failure()
+      run: |-
+        kubectl get pools,batchsandboxes,pods -A -o wide || true
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -35 || true
+        grep -Eiv 'password|secret|token|bearer|keydata|credential' "$RUNNER_TEMP/manager.log" | tail -40 | cut -c1-310 || true
+    - if: always()
+      name: Remove disposable cluster
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
