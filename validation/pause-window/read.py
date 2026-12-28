@@ -10,7 +10,7 @@ def interval(a,b):
  return round((float(events[end][1])-float(events[start][1]))*1000,2)
 out={"sample":name}
 for key,action,wait,pattern in [
- ("pause","pause","sandbox_paused",r"pause->Paused \(checkpoint durable\) (\d+)ms"),
+ ("pause","pause","sandbox_paused",r"pause->Paused \((?:checkpoint durable|resumable)\) (\d+)ms"),
  ("resume","resume","sandbox_running",r"resume->Running \(checkpoint restored\) (\d+)ms")]:
  actual=interval(action,wait)
  logged=int(re.search(pattern,log)[1])

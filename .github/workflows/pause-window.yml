@@ -2,7 +2,7 @@ name: OpenSandbox pause, gateway probes and resume on Firecracker
 'on':
   push:
     branches:
-    - validation/pause-window-614dca0-a
+    - validation/pause-window-614dca0-b
 permissions:
   contents: read
 jobs:
@@ -28,6 +28,22 @@ jobs:
       run: bash setup.sh
     - name: Measure the actual CLI invocations and state waits
       run: bash check.sh
+    - name: Time real agent rounds across the server, FastPath, Firecracker and signed
+        gateway
+      if: always() && !cancelled()
+      run: 'test -e "$RUNNER_TEMP/round/ready" || exit 1
+
+        source "$RUNNER_TEMP/round/env"
+
+        source "$OSB/scripts/fast-sandbox-env/lib.sh"
+
+        require_template_id
+
+        test -z "$(kubectl -n "$RESOURCE_NS" get sandboxes.sandbox.fast.io -o name)"
+
+        prune_artifact_store
+
+        python3 rounds.py'
     - name: Release the test environment
       if: always()
       run: bash clean.sh

@@ -26,3 +26,4 @@ wait_for() {
   esac
 }
 pause_resume_verify
+test -z "$(kubectl -n "$RESOURCE_NS" get sandboxes.sandbox.fast.io --no-headers -o name)"
