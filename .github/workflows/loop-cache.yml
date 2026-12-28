@@ -1,8 +1,8 @@
-name: Pinned native template and single-slot Fastlet, 12 pairs of XFS loop modes
+name: Agent calls on a single eight-slot Fastlet using the OpenSandbox pin
 'on':
   push:
     branches:
-    - validation/default-disk-e0ff7e4-a
+    - validation/eight-slot-e0ff7e4-a
 permissions:
   contents: read
 jobs:
@@ -26,14 +26,14 @@ jobs:
     - uses: astral-sh/setup-uv@v7
     - name: Set up the CLI, server, gateway, Kind, KVM, XFS and RustFS
       run: bash setup.sh
-    - name: Alternate direct and buffered loop IO, 24 pause requests and cleanup
-      run: bash disk.sh
+    - name: Check 1, 4 and 8 live guests, concurrent pauses and remaining neighbors
+      run: bash eight.sh
     - name: Release the test environment
       if: always()
       run: bash clean.sh
     - uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: single-slot-default-disk
+        name: eight-slot
         path: ${{ runner.temp }}/evidence
         retention-days: 7

@@ -66,3 +66,13 @@ lib = start.with_name("lib.sh")
 lib.write_text(lib.read_text().replace('SERVER_API_KEY="fast-sandbox-env"', 'SERVER_API_KEY="$NATIVE_API_KEY"'))
 rep('expected_blocks=$((expected_blocks + (size + 4194303) / 4194304))','log "p2p evidence object=$object bytes=$size"\n\t\texpected_blocks=$((expected_blocks + (size + 4194303) / 4194304))')
 start.write_text(source)
+
+# Keep the eight-slot memory and CPU limits. Fit the CPU scheduling request on a four-vCPU runner.
+path = start.parent / "manifests/pool/firecracker-egress-pool.yaml"
+manifest = path.read_text()
+key = '        image: "@FASTLET_IMAGE@"'
+assert manifest.count(key) == 1
+path.write_text(manifest.replace(key, key + """
+        resources:
+          requests:
+            cpu: 1000m"""))

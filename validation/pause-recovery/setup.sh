@@ -4,7 +4,7 @@ set -euo pipefail
 test -c /dev/kvm; test -c /dev/net/tun
 unset GH_TOKEN GITHUB_TOKEN
 export W="$RUNNER_TEMP/round" E="$RUNNER_TEMP/evidence"
-export WORK="$W/stack" KIND_SINGLE=1 MAX_SANDBOXES_PER_POD=1 WARM_IMAGES=1 OCI_STACK=0
+export WORK="$W/stack" KIND_SINGLE=1 MAX_SANDBOXES_PER_POD=8 WARM_IMAGES=0 XFS_SIZE=80G OCI_STACK=0
 export KIND_CLUSTER=native-latency FSB_GOPROXY=https://proxy.golang.org,direct
 export FSB_DIR="$WORK/fast-sandbox" KUBECONFIG="$W/kubeconfig"
 export EGRESS_IMAGE=opensandbox/egress:probe
@@ -22,7 +22,7 @@ if ! command -v mkfs.xfs; then sudo apt-get -qq -o Acquire::Retries=3 update; su
 if ! grep -qw xfs /proc/filesystems; then sudo modprobe xfs || grep -q xfs /proc/filesystems;fi
 git init -q "$OSB"
 git -C "$OSB" remote add origin https://github.com/opensandbox-group/OpenSandbox.git
-git -C "$OSB" fetch -q --no-tags --depth 1 origin 597d80c7199a19789ce1f26f412508f9769db173
+git -C "$OSB" fetch -q --no-tags --depth 1 origin 61aac3fe51c0a3a532048275e77d5b9e2321c839
 git -C "$OSB" checkout --detach -q FETCH_HEAD
 git -C "$OSB" rev-parse HEAD |tee "$E/opensandbox"
 grep -Fx "commit: e0ff7e48eb6f3c74d634d26641acaece7da74563" "$OSB/manifests/third-party/fast-sandbox.commit"
@@ -49,10 +49,12 @@ test "$(cat "$E/fast-sandbox")" = e0ff7e48eb6f3c74d634d26641acaece7da74563
 df -h / /var/lib/fast-sandbox
 kubectl -n opensandbox-dataplane get sandboxpool -o custom-columns=NAME:.metadata.name,MAX:.spec.maxSandboxesPerPod
 kubectl -n opensandbox-dataplane get sandboxtemplate -o custom-columns=NAME:.metadata.name,STATUS:.status.phase
-test "$(kubectl -n opensandbox-dataplane get sandboxpool -o json|jq -r '.items[0].spec.maxSandboxesPerPod')" = "1"
+test "$(kubectl -n opensandbox-dataplane get sandboxpool -o json|jq -r '.items[0].spec.maxSandboxesPerPod')" = "8"
 test "$(kubectl -n opensandbox-dataplane get pods -l app=sandbox-fastlet -o json|jq -r '.items | length')" = "1"
 kubectl -n opensandbox-dataplane get sandboxtemplate -o json |jq -er '.items[] | {requested:.spec.output.rootfsSize,memory:.spec.machine.memory,phase:.status.phase}' |tee "$E/template.json"
 jq -e '.requested != null and .phase == "Succeeded"' "$E/template.json"
-grep -E 'p2p evidence' "$W/start.log"|tee "$E/artifact.log"
+kubectl -n opensandbox-dataplane get pods -l app=sandbox-fastlet -o json|jq -e '.items[0].spec.containers[]|select(.name=="fastlet")|.resources' |tee "$E/fastlet.json"
+test "$(kubectl -n opensandbox-dataplane get sandboxpool -o json|jq '.items[0].spec.warmImages|length')" = "0"
+nproc
 sudo losetup --list -O NAME,DIO,LOG-SEC "$(findmnt -n -o SOURCE /var/lib/fast-sandbox)" || true
 touch "$W/ready"
