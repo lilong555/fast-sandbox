@@ -1,0 +1,85 @@
+name: Firecracker template delivery after cache eviction
+'on':
+  push:
+    branches:
+    - validation/replay-298-a1cc94c-a
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/cache-replay
+    - run: cp -r validation/cache-replay "$RUNNER_TEMP/"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/fast-sandbox
+        ref: 73595261578818bfdd81a248fa292c361d9cf0b9
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Check the baseline and add the two probes
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = 73595261578818bfdd81a248fa292c361d9cf0b9
+        probe="$RUNNER_TEMP/cache-replay"
+        cp "$probe/replay_test.go" internal/runtime/firecracker/agent/server/replay_probe_test.go
+        cp "$probe/driver_replay_test.go" internal/runtime/firecracker/replay_delivery_probe_test.go
+        cat > "$RUNNER_TEMP/check" <<'SH'
+        set -euo pipefail
+        name=$1
+        shift
+        out="$RUNNER_TEMP/$name.log"
+        echo "Variant: $name"
+        if ! "$@" >"$out" 2>&1; then
+          grep -E 'PIN_DELIVERY|REPLAY |FAIL|Error: |WARNING: DATA RACE|expected: |actual  : ' "$out" |tail -20
+          tail -45 "$out"
+          exit 1
+        fi
+        grep -E '^PIN_DELIVERY |^REPLAY |^ok[[:space:]]|^--- PASS: Test(PlainWaiter|PinnedAndPlain|ConcurrentEnsures|EnsureWaiter)' "$out"
+        SH
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache-dependency-path: go.sum
+    - name: "Main \u2014 verify replay conflicts and delivery recovery"
+      run: |
+        set -euo pipefail
+        bash "$RUNNER_TEMP/check" base go test -v -count=3 -run '^TestReplayDeliveryAfterGC$/stablefalse$' ./internal/runtime/firecracker
+        bash "$RUNNER_TEMP/check" original go test -v -count=3 -run '^TestConcurrentPinnedReplay$' ./internal/runtime/firecracker/agent/server
+    - name: "PR 298 \u2014 measure overlapping delivery attempts with separate Fastlet identities"
+      run: |
+        set -euo pipefail
+        git apply --index "$RUNNER_TEMP/cache-replay/298.diff"
+        test "$(git write-tree)" = e57f54cf7242f7ce6124993340dfd8c7841a0a9e
+        export OBSERVE_ONLY=1 LONG_REPLAY=1
+        bash "$RUNNER_TEMP/check" pr298 go test -v -count=5 -run '^TestReplayDeliveryAfterGC$' ./internal/runtime/firecracker
+        grep -E 'clients=2 lag_ms=0 delay_ms=3 deadline_ms=5000 stable=false gets=[0-9]{3,} .*expired=2' "$RUNNER_TEMP/pr298.log"
+    - name: "PR 298 \u2014 verify HTTP responses after journal recovery"
+      run: |
+        set -euo pipefail
+        out="$RUNNER_TEMP/uds.log"
+        if go test -v -count=3 -run '^TestConcurrentPinnedReplay$' ./internal/runtime/firecracker/agent/server >"$out" 2>&1; then
+          cat "$out"
+          exit 1
+        fi
+        grep -E '^REPLAY |^--- FAIL:' "$out"
+        grep -E '^REPLAY 2 3 [0-9]+ [0-9]+ .0 0.' "$out"
+        grep -E '^REPLAY 1 3 1 [0-9]+ .409.' "$out"
+    - name: Return the digest used by the shared call and repeat both probes
+      run: |
+        set -euo pipefail
+        git apply --index "$RUNNER_TEMP/cache-replay/298-fix.diff"
+        git diff --cached --check
+        export LONG_REPLAY=1
+        bash "$RUNNER_TEMP/check" digest go test -v -count=5 -run '^TestReplayDeliveryAfterGC$' ./internal/runtime/firecracker
+        bash "$RUNNER_TEMP/check" status go test -v -count=5 -run '^TestConcurrentPinnedReplay$' ./internal/runtime/firecracker/agent/server
+    - name: Run race checks for single-writer, cancellation, mixed digests and recovery
+      run: |
+        set -euo pipefail
+        bash "$RUNNER_TEMP/check" race go test -race -v -count=3 -run 'Test(ReplayDeliveryAfterGC|ConcurrentPinnedReplay|ConcurrentEnsures|EnsureWaiter|PinnedAndPlain|PlainWaiter|ServerPinImageReplay|PinReplayRejects)' ./internal/runtime/firecracker/agent/server ./internal/runtime/firecracker
+        go test -race ./internal/runtime/firecracker/agent/...
+    if: github.repository == 'lilong555/fast-sandbox'

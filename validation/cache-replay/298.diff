@@ -1,0 +1,607 @@
+diff --git a/go.mod b/go.mod
+index d4b21eab..be5ba937 100644
+--- a/go.mod
++++ b/go.mod
+@@ -28,6 +28,7 @@ require (
+ 	go.opentelemetry.io/otel/sdk v1.47.0
+ 	go.opentelemetry.io/otel/trace v1.47.0
+ 	go.opentelemetry.io/proto/otlp v1.11.0
++	golang.org/x/sync v0.24.0
+ 	golang.org/x/sys v0.49.0
+ 	golang.org/x/time v0.15.0
+ 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260928230214-8a89bd6388cc
+@@ -135,7 +136,6 @@ require (
+ 	go.yaml.in/yaml/v3 v3.0.5 // indirect
+ 	golang.org/x/net v0.62.0 // indirect
+ 	golang.org/x/oauth2 v0.36.0 // indirect
+-	golang.org/x/sync v0.24.0 // indirect
+ 	golang.org/x/term v0.47.0 // indirect
+ 	golang.org/x/text v0.43.0 // indirect
+ 	gomodules.xyz/jsonpatch/v2 v2.5.0 // indirect
+diff --git a/internal/runtime/firecracker/agent/cache.go b/internal/runtime/firecracker/agent/cache.go
+index 1b7be7a4..9e07a7b3 100644
+--- a/internal/runtime/firecracker/agent/cache.go
++++ b/internal/runtime/firecracker/agent/cache.go
+@@ -387,6 +387,11 @@ func stageFile(ctx context.Context, c *Client, dir, storeKey string, file native
+ 	// post-rename stat identity is derived from its open descriptor (fstat)
+ 	// rather than re-stating target by name.
+ 	PrepareCommittedCacheFile(tmp.Name())
++	// Make the verified bytes durable before the name commits them; the
++	// directory fsync in commitManifest covers the rename itself.
++	if err := fsyncFile(tmp); err != nil {
++		return err
++	}
+ 	if err := os.Rename(tmp.Name(), target); err != nil {
+ 		return err
+ 	}
+@@ -437,7 +442,9 @@ func copySparse(output *os.File, input io.Reader) (int64, error) {
+ 
+ // commitManifest writes the downloaded manifest as the pull commit point:
+ // its presence with matching files means the pull is complete. The write is
+-// atomic so a crash never leaves a half-written manifest.
++// atomic so a crash never leaves a half-written manifest, and durable: the
++// manifest is fsynced before its rename, and one directory fsync after it
++// persists the artifact renames of stageFile and the commit point together.
+ func commitManifest(dir string, payload []byte) error {
+ 	tmp, err := os.CreateTemp(dir, manifestName+".tmp-*")
+ 	if err != nil {
+@@ -456,13 +463,19 @@ func commitManifest(dir string, payload []byte) error {
+ 	if err := tmp.Chmod(cacheFileMode); err != nil {
+ 		return err
+ 	}
++	if err := fsyncFile(tmp); err != nil {
++		return err
++	}
+ 	// Flush before the rename so the committed name never points at a
+ 	// half-written file; the deferred cleanup skips the already-closed file.
+ 	if err := tmp.Close(); err != nil {
+ 		return err
+ 	}
+ 	closed = true
+-	return os.Rename(tmp.Name(), filepath.Join(dir, manifestName))
++	if err := os.Rename(tmp.Name(), filepath.Join(dir, manifestName)); err != nil {
++		return err
++	}
++	return fsyncDir(dir)
+ }
+ 
+ // fileMatches reports whether the file exists with the expected size and
+diff --git a/internal/runtime/firecracker/agent/durable.go b/internal/runtime/firecracker/agent/durable.go
+new file mode 100644
+index 00000000..837b8f66
+--- /dev/null
++++ b/internal/runtime/firecracker/agent/durable.go
+@@ -0,0 +1,44 @@
++package agent
++
++import "os"
++
++// The node cache commits a set with renames: every artifact is renamed into
++// place, then manifest.json, the commit point. A rename is atomic but not
++// durable on its own: after a power loss the filesystem may persist the
++// renamed names before the data blocks behind them, leaving a committed
++// manifest that points at zero-length or torn files. Every cache commit
++// therefore fsyncs each file before its rename and the directory after the
++// renames. fsyncFile and fsyncDir are variables so tests can observe what a
++// commit makes durable.
++var (
++	fsyncFile = func(file *os.File) error { return file.Sync() }
++	fsyncDir  = syncDirectory
++)
++
++// syncDirectory fsyncs a directory so the renames into it are durable.
++func syncDirectory(dir string) error {
++	handle, err := os.Open(dir)
++	if err != nil {
++		return err
++	}
++	defer handle.Close()
++	return handle.Sync()
++}
++
++// SyncCacheFile fsyncs the data and metadata of a file that is about to be
++// renamed into the node cache. Callers that commit cache entries outside the
++// pull path (the driver's same-node snapshot cache) use it so their commits
++// are as durable as a pull.
++func SyncCacheFile(path string) error {
++	handle, err := os.Open(path)
++	if err != nil {
++		return err
++	}
++	defer handle.Close()
++	return fsyncFile(handle)
++}
++
++// SyncCacheDir fsyncs a cache directory after renames into it.
++func SyncCacheDir(dir string) error {
++	return fsyncDir(dir)
++}
+diff --git a/internal/runtime/firecracker/agent/durable_test.go b/internal/runtime/firecracker/agent/durable_test.go
+new file mode 100644
+index 00000000..d24264b7
+--- /dev/null
++++ b/internal/runtime/firecracker/agent/durable_test.go
+@@ -0,0 +1,107 @@
++package agent
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++// durabilityProbe replaces the fsync primitives for one test and records
++// what each commit synced and in which state the cache was at that moment.
++type durabilityProbe struct {
++	mu    sync.Mutex
++	files []string // base names of synced files
++	dirs  []string // synced directories
++	// committedAtFileSync records, per synced file, whether its committed
++	// cache name already existed when it was synced.
++	committedAtFileSync map[string]bool
++	// manifestAtDirSync records, per synced directory, whether the commit
++	// point existed when the directory was synced.
++	manifestAtDirSync map[string]bool
++}
++
++func installDurabilityProbe(t *testing.T) *durabilityProbe {
++	t.Helper()
++	probe := &durabilityProbe{committedAtFileSync: map[string]bool{}, manifestAtDirSync: map[string]bool{}}
++	previousFile, previousDir := fsyncFile, fsyncDir
++	fsyncFile = func(file *os.File) error {
++		base := filepath.Base(file.Name())
++		committed := strings.SplitN(base, ".tmp-", 2)[0]
++		_, err := os.Stat(filepath.Join(filepath.Dir(file.Name()), committed))
++		probe.mu.Lock()
++		probe.files = append(probe.files, base)
++		probe.committedAtFileSync[committed] = err == nil
++		probe.mu.Unlock()
++		return previousFile(file)
++	}
++	fsyncDir = func(dir string) error {
++		_, err := os.Stat(filepath.Join(dir, manifestName))
++		probe.mu.Lock()
++		probe.dirs = append(probe.dirs, dir)
++		probe.manifestAtDirSync[dir] = err == nil
++		probe.mu.Unlock()
++		return previousDir(dir)
++	}
++	t.Cleanup(func() { fsyncFile, fsyncDir = previousFile, previousDir })
++	return probe
++}
++
++func TestPullImageCommitIsDurable(t *testing.T) {
++	_, client, _, _ := publishFixture(t)
++	probe := installDurabilityProbe(t)
++	root := t.TempDir()
++
++	require.NoError(t, (&Client{s3: client}).PullImage(context.Background(), root, testImage))
++
++	dir := imageDir(root, testImage)
++	// Every artifact and the manifest are fsynced through their temporary
++	// file, before the committed name exists.
++	for _, name := range []string{"rootfs.img", "vmstate.snap", "memory.snap", manifestName} {
++		committed, synced := probe.committedAtFileSync[name]
++		require.True(t, synced, "%s is fsynced before its commit", name)
++		require.False(t, committed, "%s is fsynced before the rename commits it", name)
++	}
++	for _, base := range probe.files {
++		require.Contains(t, base, ".tmp-", "only temporary files are synced")
++	}
++	// One directory fsync after the commit point persists every rename.
++	require.Equal(t, []string{dir}, probe.dirs)
++	require.True(t, probe.manifestAtDirSync[dir], "the directory is synced after the manifest rename")
++}
++
++func TestPullImageResumeSyncsOnlyNewFiles(t *testing.T) {
++	_, client, _, artifacts := publishFixture(t)
++	root := t.TempDir()
++	dir := imageDir(root, testImage)
++	require.NoError(t, os.MkdirAll(dir, cacheDirMode))
++	// rootfs.img survived an interrupted pull: the resume keeps it and only
++	// syncs what it downloads, then commits the set with one directory sync.
++	require.NoError(t, os.WriteFile(filepath.Join(dir, "rootfs.img"), artifacts["rootfs.ext4"], cacheFileMode))
++	probe := installDurabilityProbe(t)
++
++	require.NoError(t, (&Client{s3: client}).PullImage(context.Background(), root, testImage))
++
++	_, resynced := probe.committedAtFileSync["rootfs.img"]
++	require.False(t, resynced, "a matching file kept by the resume is not rewritten")
++	for _, name := range []string{"vmstate.snap", "memory.snap", manifestName} {
++		_, synced := probe.committedAtFileSync[name]
++		require.True(t, synced, name)
++	}
++	require.Equal(t, []string{dir}, probe.dirs)
++}
++
++func TestPullImageFailsWhenCommitCannotSync(t *testing.T) {
++	_, client, _, _ := publishFixture(t)
++	root := t.TempDir()
++	previousDir := fsyncDir
++	fsyncDir = func(string) error { return os.ErrPermission }
++	t.Cleanup(func() { fsyncDir = previousDir })
++
++	err := (&Client{s3: client}).PullImage(context.Background(), root, testImage)
++	require.ErrorIs(t, err, os.ErrPermission, "a commit that cannot be made durable fails the pull")
++}
+diff --git a/internal/runtime/firecracker/agent/server/ensure_once_test.go b/internal/runtime/firecracker/agent/server/ensure_once_test.go
+new file mode 100644
+index 00000000..3ad7974d
+--- /dev/null
++++ b/internal/runtime/firecracker/agent/server/ensure_once_test.go
+@@ -0,0 +1,160 @@
++package server
++
++import (
++	"context"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++
++	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
++	agentstate "fast-sandbox/internal/runtime/firecracker/agent/state"
++)
++
++// gatedPuller blocks every pull until released (or its context ends), so a
++// test can hold one pull in flight while other ensures arrive.
++type gatedPuller struct {
++	pulls   atomic.Int64
++	started chan struct{}
++	release chan struct{}
++}
++
++func newGatedPuller() *gatedPuller {
++	return &gatedPuller{started: make(chan struct{}, 16), release: make(chan struct{})}
++}
++
++func (g *gatedPuller) pull(ctx context.Context, stateRoot, reference string) error {
++	g.pulls.Add(1)
++	g.started <- struct{}{}
++	select {
++	case <-g.release:
++		return seedCache(stateRoot, reference)
++	case <-ctx.Done():
++		return ctx.Err()
++	}
++}
++
++func (g *gatedPuller) PullImage(ctx context.Context, stateRoot, image string) error {
++	return g.pull(ctx, stateRoot, image)
++}
++
++func (g *gatedPuller) PullImageAtDigest(ctx context.Context, stateRoot, image, _ string) error {
++	return g.pull(ctx, stateRoot, image)
++}
++
++func (g *gatedPuller) PullCheckpoint(ctx context.Context, stateRoot, reference, _, _ string) error {
++	return g.pull(ctx, stateRoot, reference)
++}
++
++func newGatedService(t *testing.T) (*Service, *gatedPuller) {
++	t.Helper()
++	stateRoot := t.TempDir()
++	state, err := agentstate.New(stateRoot)
++	require.NoError(t, err)
++	t.Cleanup(func() { _ = state.Close() })
++	puller := newGatedPuller()
++	return NewService(puller, state, stateRoot), puller
++}
++
++func TestConcurrentEnsuresOfOneImageRunOnePull(t *testing.T) {
++	service, puller := newGatedService(t)
++	const callers = 8
++
++	errs := make(chan error, callers)
++	go func() { errs <- service.ensureImage(context.Background(), testImage, "") }()
++	<-puller.started
++	var joined sync.WaitGroup
++	for range callers - 1 {
++		joined.Add(1)
++		go func() {
++			joined.Done()
++			errs <- service.ensureImage(context.Background(), testImage, "")
++		}()
++	}
++	joined.Wait()
++	// Give the waiters time to reach the in-flight ensure; any that arrive
++	// after the release find the committed cache and pull nothing either.
++	time.Sleep(50 * time.Millisecond)
++	close(puller.release)
++	for range callers {
++		require.NoError(t, <-errs)
++	}
++	require.Equal(t, int64(1), puller.pulls.Load(), "concurrent ensures of one image share one pull")
++
++	// A different image is a different key and pulls on its own.
++	require.NoError(t, service.ensureImage(context.Background(), testImage+"-other", ""))
++	require.Equal(t, int64(2), puller.pulls.Load())
++}
++
++func TestEnsureWaiterRetriesWhenTheSharedPullIsCancelled(t *testing.T) {
++	service, puller := newGatedService(t)
++
++	leaderCtx, cancelLeader := context.WithCancel(context.Background())
++	leader := make(chan error, 1)
++	go func() { leader <- service.ensureImage(leaderCtx, testImage, "") }()
++	<-puller.started
++
++	waiter := make(chan error, 1)
++	go func() { waiter <- service.ensureImage(context.Background(), testImage, "") }()
++	time.Sleep(50 * time.Millisecond)
++	cancelLeader()
++	require.ErrorIs(t, <-leader, context.Canceled, "the cancelled caller sees its own cancellation")
++
++	// The waiter's context is live: it starts its own pull instead of
++	// failing with the leader's cancellation.
++	<-puller.started
++	close(puller.release)
++	require.NoError(t, <-waiter)
++	require.Equal(t, int64(2), puller.pulls.Load())
++}
++
++// seededDigest is the manifest digest seedCache writes for image.
++func seededDigest(t *testing.T, image string) string {
++	t.Helper()
++	root := t.TempDir()
++	require.NoError(t, seedCache(root, image))
++	digest, ok, err := agentpull.CachedManifestDigest(root, image)
++	require.NoError(t, err)
++	require.True(t, ok)
++	return digest
++}
++
++// A pin replay (pinned digest) and a Lease (no digest) of the same evicted
++// image share one pull: the key is the cache directory, not the digest.
++func TestPinnedAndPlainEnsuresOfOneImageRunOnePull(t *testing.T) {
++	service, puller := newGatedService(t)
++	digest := seededDigest(t, testImage)
++
++	pinned := make(chan error, 1)
++	go func() { pinned <- service.ensureImage(context.Background(), testImage, digest) }()
++	<-puller.started
++	plain := make(chan error, 1)
++	go func() { plain <- service.ensureImage(context.Background(), testImage, "") }()
++	time.Sleep(50 * time.Millisecond)
++	close(puller.release)
++	require.NoError(t, <-pinned)
++	require.NoError(t, <-plain)
++	require.Equal(t, int64(1), puller.pulls.Load(), "the replay and the Lease share one pull")
++}
++
++// A plain ensure that shared a pinned run which failed on its digest
++// re-checks its own condition instead of returning the other caller's
++// mismatch.
++func TestPlainWaiterIgnoresAnotherCallersDigestMismatch(t *testing.T) {
++	service, puller := newGatedService(t)
++	other := strings.Repeat("0", 64)
++
++	pinned := make(chan error, 1)
++	go func() { pinned <- service.ensureImage(context.Background(), testImage, other) }()
++	<-puller.started
++	plain := make(chan error, 1)
++	go func() { plain <- service.ensureImage(context.Background(), testImage, "") }()
++	time.Sleep(50 * time.Millisecond)
++	close(puller.release)
++	require.ErrorIs(t, <-pinned, agentpull.ErrImageDigestMismatch)
++	require.NoError(t, <-plain, "the committed set satisfies an unpinned ensure")
++	require.Equal(t, int64(1), puller.pulls.Load())
++}
+diff --git a/internal/runtime/firecracker/agent/server/service.go b/internal/runtime/firecracker/agent/server/service.go
+index c5058dbb..ea86fabb 100644
+--- a/internal/runtime/firecracker/agent/server/service.go
++++ b/internal/runtime/firecracker/agent/server/service.go
+@@ -12,6 +12,8 @@ import (
+ 	"path/filepath"
+ 	"time"
+ 
++	"golang.org/x/sync/singleflight"
++
+ 	runtimecontract "fast-sandbox/internal/runtime/contract"
+ 	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
+ 	agentprotocol "fast-sandbox/internal/runtime/firecracker/agent/protocol"
+@@ -59,6 +61,9 @@ type Service struct {
+ 	// hostReady reports the node-readiness check outcome (ready flag +
+ 	// summary); nil when the hostready manager is not running.
+ 	hostReady func() (bool, string)
++	// ensures single-flights concurrent ensures of one cache entry, so a
++	// Pin racing a Lease of the same image runs one pull (see ensureOnce).
++	ensures singleflight.Group
+ }
+ 
+ // NewService assembles the stage-1 backend. When the pull client also
+@@ -288,6 +293,47 @@ func (s *Service) manifestDigestFor(image string) string {
+ // verified open file descriptor, so the post-pull ImageReady check verifies
+ // full artifact-set presence without re-hashing unchanged multi-GiB files.
+ func (s *Service) ensureImage(ctx context.Context, image, digest string) error {
++	// One key per cache directory, whatever digest a caller pins: there is
++	// only ever one writer per directory. A caller that shared another
++	// caller's run re-checks its own condition afterwards; when that run was
++	// for another digest (it succeeded, or failed with a digest mismatch)
++	// and does not satisfy this caller, it runs its own ensure.
++	for {
++		shared, err := s.ensureOnce(ctx, "image\x00"+image, func() error { return s.ensureImageOnce(ctx, image, digest) })
++		if !shared {
++			return err
++		}
++		if err != nil && !errors.Is(err, agentpull.ErrImageDigestMismatch) {
++			return err
++		}
++		if ready, readyErr := agentpull.ImageReadyAtDigest(s.stateRoot, image, digest); readyErr == nil && ready {
++			return nil
++		}
++	}
++}
++
++// ensureOnce runs ensure once for all concurrent callers with the same key
++// and reports whether this caller shared another caller's run. Without it, a
++// Pin and a Lease of one image (or two Leases) each find the cache incomplete
++// and download the same multi-GiB set into the same cache directory at the
++// same time: twice the store traffic, and two writers racing on the same
++// temporary files and renames.
++//
++// The shared run uses the context of the caller that started it. When that
++// caller is cancelled, a waiter whose own context is still live retries
++// instead of inheriting the cancellation.
++func (s *Service) ensureOnce(ctx context.Context, key string, ensure func() error) (bool, error) {
++	for {
++		_, err, shared := s.ensures.Do(key, func() (any, error) { return nil, ensure() })
++		if shared && err != nil && ctx.Err() == nil &&
++			(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
++			continue
++		}
++		return shared, err
++	}
++}
++
++func (s *Service) ensureImageOnce(ctx context.Context, image, digest string) error {
+ 	ready, err := agentpull.ImageReadyAtDigest(s.stateRoot, image, digest)
+ 	if err != nil {
+ 		return err
+@@ -318,6 +364,15 @@ func (s *Service) ensureImage(ctx context.Context, image, digest string) error {
+ // already holds the complete committed non-rootfsOnly set matching
+ // artifactDigest.
+ func (s *Service) ensureCheckpoint(ctx context.Context, reference, manifestRef, artifactDigest string) error {
++	// The digest is part of the key: callers that disagree on the set
++	// behind a reference must not share each other's result.
++	_, err := s.ensureOnce(ctx, "checkpoint\x00"+reference+"\x00"+artifactDigest, func() error {
++		return s.ensureCheckpointOnce(ctx, reference, manifestRef, artifactDigest)
++	})
++	return err
++}
++
++func (s *Service) ensureCheckpointOnce(ctx context.Context, reference, manifestRef, artifactDigest string) error {
+ 	ready, err := agentpull.CheckpointReady(s.stateRoot, reference, artifactDigest)
+ 	if err != nil {
+ 		return err
+diff --git a/internal/runtime/firecracker/snapshot_cache_durable_test.go b/internal/runtime/firecracker/snapshot_cache_durable_test.go
+new file mode 100644
+index 00000000..55070854
+--- /dev/null
++++ b/internal/runtime/firecracker/snapshot_cache_durable_test.go
+@@ -0,0 +1,59 @@
++package firecracker
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestCommitSnapshotCacheSyncsBeforeCommitting(t *testing.T) {
++	root := t.TempDir()
++	templateName := "durable-template-v1"
++	cacheDir := filepath.Join(root, imageCacheDir, imageKey(templateName))
++	seedStaging := func(name string) string {
++		staging := filepath.Join(root, snapshotStagingDir, name)
++		require.NoError(t, os.MkdirAll(staging, 0o750))
++		for _, file := range []string{publishedRootfsName, vmstateSnapshotName, memorySnapshotName, snapshotManifestName} {
++			require.NoError(t, os.WriteFile(filepath.Join(staging, file), []byte(file+"-bytes"), 0o600))
++		}
++		return staging
++	}
++	staging := seedStaging("snap-durable")
++
++	var syncedFiles, syncedDirs []string
++	previousFile, previousDir := syncSnapshotCacheFile, syncSnapshotCacheDir
++	t.Cleanup(func() { syncSnapshotCacheFile, syncSnapshotCacheDir = previousFile, previousDir })
++	syncSnapshotCacheFile = func(path string) error {
++		_, err := os.Stat(cacheDir)
++		require.True(t, os.IsNotExist(err), "%s is synced before the entry is committed", path)
++		syncedFiles = append(syncedFiles, filepath.Base(path))
++		return previousFile(path)
++	}
++	syncSnapshotCacheDir = func(dir string) error {
++		syncedDirs = append(syncedDirs, dir)
++		return previousDir(dir)
++	}
++
++	pinned, err := commitSnapshotCacheFiles(root, templateName, "", staging, true, nil, nil)
++	require.NoError(t, err)
++	require.True(t, pinned)
++
++	require.ElementsMatch(t, []string{rootfsImageName, vmstateSnapshotName, memorySnapshotName, snapshotManifestName}, syncedFiles)
++	require.Len(t, syncedDirs, 2)
++	// The staging directory is synced before it is renamed into place, then
++	// the images root after the rename.
++	require.Contains(t, filepath.Base(syncedDirs[0]), snapshotCacheStagingPrefix)
++	require.Equal(t, filepath.Join(root, imageCacheDir), syncedDirs[1])
++	_, err = os.Stat(filepath.Join(cacheDir, rootfsImageName))
++	require.NoError(t, err)
++
++	// A file that cannot be made durable fails the commit and leaves no
++	// entry behind; the caller logs it and restores pull from the store.
++	syncSnapshotCacheFile = func(string) error { return os.ErrPermission }
++	_, err = commitSnapshotCacheFiles(root, "durable-template-v2", "", seedStaging("snap-durable-2"), true, nil, nil)
++	require.ErrorIs(t, err, os.ErrPermission)
++	_, err = os.Stat(filepath.Join(root, imageCacheDir, imageKey("durable-template-v2")))
++	require.True(t, os.IsNotExist(err))
++}
+diff --git a/internal/runtime/firecracker/snapshot_driver.go b/internal/runtime/firecracker/snapshot_driver.go
+index 10c91957..75a30592 100644
+--- a/internal/runtime/firecracker/snapshot_driver.go
++++ b/internal/runtime/firecracker/snapshot_driver.go
+@@ -208,6 +208,16 @@ func stageSnapshotCacheFiles(staging, tmpDir string, mappings []snapshotCacheMap
+ 		}
+ 		dst := filepath.Join(tmpDir, mapping.to)
+ 		linked, err := linkOrCopyFile(src, dst)
++		if err == nil {
++			// The staged files were written by the dump and the spill copy
++			// without an fsync; persist them before the cache names commit
++			// them, so a power loss never leaves a committed manifest over
++			// zero-length or torn files. A hardlink shares the staged
++			// inode; a copy fallback is a new file that needs it as well.
++			if syncErr := syncSnapshotCacheFile(dst); syncErr != nil {
++				err = fmt.Errorf("sync: %w", syncErr)
++			}
++		}
+ 		if err != nil {
+ 			for _, entry := range trackedOpen {
+ 				_ = entry.file.Close()
+@@ -275,6 +285,9 @@ func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging stri
+ 			_ = entry.file.Close()
+ 		}
+ 	}()
++	if err := syncSnapshotCacheDir(tmpDir); err != nil {
++		return false, fmt.Errorf("sync snapshot cache staging: %w", err)
++	}
+ 	cacheDir := filepath.Join(imagesRoot, imageKey(reference))
+ 	if err := os.Rename(tmpDir, cacheDir); err != nil {
+ 		// A concurrent commit won the rename; if it committed the identical
+@@ -290,6 +303,12 @@ func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging stri
+ 		return false, fmt.Errorf("commit snapshot cache entry: %w", err)
+ 	}
+ 	cleanupTmp = false
++	// Persist the entry's name in the images root. The entry is already
++	// complete and readable, so a failure is logged, not returned: at worst
++	// a power loss drops the entry and a later restore pulls from the store.
++	if err := syncSnapshotCacheDir(imagesRoot); err != nil {
++		klog.ErrorS(err, "sync snapshot cache root failed; the entry may not survive a power loss", "reference", reference)
++	}
+ 	for to, entry := range trackedOpen {
+ 		agentpull.RecordVerifiedCacheFile(filepath.Join(cacheDir, to), entry.file, entry.proof.SHA256())
+ 	}
+@@ -297,6 +316,13 @@ func commitSnapshotCacheFiles(stateRoot, reference, artifactDigest, staging stri
+ 	return pinned, nil
+ }
+ 
++// syncSnapshotCacheFile and syncSnapshotCacheDir make a same-node cache
++// commit durable; tests replace them to observe what a commit syncs.
++var (
++	syncSnapshotCacheFile = agentpull.SyncCacheFile
++	syncSnapshotCacheDir  = agentpull.SyncCacheDir
++)
++
+ // acquireSnapshotCacheStaging creates a lock-owned temporary directory under
+ // imagesRoot so crash recovery and image GC can distinguish active writers
+ // from orphaned staging directories left behind by an interrupted commit.
