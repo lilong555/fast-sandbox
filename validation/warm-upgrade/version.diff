@@ -1,0 +1,15 @@
+diff --git a/extensions/controllers/sandboxwarmpool_controller.go b/extensions/controllers/sandboxwarmpool_controller.go
+index 7c7827b..0012ae1 100644
+--- a/extensions/controllers/sandboxwarmpool_controller.go
++++ b/extensions/controllers/sandboxwarmpool_controller.go
+@@ -1646,7 +1646,9 @@ func computeSandboxBlueprintHash(template *extensionsv1beta1.SandboxTemplate) (s
+ 	if err != nil {
+ 		return "", fmt.Errorf("failed to marshal sandbox blueprint for hashing: %w", err)
+ 	}
+-	return sandboxcontrollers.NameHash(string(specJSON)), nil
++	// A legacy label hashes the raw blueprint, which can also be the
++	// effective blueprint of a different template revision.
++	return "v2-" + sandboxcontrollers.NameHash(string(specJSON)), nil
+ }
+ 
+ // fetchTemplateAndHash fetches the sandbox template and computes its hash.

@@ -1,0 +1,50 @@
+diff --git a/extensions/controllers/sandboxwarmpool_controller.go b/extensions/controllers/sandboxwarmpool_controller.go
+index 46d5842..7c7827b 100644
+--- a/extensions/controllers/sandboxwarmpool_controller.go
++++ b/extensions/controllers/sandboxwarmpool_controller.go
+@@ -558,7 +558,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool
+ 	// for external consumer compatibility
+ 	template, currentPodTemplateHash, currentSandboxBlueprintHash, tmplErr := r.fetchTemplateAndHash(ctx, warmPool)
+ 
+-	// Shared per-reconcile cache of blueprint hash staleness results so both
++	// Shared per-reconcile cache of member staleness results so both
+ 	// filterActiveSandboxes and status/rolling-update partitioning avoid
+ 	// repeating expensive semantic DeepEqual comparisons.
+ 	vettedHashes := make(map[string]bool)
+@@ -1787,8 +1787,7 @@ func (r *SandboxWarmPoolReconciler) getTemplate(ctx context.Context, warmPool *e
+ }
+ 
+ // isSandboxStale checks if the sandbox version matches the current template.
+-// It uses a cache (vettedHashes) to avoid repeated expensive DeepEqual calls
+-// for sandboxes with the same hash.
++// Both filtering and status calculation can visit a member during one reconciliation.
+ func (r *SandboxWarmPoolReconciler) isSandboxStale(
+ 	ctx context.Context,
+ 	sandbox *sandboxv1beta1.Sandbox,
+@@ -1825,9 +1824,11 @@ func (r *SandboxWarmPoolReconciler) isSandboxStale(
+ 		return false
+ 	}
+ 
+-	// Check if we've already evaluated this specific old version.
+-	if sandboxHash != "" {
+-		if isStale, found := vettedHashes[sandboxHash]; found {
++	// Legacy labels describe the unmodified template. Members with that label
++	// can have different defaults, so only reuse a verdict for the same member.
++	key := string(sandbox.UID)
++	if key != "" {
++		if isStale, found := vettedHashes[key]; found {
+ 			return isStale
+ 		}
+ 	}
+@@ -1837,9 +1838,8 @@ func (r *SandboxWarmPoolReconciler) isSandboxStale(
+ 	// used during creation to avoid false positives from controller-injected fields.
+ 	isStale := !compareSandboxBlueprint(template, &sandbox.Spec.SandboxBlueprint)
+ 
+-	// Save the result for the next sandbox with this same hash.
+-	if sandboxHash != "" {
+-		vettedHashes[sandboxHash] = isStale
++	if key != "" {
++		vettedHashes[key] = isStale
+ 	}
+ 
+ 	return isStale
