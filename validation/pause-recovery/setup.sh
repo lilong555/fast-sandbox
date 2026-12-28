@@ -22,15 +22,10 @@ if ! command -v mkfs.xfs; then sudo apt-get -qq -o Acquire::Retries=3 update; su
 if ! grep -qw xfs /proc/filesystems; then sudo modprobe xfs || grep -q xfs /proc/filesystems;fi
 git init -q "$OSB"
 git -C "$OSB" remote add origin https://github.com/opensandbox-group/OpenSandbox.git
-git -C "$OSB" fetch -q --no-tags --depth 1 origin 614dca01e248af8c9ada1aabb581a07b024c54ca
+git -C "$OSB" fetch -q --no-tags --depth 1 origin 597d80c7199a19789ce1f26f412508f9769db173
 git -C "$OSB" checkout --detach -q FETCH_HEAD
 git -C "$OSB" rev-parse HEAD |tee "$E/opensandbox"
 grep -Fx "commit: e0ff7e48eb6f3c74d634d26641acaece7da74563" "$OSB/manifests/third-party/fast-sandbox.commit"
-sed -i 's/^commit: .*/commit: 73595261578818bfdd81a248fa292c361d9cf0b9/' "$OSB/manifests/third-party/fast-sandbox.commit"
-git -C "$OSB" apply --check "$FIX"
-git -C "$OSB" apply "$FIX"
-python3 -m unittest discover -s "$OSB/scripts/fast-sandbox-env/tests" -p test_latency_evidence.py
-git -C "$OSB" apply -R "$FIX"
 uv venv --python 3.12 "$W/venv"
 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_OPENSANDBOX=1.3.1 uv pip install --python "$W/venv/bin/python" "$OSB/cli" "$OSB/sdks/sandbox/python"
 "$OSB_BIN" --version
@@ -50,10 +45,14 @@ bash "$START" up >"$W/start.log" 2>&1 || {
   exit 1
 }
 git -C "$FSB_DIR" rev-parse HEAD |tee "$E/fast-sandbox"
-test "$(cat "$E/fast-sandbox")" = 73595261578818bfdd81a248fa292c361d9cf0b9
+test "$(cat "$E/fast-sandbox")" = e0ff7e48eb6f3c74d634d26641acaece7da74563
 df -h / /var/lib/fast-sandbox
 kubectl -n opensandbox-dataplane get sandboxpool -o custom-columns=NAME:.metadata.name,MAX:.spec.maxSandboxesPerPod
 kubectl -n opensandbox-dataplane get sandboxtemplate -o custom-columns=NAME:.metadata.name,STATUS:.status.phase
 test "$(kubectl -n opensandbox-dataplane get sandboxpool -o json|jq -r '.items[0].spec.maxSandboxesPerPod')" = "1"
 test "$(kubectl -n opensandbox-dataplane get pods -l app=sandbox-fastlet -o json|jq -r '.items | length')" = "1"
+kubectl -n opensandbox-dataplane get sandboxtemplate -o json |jq -er '.items[] | {requested:.spec.output.rootfsSize,memory:.spec.machine.memory,phase:.status.phase}' |tee "$E/template.json"
+jq -e '.requested != null and .phase == "Succeeded"' "$E/template.json"
+grep -E 'p2p evidence' "$W/start.log"|tee "$E/artifact.log"
+sudo losetup --list -O NAME,DIO,LOG-SEC "$(findmnt -n -o SOURCE /var/lib/fast-sandbox)" || true
 touch "$W/ready"

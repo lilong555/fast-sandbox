@@ -62,7 +62,7 @@ template_up() {
     kind load docker-image "$IMG_BUILDER" --name "$KIND_CLUSTER"
 """,
 )
-rep("--resource cpu=1 --resource memory=512Mi --resource disk=2Gi\n\t\t--warmup-seconds 15\n\t\t--metadata origin=fast-sandbox-env\n", "--resource cpu=1 --resource memory=512Mi --resource disk=3Gi\n\t\t--warmup-seconds 15\n\t\t--metadata origin=fast-sandbox-env\n")
 lib = start.with_name("lib.sh")
 lib.write_text(lib.read_text().replace('SERVER_API_KEY="fast-sandbox-env"', 'SERVER_API_KEY="$NATIVE_API_KEY"'))
+rep('expected_blocks=$((expected_blocks + (size + 4194303) / 4194304))','log "p2p evidence object=$object bytes=$size"\n\t\texpected_blocks=$((expected_blocks + (size + 4194303) / 4194304))')
 start.write_text(source)

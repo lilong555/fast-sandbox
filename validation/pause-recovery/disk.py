@@ -24,7 +24,12 @@ def start(policy):
   raise RuntimeError((code,list(obj),str(obj.get('code',''))[:65]))
  sid=obj['id'];sessions.add(sid)
  wait_state(sid,'Running',80)
- return sid,reachable(sid)
+ h=reachable(sid)
+ if not hasattr(start,'sizes'):
+  code,data=command(h,'for d in /sys/class/block/vd*/size; do test -f "$d" && echo "$d $(cat "$d")"; done; df -k / |tail -1')
+  emit('guest-disk',code=code,sectors=data)
+  start.sizes=True
+ return sid,h
 def readstate(sid):
  try:
   h=reachable(sid,timeout=50)
@@ -84,7 +89,10 @@ def trial(n,policy,long):
 def main():
  assert os.environ.get('GITHUB_ACTIONS')=='true' and os.environ['KIND_CLUSTER']=='native-latency'
  try:
-  for i,(direct,policy) in enumerate(((True,True),(False,True),(False,False),(True,False),(False,True),(True,True),(True,False),(False,False)),1):
+  matrix=((True,True),(False,True),(False,False),(True,False),(False,True),(True,True),(True,False),(False,False))
+  for i,(direct,policy) in enumerate(matrix+matrix[::-1]+matrix,1):
+   fs=os.statvfs('/var/lib/fast-sandbox')
+   assert fs.f_bavail*fs.f_frsize>12*2**30
    sp.run(['bash','mode.sh','on' if direct else 'off'],check=True)
    emit('mode',trial=i,direct=direct,policy=policy)
    trial(i,policy,False)
@@ -92,6 +100,7 @@ def main():
   sid,h=start(False)
   assert command(h,'printf reused')==(200,'reused')
   emit('reuse',sid=sid)
+  assert not any(json.loads(line)['event']=='mismatch' for line in (evidence/'events.jsonl').read_text().splitlines())
   remove(sid)
  finally:
   for key in list(sessions):remove(key)

@@ -1,8 +1,8 @@
-name: Alternate loop I/O under one unmodified single-slot Fastlet
+name: Pinned native template and single-slot Fastlet, 12 pairs of XFS loop modes
 'on':
   push:
     branches:
-    - validation/loop-cache-7359526-a
+    - validation/default-disk-e0ff7e4-a
 permissions:
   contents: read
 jobs:
@@ -26,7 +26,7 @@ jobs:
     - uses: astral-sh/setup-uv@v7
     - name: Set up the CLI, server, gateway, Kind, KVM, XFS and RustFS
       run: bash setup.sh
-    - name: Compare paired XFS backing modes with the same controller and workload
+    - name: Alternate direct and buffered loop IO, 24 pause requests and cleanup
       run: bash disk.sh
     - name: Release the test environment
       if: always()
@@ -34,6 +34,6 @@ jobs:
     - uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: disk-observations
+        name: single-slot-default-disk
         path: ${{ runner.temp }}/evidence
         retention-days: 7
