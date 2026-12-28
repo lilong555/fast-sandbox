@@ -1,0 +1,122 @@
+name: Native artifact transfer comparison on real Firecracker checkpoints
+'on':
+  push:
+    branches:
+    - validation/chunk-213-7359526-a
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/transfer
+    - run: cp -r validation/transfer "$RUNNER_TEMP/"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/fast-sandbox
+        ref: 73595261578818bfdd81a248fa292c361d9cf0b9
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Check KVM and TUN
+      run: |-
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = 73595261578818bfdd81a248fa292c361d9cf0b9
+        test -c /dev/kvm
+        test -c /dev/net/tun
+        df -h / /tmp
+        free -m
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache-dependency-path: go.sum
+    - name: Fetch and verify Firecracker and guest kernel
+      working-directory: ${{ runner.temp }}
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y xfsprogs e2fsprogs iproute2 iptables iputils-ping
+        curl -fLsS --retry 3 -o fc.tgz https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz
+        curl -fLsS --retry 3 -o vmlinux https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260722-38359b8055fc-0/x86_64/vmlinux-6.1.176
+        echo '06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558  fc.tgz' | sha256sum -c -
+        echo '4780aa12733e82b478c161c5e14119232a555e2212f634ebb41e2090522c074e  vmlinux' | sha256sum -c -
+        tar xzf fc.tgz --strip-components=1 release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64
+    - name: Build the guest and Fastlet test binaries
+      run: |
+        set -euo pipefail
+        bench="$RUNNER_TEMP/transfer"
+        mkdir -p internal/runtime/firecracker/testdata/native-publishing-guest
+        cp "$bench/main.go" internal/runtime/firecracker/testdata/native-publishing-guest/
+        cp "$bench/capture_test.go" internal/runtime/firecracker/round_trip_test.go
+        mkdir -p "$RUNNER_TEMP/guest"/{proc,dev,run,sbin}
+        CGO_ENABLED=0 go build -o "$RUNNER_TEMP/guest/init" ./internal/runtime/firecracker/testdata/native-publishing-guest
+        ln -s ../init "$RUNNER_TEMP/guest/sbin/init"
+        go test -c -tags firecracker -o "$RUNNER_TEMP/fc-base.test" ./internal/runtime/firecracker
+        git worktree list
+        git fetch --no-tags --depth=1 origin 718419dfa7fb1cd2e1ff8a99a4dab6e98ba1b96a
+        git worktree add --detach "$RUNNER_TEMP/chunk" 718419dfa7fb1cd2e1ff8a99a4dab6e98ba1b96a
+        cd "$RUNNER_TEMP/chunk"
+        test "$(git rev-parse HEAD)" = 718419dfa7fb1cd2e1ff8a99a4dab6e98ba1b96a
+        cp "$bench/transfer_test.go" internal/runtime/firecracker/agent/transfer_kvm_probe_test.go
+        go test -c -o "$RUNNER_TEMP/transfer.test" ./internal/runtime/firecracker/agent
+    - uses: actions/cache/restore@v4
+      id: minio
+      with:
+        path: ${{ runner.temp }}/bin/minio
+        key: minio-linux-amd64-9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
+    - name: Build the pinned MinIO release
+      if: steps.minio.outputs.cache-hit != 'true'
+      working-directory: ${{ runner.temp }}
+      run: |
+        mkdir -p store-src bin
+        curl -fsSL --retry 3 https://codeload.github.com/minio/minio/tar.gz/9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a | tar xz -C store-src --strip-components=1
+        cd store-src
+        go build -mod=readonly -o "$RUNNER_TEMP/bin/minio" .
+    - uses: actions/cache/save@v4
+      if: steps.minio.outputs.cache-hit != 'true'
+      with:
+        path: ${{ runner.temp }}/bin/minio
+        key: minio-linux-amd64-9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
+    - name: Capture, restore and compare two revisions of the same VM
+      working-directory: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        sudo mkdir /fc
+        truncate -s 32G state.xfs
+        mkfs.xfs -q -m reflink=1 state.xfs
+        sudo mount -o loop state.xfs /fc
+        trap 'sudo umount /fc' EXIT
+        export AWS_ACCESS_KEY_ID=publishing-test
+        export AWS_SECRET_ACCESS_KEY="$(openssl rand -hex 24)"
+        echo "::add-mask::$AWS_SECRET_ACCESS_KEY"
+        export AWS_DEFAULT_REGION=us-east-1
+        chmod +x bin/minio
+        MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" ./bin/minio server --address 127.0.0.1:19000 --console-address 127.0.0.1:19001 "$RUNNER_TEMP/objects" > minio.log 2>&1 &
+        store_pid=$!
+        trap 'kill "$store_pid" || true; sudo umount /fc' EXIT
+        curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:19000/minio/health/ready
+        aws --endpoint-url http://127.0.0.1:19000 s3api create-bucket --bucket publishing
+        dd if=/dev/urandom of=guest/payload bs=1M count=384 status=none
+        truncate -s 3G guest.ext4
+        mkfs.ext4 -q -F -d guest guest.ext4
+        sudo --preserve-env=AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY env FC_BINARY="$PWD/firecracker-v1.17.0-x86_64" FC_KERNEL="$PWD/vmlinux" FC_STATE_ROOT=/fc FC_PUBLISHING_GUEST_ROOTFS="$PWD/guest.ext4" VARIANT=base COLD=0 TRIAL=2 "$PWD/fc-base.test" -test.run '^TestRoundTripS3$' -test.v -test.timeout=9m >capture.log 2>&1 || { tail -50 capture.log; exit 1; }
+        grep -E '^EXPORT |^KVM_ROW |^--- PASS: TestRoundTripS3' capture.log
+        test "$(grep -c '^EXPORT ' capture.log)" = 2
+        while read -r label num ref; do
+          test "$label" = EXPORT
+          test "$num" = 1 || test "$num" = 2
+          [[ "$ref" == s3://publishing/objects/*/manifest.json ]]
+          aws --endpoint-url http://127.0.0.1:19000 s3 cp "${ref%/*}/SHA256SUMS" "$RUNNER_TEMP/sums" --quiet
+          sudo cp "$RUNNER_TEMP/sums" "/fc/input/$num/SHA256SUMS"
+          (cd "/fc/input/$num"; sudo sha256sum -c SHA256SUMS)
+        done < <(grep '^EXPORT ' capture.log)
+        test -z "$(sudo find /fc -name 'publishing-*' -print -quit)"
+        aws --endpoint-url http://127.0.0.1:19000 s3 rm s3://publishing/objects/ --recursive --quiet
+        df -h / /fc
+        sudo --preserve-env=AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY "$PWD/transfer.test" -test.v -test.run '^TestReportNativeTransfer$' -test.timeout=18m >transfer.log 2>&1 || { tail -70 transfer.log; exit 1; }
+        grep -E '^TRANSFER_ROW |^--- PASS: TestReportNativeTransfer' transfer.log
+        test "$(grep -c '^TRANSFER_ROW ' transfer.log)" = 6
+        df -h / /fc
+    if: github.repository == 'lilong555/fast-sandbox'
