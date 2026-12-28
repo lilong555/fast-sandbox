@@ -109,7 +109,7 @@ def main():
  finally:
   for name in list(sessions):
    try:remove(name)
-   except Exception as err:emit('delete-error',kind=type(err).__name__)
+   except Exception as err:emit('delete-error',error=type(err).__name__)
   proc.terminate();proc.wait(10);thread.join(5)
   emit('cleanup',remaining=len(sessions),vmm=len(fc_rss()))
   assert not sessions and not fc_rss() and not kube('get','sandboxes.sandbox.fast.io','-o','name').strip()

@@ -11,7 +11,7 @@ export EGRESS_IMAGE=opensandbox/egress:probe
 export NATIVE_API_KEY="$(openssl rand -hex 24)" RUSTFS_AK="$(openssl rand -hex 10)" RUSTFS_SK="$(openssl rand -hex 24)"
 export OSB="$W/osb" SOURCE_ARCHIVE="$W/source.tar"
 export START="$OSB/scripts/fast-sandbox-env/integration-env.sh"
-export FIX="$PWD/timing.diff" STEPS="$PWD"
+export FIX="$PWD/dart-origin.diff" STEPS="$PWD"
 export OSB_BIN="$W/venv/bin/osb"
 export SBX_IMAGE=opensandbox/fsb-sandbox-golden:latest
 mkdir -p "$E" "$WORK" "$OSB"
@@ -22,14 +22,18 @@ if ! command -v mkfs.xfs; then sudo apt-get -qq -o Acquire::Retries=3 update; su
 if ! grep -qw xfs /proc/filesystems; then sudo modprobe xfs || grep -q xfs /proc/filesystems;fi
 git init -q "$OSB"
 git -C "$OSB" remote add origin https://github.com/opensandbox-group/OpenSandbox.git
-git -C "$OSB" fetch -q --no-tags --depth 1 origin 597d80c7199a19789ce1f26f412508f9769db173
+git -C "$OSB" fetch -q --no-tags --depth 1 origin 61aac3fe51c0a3a532048275e77d5b9e2321c839
 git -C "$OSB" checkout --detach -q FETCH_HEAD
 git -C "$OSB" rev-parse HEAD |tee "$E/opensandbox"
 grep -Fx "commit: e0ff7e48eb6f3c74d634d26641acaece7da74563" "$OSB/manifests/third-party/fast-sandbox.commit"
-git -C "$OSB" apply --check "$FIX"
-git -C "$OSB" apply "$FIX"
-python3 -m unittest discover -s "$OSB/scripts/fast-sandbox-env/tests" -p test_latency_evidence.py
-git -C "$OSB" apply -R "$FIX"
+git -C "$OSB" show HEAD:scripts/fast-sandbox-env/integration-env.sh >"$W/before.sh"
+git -C "$OSB" apply --index "$FIX"
+git -C "$OSB" diff --cached --check
+git -C "$OSB" diff --cached --stat
+git -C "$OSB" write-tree | tee "$E/tested-tree"
+test "$(cat "$E/tested-tree")" = 535abf6e530bf82a82db11221a51ee36751b82d4
+python3 -B -m unittest discover -s "$OSB/scripts/fast-sandbox-env/tests" -p test_latency_evidence.py
+git -C "$OSB" apply --check "$PWD/timing.diff"
 uv venv --python 3.12 "$W/venv"
 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_OPENSANDBOX=1.3.1 uv pip install --python "$W/venv/bin/python" "$OSB/cli" "$OSB/sdks/sandbox/python"
 "$OSB_BIN" --version
@@ -60,4 +64,6 @@ echo "Fastlet: $limit"
 test "$limit" = 4608Mi
 test "$(kubectl -n opensandbox-dataplane get pods -l app=sandbox-fastlet -o json|jq -r '[.items[].spec.nodeName]|unique|length')" = "2"
 kubectl get nodes
+grep -E 'warmImages Ready|p2p evidence|P2P evidence' "$W/start.log" |tee "$E/bootstrap.txt"
+grep -Eq 'P2P evidence .*peer=[1-9][0-9]+ bytes, nodes=2' "$E/bootstrap.txt"
 touch "$W/ready"

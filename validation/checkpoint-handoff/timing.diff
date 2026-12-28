@@ -1,5 +1,5 @@
 diff --git a/scripts/fast-sandbox-env/integration-env.sh b/scripts/fast-sandbox-env/integration-env.sh
-index c5c50a865..cc41c1192 100755
+index c5c50a865..ddc94f94d 100755
 --- a/scripts/fast-sandbox-env/integration-env.sh
 +++ b/scripts/fast-sandbox-env/integration-env.sh
 @@ -3820,10 +3820,9 @@ sandbox_state_get() {
@@ -50,7 +50,7 @@ index c5c50a865..cc41c1192 100755
  	runtime_auth_verify "$original_token"
  	runtime_state_verify "$VERIFY_ID" full "$original_session"
 -	pass "pause/resume round-trip timings: pause->Paused $(( (t2 - t1) / 1000000 ))ms, resume->Running $(( (t3 - t2) / 1000000 ))ms (opensandbox CLI -> FastPath -> artifact store)"
-+	pass "pause/resume round-trip timings: pause->Paused ${pause_ms}ms, resume->Running ${resume_ms}ms (opensandbox CLI -> FastPath -> artifact store)"
++	pass "pause/resume round-trip timings: pause->Paused ${pause_ms}ms, resume->Running ${resume_ms}ms"
  
  	osb_api sandbox kill "$VERIFY_ID" >/dev/null 2>&1 \
  		|| log "verify cleanup: kill failed; remove $VERIFY_ID manually"

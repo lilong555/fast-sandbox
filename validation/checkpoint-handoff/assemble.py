@@ -62,23 +62,8 @@ template_up() {
     kind load docker-image "$IMG_BUILDER" --name "$KIND_CLUSTER"
 """,
 )
-rep("--resource cpu=1 --resource memory=512Mi --resource disk=2Gi\n\t\t--warmup-seconds 15\n\t\t--metadata origin=fast-sandbox-env\n", "--resource cpu=1 --resource memory=512Mi --resource disk=3Gi\n\t\t--warmup-seconds 15\n\t\t--metadata origin=fast-sandbox-env\n")
 lib = start.with_name("lib.sh")
 lib.write_text(lib.read_text().replace('SERVER_API_KEY="fast-sandbox-env"', 'SERVER_API_KEY="$NATIVE_API_KEY"'))
-rep('\t\tp2p_evidence "warm preheat"','\t\tlog "Recording preheat counters in the separate P2P check"')
-rep('fastlet Running + warmImages Ready (P2P evidence captured)','fastlet Running + warmImages Ready')
-rep('expected_blocks=$((expected_blocks + (size + 4194303) / 4194304))','log "preheat object=$object bytes=$size"\n\t\texpected_blocks=$((expected_blocks + (size + 4194303) / 4194304))')
-rep('kind_node() { kind get nodes --name "$KIND_CLUSTER" 2>/dev/null | head -1; }',"""kind_node() {
-    local nodes attempt
-    for attempt in 1 2 3; do
-        if nodes="$(kind get nodes --name "$KIND_CLUSTER")" && [[ -n "$nodes" ]]; then
-            sed -n '1p' <<< "$nodes"
-            return 0
-        fi
-        sleep 1
-    done
-    return 1
-}""")
 start.write_text(source)
 
 # Reserve additional room for each Fastlet process group.
