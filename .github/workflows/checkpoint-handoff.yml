@@ -2,7 +2,7 @@ name: Official Fast Sandbox pin, agent state and resume on a second Kind node
 'on':
   push:
     branches:
-    - validation/native-handoff-e0ff7e4-b
+    - validation/native-handoff-e0ff7e4-c
 permissions:
   contents: read
 jobs:
@@ -32,6 +32,9 @@ jobs:
       continue-on-error: true
     - name: Check two live slots, affinity, retry after release, cold restore and first gateway command
       run: bash handoff.sh
+    - name: Compare first-node reads on both live Kind containers
+      run: bash network.sh
+      if: always() && steps.preheat.outcome != 'skipped'
     - name: Release the test environment
       if: always()
       run: bash clean.sh

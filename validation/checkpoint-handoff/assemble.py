@@ -68,6 +68,17 @@ lib.write_text(lib.read_text().replace('SERVER_API_KEY="fast-sandbox-env"', 'SER
 rep('\t\tp2p_evidence "warm preheat"','\t\tlog "Recording preheat counters in the separate P2P check"')
 rep('fastlet Running + warmImages Ready (P2P evidence captured)','fastlet Running + warmImages Ready')
 rep('expected_blocks=$((expected_blocks + (size + 4194303) / 4194304))','log "preheat object=$object bytes=$size"\n\t\texpected_blocks=$((expected_blocks + (size + 4194303) / 4194304))')
+rep('kind_node() { kind get nodes --name "$KIND_CLUSTER" 2>/dev/null | head -1; }',"""kind_node() {
+    local nodes attempt
+    for attempt in 1 2 3; do
+        if nodes="$(kind get nodes --name "$KIND_CLUSTER")" && [[ -n "$nodes" ]]; then
+            sed -n '1p' <<< "$nodes"
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}""")
 start.write_text(source)
 
 # Reserve additional room for each Fastlet process group.
