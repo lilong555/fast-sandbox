@@ -14,7 +14,19 @@ mkdir -p "$WORK/mc-config" "$WORK/build" "$WORK/cred"
 chmod 0700 "$WORK/cred"
 docker network create "$network"
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true; docker network rm "$network" >/dev/null || true' EXIT
-docker pull -q minio/mc
+test -x "$RUNNER_TEMP/bin/mc"
+test -x "$RUNNER_TEMP/bin/minio"
+# Use locally built images in this disposable job. Both binaries run in an isolated test network.
+for app in mc minio;do
+  cat >"$RUNNER_TEMP/bin/$app.Dockerfile" <<DOCKERFILE
+FROM ubuntu:24.04
+ENV HOME=/root
+COPY $app /usr/bin/$app
+ENTRYPOINT ["/usr/bin/$app"]
+DOCKERFILE
+  docker build -q -f "$RUNNER_TEMP/bin/$app.Dockerfile" -t "minio/$app:latest" "$RUNNER_TEMP/bin"
+  docker run --rm --network=none "minio/$app" --version |sed -n "1,5p"
+done
 docker run -d --name "$container" --network "$network" --network-alias storage \
  -p 127.0.0.1:19000:9000 -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD minio/minio:latest server /data --console-address :9001
 curl -sSf --retry 15 --retry-all-errors --retry-delay 1 http://127.0.0.1:19000/minio/health/ready
@@ -27,6 +39,7 @@ extract scripts/integration-env.sh >"$WORK/probe.sh"
 source "$WORK/probe.sh"
 mc alias set chain http://127.0.0.1:19000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
 mc mb "chain/$MINIO_BUCKET" >/dev/null
+mc stat "chain/$MINIO_BUCKET" >/dev/null
 printf %s "$MINIO_ROOT_USER" >"$WORK/cred/accessKeyId"
 printf %s "$MINIO_ROOT_PASSWORD" >"$WORK/cred/secretAccessKey"
 printf %s "http://storage:9000" >"$WORK/cred/endpoint"
@@ -47,6 +60,8 @@ jq -e '{runtime, machine,files:(.files|keys),hasValidation:has("validation")}' "
 ) >"$WORK/baseline.log" 2>&1 && { echo 'unexpected baseline pass'; exit 1; } || true
 cat "$WORK/baseline.log"
 grep -Fq 'manifest.machine.vcpu != 1' "$WORK/baseline.log"
+if jq -e '.validation.booted == true and .validation.restored == true' "$manifest"; then exit 1; fi
+echo "The original boot flags are absent despite both guest markers"
 assert_publish_layout
 echo "Verified a real native template on MinIO"
 predicate=$(sed -n "/^    assert \"manifest lists the full native snapshot\"/p" scripts/sandboxtemplate-e2e.sh|cut -d"'" -f2)
@@ -61,6 +76,7 @@ s3() { aws --endpoint-url http://127.0.0.1:19000 s3 "$@"; }
 idx="s3://$MINIO_BUCKET/publish/index/$(printf %s "$SBX_IMAGE"|sha256sum|cut -d' ' -f1).json"
 s3 cp "$idx" "$WORK/index.json" --only-show-errors
 ref=$(jq -r '.manifestRef' "$WORK/index.json")
+echo "Published manifest: $ref"
 test "$ref" = "s3://$MINIO_BUCKET/publish/$(sha256sum "$manifest"|cut -c1-16)/manifest.json"
 jq '.machine.vcpuCount=2' "$manifest" >"$WORK/wrong.json"
 s3 cp "$WORK/wrong.json" "$ref" --only-show-errors

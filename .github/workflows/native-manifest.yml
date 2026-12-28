@@ -2,7 +2,7 @@ name: Validate native Firecracker template manifests on KVM and MinIO
 'on':
   push:
     branches:
-    - validation/native-manifest-7359526-a
+    - validation/native-manifest-7359526-b
 permissions:
   contents: read
 jobs:
@@ -31,8 +31,8 @@ jobs:
 
         test -c /dev/kvm && test -c /dev/net/tun
 
-        docker build -q -t native-size:guest --build-arg EXECD_IMAGE=opensandbox/execd@sha256:86d574d121271a306c79f3ba8ef7db1b9fc2481c3b7556fef089d7ec42eaecb7 -f
-        scripts/fast-sandbox-env/Dockerfile.sandbox-test-image .
+        docker build -q -t native-size:guest --build-arg EXECD_IMAGE=opensandbox/execd@sha256:86d574d121271a306c79f3ba8ef7db1b9fc2481c3b7556fef089d7ec42eaecb7 -f scripts/fast-sandbox-env/Dockerfile.sandbox-test-image
+        .
 
         docker save -o "$RUNNER_TEMP/guest.tar" native-size:guest
 
@@ -49,6 +49,25 @@ jobs:
     - name: Test and build the native builder with its pinned converter
       id: builder
       run: bash "$RUNNER_TEMP/native-checks/start.sh"
+    - name: Build the MinIO server and mc from pinned sources
+      working-directory: ${{ runner.temp }}
+      run: 'set -euo pipefail
+
+        mkdir -p store-src bin
+
+        curl -fsSL --retry 3 https://codeload.github.com/minio/minio/tar.gz/9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a | tar xz -C store-src --strip-components=1
+
+        export CGO_ENABLED=0 GOBIN="$RUNNER_TEMP/bin"
+
+        (cd store-src && go build -mod=readonly -o "$GOBIN/minio" .)
+
+        go install github.com/minio/mc@v0.0.0-20251106162529-77f82e18b540
+
+        file bin/{minio,mc}
+
+        sha256sum bin/{minio,mc}
+
+        '
     - name: Publish a real template and test the layout, file membership and vCPU checks
       run: bash "$RUNNER_TEMP/native-checks/publish.sh"
     - name: Run native local E2E with MMIO and PCI
