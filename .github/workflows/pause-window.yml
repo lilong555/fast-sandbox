@@ -1,8 +1,8 @@
-name: OpenSandbox pause, gateway probes and resume on Firecracker
+name: Single-slot KVM with policy-first CLI and API checks
 'on':
   push:
     branches:
-    - validation/pause-window-614dca0-c
+    - validation/pause-window-614dca0-d
 permissions:
   contents: read
 jobs:
@@ -26,10 +26,29 @@ jobs:
     - uses: astral-sh/setup-uv@v7
     - name: Set up the CLI, server, gateway, Kind, KVM, XFS and RustFS
       run: bash setup.sh
+    - name: Measure the actual CLI invocations and state waits
+      run: 'sudo env -i PATH="$PATH" GITHUB_ACTIONS=true python3 "$PWD/memory.py"
+        2300 > "$RUNNER_TEMP/evidence/memory-4.jsonl" &
+
+        observer=$!
+
+        trap ''sudo kill "$observer" 2>/dev/null || true'' EXIT
+
+        test -f "$RUNNER_TEMP/round/ready" || exit 1
+
+        bash check.sh'
+      if: always() && !cancelled()
     - name: Time real agent rounds across the server, FastPath, Firecracker and signed
         gateway
       if: always() && !cancelled()
-      run: 'test -e "$RUNNER_TEMP/round/ready" || exit 1
+      run: 'sudo env -i PATH="$PATH" GITHUB_ACTIONS=true python3 "$PWD/memory.py"
+        2300 > "$RUNNER_TEMP/evidence/memory-5.jsonl" &
+
+        observer=$!
+
+        trap ''sudo kill "$observer" 2>/dev/null || true'' EXIT
+
+        test -e "$RUNNER_TEMP/round/ready" || exit 1
 
         source "$RUNNER_TEMP/round/env"
 
@@ -51,11 +70,6 @@ jobs:
         finalize.py; fi
 
         exit "$rc"'
-    - name: Measure the actual CLI invocations and state waits
-      run: 'test -f "$RUNNER_TEMP/round/ready" || exit 1
-
-        bash check.sh'
-      if: always() && !cancelled()
     - name: Release the test environment
       if: always()
       run: bash clean.sh

@@ -14,7 +14,7 @@ collect() {
   pod="$(kubectl -n "$ns" get pods -l app=sandbox-fastlet -o jsonpath='{.items[0].metadata.name}')"
   [[ -n "$pod" ]] || return 0
   for mode in "" "--previous";do
-   kubectl -n "$ns" logs "$pod" -c fastlet $mode --tail=500 2>/dev/null|grep -E 'panic:|fatal error|\.go:[0-9]+ \+0x|unexpected fault|runtime error|[Ff]ailed' |grep -Eiv 'token|password|secret|api.key|header|authorization|credential|cookie|argv|env=|Vault'|tail -22|cut -c1-245
+   kubectl -n "$ns" logs "$pod" -c fastlet $mode --tail=500 2>/dev/null|grep -E 'panic:|fatal error|\.go:[0-9]+ \+0x|unexpected fault|runtime error|[Ff]ailed|^github.com/.*/fast-sandbox/|^runtime\.|^sync\.' |grep -Eiv 'token|password|secret|api.key|header|authorization|credential|cookie|argv|env=|Vault'|head -65|cut -c1-245
   done
   kubectl -n "$ns" exec "$pod" -c fastlet-proxy -- sh -c 'cat /var/log/fast-sandbox/*' 2>/dev/null|grep -Ei 'panic:|fatal error|\.go:[0-9]+ \+0x|failed|runtime error|snapshot.*(upload|publish|created)|paused runtime|checkpoint|admission' |grep -Eiv 'token|password|secret|api.key|header|authorization|credential|cookie|argv|env=|Vault'|tail -26|cut -c1-265
   kubectl -n "$ns" logs "$pod" -c egress --tail=300 2>/dev/null|grep -Ei 'panic:|fatal error|\.go:[0-9]+ \+0x|failed|runtime error|policy.*(export|snapshot)'|grep -Eiv 'token|password|secret|api.key|header|authorization|credential|cookie|argv|env=|Vault'|tail -8|cut -c1-200

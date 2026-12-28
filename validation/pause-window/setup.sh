@@ -4,7 +4,7 @@ set -euo pipefail
 test -c /dev/kvm; test -c /dev/net/tun
 unset GH_TOKEN GITHUB_TOKEN
 export W="$RUNNER_TEMP/round" E="$RUNNER_TEMP/evidence"
-export WORK="$W/stack" KIND_SINGLE=1 MAX_SANDBOXES_PER_POD=2 WARM_IMAGES=1 OCI_STACK=0
+export WORK="$W/stack" KIND_SINGLE=1 MAX_SANDBOXES_PER_POD=1 WARM_IMAGES=1 OCI_STACK=0
 export KIND_CLUSTER=native-latency FSB_GOPROXY=https://proxy.golang.org,direct
 export FSB_DIR="$WORK/fast-sandbox" KUBECONFIG="$W/kubeconfig"
 export EGRESS_IMAGE=opensandbox/egress:probe
@@ -54,4 +54,6 @@ test "$(cat "$E/fast-sandbox")" = 73595261578818bfdd81a248fa292c361d9cf0b9
 df -h / /var/lib/fast-sandbox
 kubectl -n opensandbox-dataplane get sandboxpool -o custom-columns=NAME:.metadata.name,MAX:.spec.maxSandboxesPerPod
 kubectl -n opensandbox-dataplane get sandboxtemplate -o custom-columns=NAME:.metadata.name,STATUS:.status.phase
+test "$(kubectl -n opensandbox-dataplane get sandboxpool -o json|jq -r '.items[0].spec.maxSandboxesPerPod')" = "1"
+test "$(kubectl -n opensandbox-dataplane get pods -l app=sandbox-fastlet -o json|jq -r '.items | length')" = "1"
 touch "$W/ready"
