@@ -2,7 +2,7 @@ name: Official Fast Sandbox pin, agent state and resume on a second Kind node
 'on':
   push:
     branches:
-    - validation/native-handoff-e0ff7e4-a
+    - validation/native-handoff-e0ff7e4-b
 permissions:
   contents: read
 jobs:
@@ -26,6 +26,10 @@ jobs:
     - uses: astral-sh/setup-uv@v7
     - name: Set up the CLI, server, gateway, Kind, KVM, XFS and RustFS
       run: bash setup.sh
+    - name: Measure DART preheat separately before any sandbox runs
+      run: bash preheat.sh
+      id: preheat
+      continue-on-error: true
     - name: Check two live slots, affinity, retry after release, cold restore and first gateway command
       run: bash handoff.sh
     - name: Release the test environment
@@ -37,3 +41,8 @@ jobs:
         name: checkpoint-handoff
         path: ${{ runner.temp }}/evidence
         retention-days: 7
+    - if: always() && steps.preheat.outcome == 'failure'
+      name: Report any independent DART warmup failure
+      run: 'echo "DART origin assertion failed. See the separate preheat evidence."
+
+        exit 1'

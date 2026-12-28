@@ -1,4 +1,4 @@
-"""Prepare a single-node native-only integration job in the disposable checkout."""
+"""Prepare a two-node native-only integration job in the disposable checkout."""
 
 import os
 from pathlib import Path
@@ -65,6 +65,9 @@ template_up() {
 rep("--resource cpu=1 --resource memory=512Mi --resource disk=2Gi\n\t\t--warmup-seconds 15\n\t\t--metadata origin=fast-sandbox-env\n", "--resource cpu=1 --resource memory=512Mi --resource disk=3Gi\n\t\t--warmup-seconds 15\n\t\t--metadata origin=fast-sandbox-env\n")
 lib = start.with_name("lib.sh")
 lib.write_text(lib.read_text().replace('SERVER_API_KEY="fast-sandbox-env"', 'SERVER_API_KEY="$NATIVE_API_KEY"'))
+rep('\t\tp2p_evidence "warm preheat"','\t\tlog "Recording preheat counters in the separate P2P check"')
+rep('fastlet Running + warmImages Ready (P2P evidence captured)','fastlet Running + warmImages Ready')
+rep('expected_blocks=$((expected_blocks + (size + 4194303) / 4194304))','log "preheat object=$object bytes=$size"\n\t\texpected_blocks=$((expected_blocks + (size + 4194303) / 4194304))')
 start.write_text(source)
 
 # Reserve additional room for each Fastlet process group.
