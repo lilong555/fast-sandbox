@@ -2,7 +2,7 @@ name: WarmPool counter cleanup across binary and CRD rollbacks
 'on':
   push:
     branches:
-    - validation/warmpool-status-4985b54-a
+    - validation/warmpool-status-4985b54-b
 permissions:
   contents: read
 jobs:

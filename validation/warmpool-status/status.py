@@ -28,6 +28,19 @@ def kube(*args):
 
 
 def api(path, payload=None, method="GET", conflict=False):
+    deadline=time.monotonic()+30
+    while True:
+        try:
+            return request(path,payload,method,conflict)
+        except RuntimeError as err:
+            if (method!="GET" or err.args!=((method,path,429,"storage is (re)initializing"),)
+                    or time.monotonic()>=deadline):
+                raise
+            write("storage-initializing",path=path)
+            time.sleep(.4)
+
+
+def request(path,payload,method,conflict):
     conn = http.client.HTTPConnection("127.0.0.1", 18009, timeout=20)
     mime = "application/merge-patch+json" if method == "PATCH" else "application/json"
     try:
@@ -163,6 +176,13 @@ def scale(n):
         api(pools+name,{"spec":{"replicas":n}},method="PATCH")
 
 
+def wait_storage(version):
+    kube("wait","--for=condition=Established","--timeout=45s","crd","--all")
+    for path in (ext+"sandboxwarmpools",ext+"sandboxclaims",ext+"sandboxtemplates",core+"sandboxes"):
+        api(path)
+    write("storage-ready",schema=version)
+
+
 def test():
     kube("create","namespace",ns)
     run("latest")
@@ -221,11 +241,13 @@ def test():
         cleanup(name)
     record("all-cleared","absent")
     kube("apply","--server-side","--force-conflicts","-f",str(root/"previous-crds"))
+    wait_storage("old")
     run("previous")
     scale(1)
     record("old-crd","absent")
     stop()
     kube("apply","--server-side","--force-conflicts","-f","k8s/crds/")
+    wait_storage("new")
     run("latest")
     record("new-crd","exact")
     kube("-n",ns,"delete","sandboxwarmpools,sandboxclaims","--all","--wait=false")
