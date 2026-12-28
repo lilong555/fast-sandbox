@@ -1,0 +1,129 @@
+name: Native checkpoints with KVM and MinIO
+'on':
+  push:
+    branches:
+    - validation/roundtrip-7359526-a
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/native-round
+    - run: cp -r validation/native-round "$RUNNER_TEMP/"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/fast-sandbox
+        ref: 73595261578818bfdd81a248fa292c361d9cf0b9
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Check KVM and TUN
+      run: |-
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = 73595261578818bfdd81a248fa292c361d9cf0b9
+        test -c /dev/kvm
+        test -c /dev/net/tun
+        df -h / /tmp
+        free -m
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache-dependency-path: go.sum
+    - name: Fetch and verify Firecracker and guest kernel
+      working-directory: ${{ runner.temp }}
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y xfsprogs e2fsprogs iproute2 iptables iputils-ping
+        curl -fLsS --retry 3 -o fc.tgz https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz
+        curl -fLsS --retry 3 -o vmlinux https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260722-38359b8055fc-0/x86_64/vmlinux-6.1.176
+        echo '06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558  fc.tgz' | sha256sum -c -
+        echo '4780aa12733e82b478c161c5e14119232a555e2212f634ebb41e2090522c074e  vmlinux' | sha256sum -c -
+        tar xzf fc.tgz --strip-components=1 release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64
+    - name: Build the guest and Fastlet test binaries
+      run: |
+        set -euo pipefail
+        bench="$RUNNER_TEMP/native-round"
+        mkdir -p internal/runtime/firecracker/testdata/native-publishing-guest
+        cp "$bench/main.go" internal/runtime/firecracker/testdata/native-publishing-guest/
+        cp "$bench/round_test.go" internal/runtime/firecracker/round_trip_test.go
+        mkdir -p "$RUNNER_TEMP/guest"/{proc,dev,run,sbin}
+        CGO_ENABLED=0 go build -o "$RUNNER_TEMP/guest/init" ./internal/runtime/firecracker/testdata/native-publishing-guest
+        ln -s ../init "$RUNNER_TEMP/guest/sbin/init"
+        go test -c -tags firecracker -o "$RUNNER_TEMP/fc-base.test" ./internal/runtime/firecracker
+        git apply --index "$bench/297.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = 3434fc3c6eae944b0857516815f68f6d24d50878
+        go test -c -tags firecracker -o "$RUNNER_TEMP/fc-297.test" ./internal/runtime/firecracker
+        git apply -R --index "$bench/297.diff"
+        git apply --index "$bench/298.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = e57f54cf7242f7ce6124993340dfd8c7841a0a9e
+        go test -c -tags firecracker -o "$RUNNER_TEMP/fc-298.test" ./internal/runtime/firecracker
+        git apply -R --index "$bench/298.diff"
+        git apply --index "$bench/both.diff"
+        git diff --cached --check
+        test "$(git write-tree)" = 7572b801a13af8830b83b24e5bf7e6baa79a9c45
+        go test -c -tags firecracker -o "$RUNNER_TEMP/fc-both.test" ./internal/runtime/firecracker
+        git apply -R --index "$bench/both.diff"
+    - uses: actions/cache/restore@v4
+      id: minio
+      with:
+        path: ${{ runner.temp }}/bin/minio
+        key: minio-linux-amd64-9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
+    - name: Build the pinned MinIO release
+      if: steps.minio.outputs.cache-hit != 'true'
+      working-directory: ${{ runner.temp }}
+      run: |
+        mkdir -p store-src bin
+        curl -fsSL --retry 3 https://codeload.github.com/minio/minio/tar.gz/9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a | tar xz -C store-src --strip-components=1
+        cd store-src
+        go build -mod=readonly -o "$RUNNER_TEMP/bin/minio" .
+    - uses: actions/cache/save@v4
+      if: steps.minio.outputs.cache-hit != 'true'
+      with:
+        path: ${{ runner.temp }}/bin/minio
+        key: minio-linux-amd64-9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
+    - name: Measure native checkpoint publication, slot release and first guest response
+      working-directory: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        sudo mkdir /fc
+        truncate -s 14G state.xfs
+        mkfs.xfs -q -m reflink=1 state.xfs
+        sudo mount -o loop state.xfs /fc
+        trap 'sudo umount /fc' EXIT
+        export AWS_ACCESS_KEY_ID=publishing-test
+        export AWS_SECRET_ACCESS_KEY="$(openssl rand -hex 24)"
+        echo "::add-mask::$AWS_SECRET_ACCESS_KEY"
+        export AWS_DEFAULT_REGION=us-east-1
+        chmod +x bin/minio
+        MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" ./bin/minio server --address 127.0.0.1:19000 --console-address 127.0.0.1:19001 "$RUNNER_TEMP/objects" > minio.log 2>&1 &
+        store_pid=$!
+        trap 'kill "$store_pid" || true; sudo umount /fc' EXIT
+        curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:19000/minio/health/ready
+        aws --endpoint-url http://127.0.0.1:19000 s3api create-bucket --bucket publishing
+        function run_round {
+          variant=$1
+          cold=$2
+          trial=$3
+          echo "Starting $variant cold=$cold trial=$trial"
+          sudo --preserve-env=AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY env FC_BINARY="$PWD/firecracker-v1.17.0-x86_64" FC_KERNEL="$PWD/vmlinux" FC_STATE_ROOT=/fc FC_PUBLISHING_GUEST_ROOTFS="$PWD/guest.ext4" VARIANT="$variant" COLD="$cold" TRIAL="$trial" "$PWD/fc-$variant.test" -test.run '^TestRoundTripS3$' -test.v -test.timeout=4m > "bench-$trial.log" 2>&1 || { tail -45 "bench-$trial.log"; exit 1; }
+          grep '^KVM_ROW ' "bench-$trial.log" |tee -a results.log
+          grep '^--- PASS: TestRoundTripS3' "bench-$trial.log"
+          aws --endpoint-url http://127.0.0.1:19000 s3 rm s3://publishing/objects/ --recursive --quiet
+          test -z "$(sudo find /fc -name 'publishing-*' -print -quit)"
+        }
+        truncate -s 256M guest.ext4
+        mkfs.ext4 -q -F -d guest guest.ext4
+        run_round base 0 1
+        run_round base 1 2
+        run_round 297 0 3
+        run_round 298 1 4
+        run_round both 0 5
+        run_round both 1 6
+        test "$(wc -l <results.log)" = 6
+    if: github.repository == 'lilong555/fast-sandbox'

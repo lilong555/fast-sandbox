@@ -1,0 +1,450 @@
+diff --git a/internal/runtime/firecracker/snapshot_driver.go b/internal/runtime/firecracker/snapshot_driver.go
+index 10c91957..7db608ce 100644
+--- a/internal/runtime/firecracker/snapshot_driver.go
++++ b/internal/runtime/firecracker/snapshot_driver.go
+@@ -18,6 +18,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
++	"sync"
+ 	"syscall"
+ 	"time"
+ 
+@@ -672,6 +673,60 @@ type dumpPlan struct {
+ 	memoryLogicalBytes   int64
+ 	memoryAllocatedBytes int64
+ 	pauseWindow          time.Duration
++	verifiedFiles        map[string]agentpull.VerifiedFile
++	// rootfsHash delivers the proof of the reflinked staged rootfs, hashed
++	// in the background from the clone on, so the hash runs during the
++	// pause, the dump and the relocation instead of after them.
++	rootfsHash chan stagedProof
++}
++
++// stagedProof is the outcome of one background staged-file hash.
++type stagedProof struct {
++	path  string
++	proof agentpull.VerifiedFile
++	err   error
++}
++
++// hashStagedRootfs hashes the staged rootfs in the background (a variable
++// so tests can observe it).
++var hashStagedRootfs = agentpull.HashAndTrackFile
++
++// startRootfsHash hashes the staged rootfs in the background. Only for a
++// reflink clone: it is immutable from the clone on (guest writes COW into
++// the instance's own extents), so hashing it concurrently with the pause
++// window is safe. The assembly still checks the proof against the file.
++func (p *dumpPlan) startRootfsHash(path string) {
++	p.rootfsHash = make(chan stagedProof, 1)
++	go func(out chan<- stagedProof) {
++		_, _, proof, err := hashStagedRootfs(path)
++		out <- stagedProof{path: path, proof: proof, err: err}
++	}(p.rootfsHash)
++}
++
++// discardStaging drops the staged set of a failed snapshot, after the
++// background rootfs hash (which reads from it) has finished.
++func (p *dumpPlan) discardStaging() {
++	p.awaitRootfsHash()
++	_ = os.RemoveAll(p.staging)
++}
++
++// awaitRootfsHash waits for the background rootfs hash (if any) and records
++// its proof for the manifest assembly. A failed hash is dropped: the
++// assembly hashes the file itself.
++func (p *dumpPlan) awaitRootfsHash() {
++	if p.rootfsHash == nil {
++		return
++	}
++	result := <-p.rootfsHash
++	p.rootfsHash = nil
++	if result.err != nil {
++		klog.InfoS("background rootfs hash failed; the manifest assembly hashes it", "path", result.path, "err", result.err)
++		return
++	}
++	if p.verifiedFiles == nil {
++		p.verifiedFiles = map[string]agentpull.VerifiedFile{}
++	}
++	p.verifiedFiles[filepath.Base(result.path)] = result.proof
+ }
+ 
+ // spillDirect reports whether OCI packing reads vmstate/memory straight from spillDir.
+@@ -953,6 +1008,9 @@ type snapshotManifestEntries struct {
+ 	MemorySnapshot        *artifacts.VMMemorySnapshot
+ 	Cache                 map[string]string
+ 	Names                 []string
++	// Verified holds the proof of every hashed staged file (staged name ->
++	// digest bound to the file identity it was computed on).
++	Verified map[string]agentpull.VerifiedFile
+ }
+ 
+ func inspectStagedMemorySnapshot(staging, memoryPath string, isOCI bool) *artifacts.VMMemorySnapshot {
+@@ -998,7 +1056,23 @@ func statStagedOCISnapshotFile(staging, name, vmstatePath, memoryPath string) (i
+ 	return info.Size(), nil
+ }
+ 
+-func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isOCI bool) (snapshotManifestEntries, error) {
++// manifestHashedNames returns the staged files whose digest goes into the
++// manifest. The memory and vmstate of an OCI set are sized, not hashed.
++func manifestHashedNames(bundleFiles []string, isOCI bool) []string {
++	names := make([]string, 0, len(bundleFiles))
++	for _, name := range bundleFiles {
++		if isOCI && (name == vmstateSnapshotName || name == memorySnapshotName) {
++			continue
++		}
++		names = append(names, name)
++	}
++	return names
++}
++
++// collectSnapshotManifestEntries describes the staged files of a snapshot
++// set. Digests proven earlier (known) are reused while their proof still
++// matches the file; the other files are hashed concurrently.
++func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isOCI bool, known map[string]agentpull.VerifiedFile) (snapshotManifestEntries, error) {
+ 	bundleFiles, err := stagedBundleFiles(staging)
+ 	if err != nil {
+ 		return snapshotManifestEntries{}, err
+@@ -1009,7 +1083,10 @@ func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isO
+ 	}
+ 	files, stateFiles := map[string]artifacts.ManifestFile{}, map[string]artifacts.ManifestFile{}
+ 	var sizeBytes, rootfsSize int64
+-	cache := map[string]string{}
++	cache, verified, err := hashStagedFiles(staging, manifestHashedNames(bundleFiles, isOCI), known)
++	if err != nil {
++		return snapshotManifestEntries{}, err
++	}
+ 	for _, name := range bundleFiles {
+ 		if isOCI && (name == vmstateSnapshotName || name == memorySnapshotName) {
+ 			size, statErr := statStagedOCISnapshotFile(staging, name, vmstatePath, memoryPath)
+@@ -1052,10 +1129,76 @@ func collectSnapshotManifestEntries(staging, vmstatePath, memoryPath string, isO
+ 		MemorySnapshot: inspectStagedMemorySnapshot(staging, memoryPath, isOCI),
+ 		Cache:          cache,
+ 		Names:          bundleFiles,
++		Verified:       verified,
+ 	}, nil
+ }
+ 
+-func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir string, kind fastletapi.SnapshotKind, vmstatePath, memoryPath string) (int64, error) {
++// hashStagedFile hashes one staged file and proves the file identity it
++// hashed (a variable so tests can count the reads).
++var hashStagedFile = agentpull.HashAndTrackFile
++
++// hashStagedFiles returns the checksum cache of the named staged files
++// (path -> sha256) and their proofs (name -> VerifiedFile). A file whose
++// proof in known still matches it is not read again. The other files are
++// hashed concurrently, so the set costs its largest file instead of the sum
++// of all of them; SHA256File and HashAndTrackFile use per-call buffers.
++func hashStagedFiles(staging string, names []string, known map[string]agentpull.VerifiedFile) (map[string]string, map[string]agentpull.VerifiedFile, error) {
++	cache := make(map[string]string, len(names))
++	verified := make(map[string]agentpull.VerifiedFile, len(names))
++	// Known digests go into the maps before any hashing goroutine starts:
++	// from then on only the goroutines write them, under the lock.
++	var misses []string
++	for _, name := range names {
++		path := filepath.Join(staging, name)
++		if proof, ok := known[name]; ok && proofHolds(path, proof) {
++			cache[path] = proof.SHA256()
++			verified[name] = proof
++			continue
++		}
++		misses = append(misses, name)
++	}
++	var (
++		mu   sync.Mutex
++		wg   sync.WaitGroup
++		errs []error
++	)
++	for _, name := range misses {
++		path := filepath.Join(staging, name)
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			sum, _, proof, err := hashStagedFile(path)
++			mu.Lock()
++			defer mu.Unlock()
++			if err != nil {
++				errs = append(errs, fmt.Errorf("checksum %s: %w", name, err))
++				return
++			}
++			cache[path] = sum
++			verified[name] = proof
++		}()
++	}
++	wg.Wait()
++	if err := errors.Join(errs...); err != nil {
++		return nil, nil, err
++	}
++	return cache, verified, nil
++}
++
++// proofHolds reports whether path is still the unmodified file proof was
++// computed on.
++func proofHolds(path string, proof agentpull.VerifiedFile) bool {
++	file, err := os.Open(path)
++	if err != nil {
++		return false
++	}
++	defer file.Close()
++	return proof.MatchesFile(file)
++}
++
++// assembleSnapshotManifestWithFiles writes the manifest and SHA256SUMS of a
++// staged snapshot set (see collectSnapshotManifestEntries for known).
++func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir string, kind fastletapi.SnapshotKind, vmstatePath, memoryPath string, known map[string]agentpull.VerifiedFile) (int64, error) {
+ 	state, err := loadState(sandboxDir)
+ 	if err != nil {
+ 		return 0, err
+@@ -1065,7 +1208,7 @@ func assembleSnapshotManifestWithFiles(stateRoot, ociRoot, staging, sandboxDir s
+ 		return 0, err
+ 	}
+ 	isOCI := isOCICheckpointOrTemplateRef(sourceRef)
+-	entries, err := collectSnapshotManifestEntries(staging, vmstatePath, memoryPath, isOCI)
++	entries, err := collectSnapshotManifestEntries(staging, vmstatePath, memoryPath, isOCI, known)
+ 	if err != nil {
+ 		return 0, err
+ 	}
+diff --git a/internal/runtime/firecracker/snapshot_hash_test.go b/internal/runtime/firecracker/snapshot_hash_test.go
+new file mode 100644
+index 00000000..29c171d8
+--- /dev/null
++++ b/internal/runtime/firecracker/snapshot_hash_test.go
+@@ -0,0 +1,189 @@
++package firecracker
++
++import (
++	"bytes"
++	"os"
++	"path/filepath"
++	"sync"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"fast-sandbox/internal/artifacts"
++	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
++)
++
++// countStagedHashes wraps the staged-file hash and returns the base names
++// it read, one entry per read.
++func countStagedHashes(t *testing.T) func() []string {
++	t.Helper()
++	var (
++		mu    sync.Mutex
++		calls []string
++	)
++	original := hashStagedFile
++	hashStagedFile = func(path string) (string, int64, agentpull.VerifiedFile, error) {
++		mu.Lock()
++		calls = append(calls, filepath.Base(path))
++		mu.Unlock()
++		return original(path)
++	}
++	t.Cleanup(func() { hashStagedFile = original })
++	return func() []string {
++		mu.Lock()
++		defer mu.Unlock()
++		return append([]string(nil), calls...)
++	}
++}
++
++func proveFile(t *testing.T, path string) agentpull.VerifiedFile {
++	t.Helper()
++	_, _, proof, err := agentpull.HashAndTrackFile(path)
++	require.NoError(t, err)
++	return proof
++}
++
++func TestHashStagedFilesUsesKnownDigests(t *testing.T) {
++	dir := t.TempDir()
++	for name, payload := range map[string]string{"a": "alpha", "b": "beta"} {
++		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(payload), 0o640))
++	}
++	known := map[string]agentpull.VerifiedFile{"a": proveFile(t, filepath.Join(dir, "a"))}
++	hashed := countStagedHashes(t)
++
++	cache, verified, err := hashStagedFiles(dir, []string{"a", "b"}, known)
++	require.NoError(t, err)
++	require.Equal(t, []string{"b"}, hashed(), "a file with a valid proof is not read again")
++	for _, name := range []string{"a", "b"} {
++		want, err := artifacts.SHA256File(filepath.Join(dir, name))
++		require.NoError(t, err)
++		require.Equal(t, want, cache[filepath.Join(dir, name)])
++		require.Equal(t, want, verified[name].SHA256(), "every hashed file carries its proof")
++	}
++
++	_, _, err = hashStagedFiles(dir, []string{"missing"}, nil)
++	require.Error(t, err)
++}
++
++// A proof of a file that changed since it was hashed is not trusted.
++func TestHashStagedFilesRehashesStaleProof(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "a")
++	require.NoError(t, os.WriteFile(path, []byte("alpha"), 0o640))
++	known := map[string]agentpull.VerifiedFile{"a": proveFile(t, path)}
++	require.NoError(t, os.Remove(path))
++	require.NoError(t, os.WriteFile(path, []byte("omega"), 0o640))
++	hashed := countStagedHashes(t)
++
++	cache, _, err := hashStagedFiles(dir, []string{"a"}, known)
++	require.NoError(t, err)
++	require.Equal(t, []string{"a"}, hashed())
++	want, err := artifacts.SHA256File(path)
++	require.NoError(t, err)
++	require.Equal(t, want, cache[path])
++}
++
++// An unknown name before known ones starts a hashing goroutine first; the
++// known digests must not be written to the maps concurrently with it (run
++// with -race).
++func TestHashStagedFilesUnknownBeforeKnown(t *testing.T) {
++	dir := t.TempDir()
++	var names []string
++	known := map[string]agentpull.VerifiedFile{}
++	for i := range 16 {
++		name := "f" + string(rune('a'+i))
++		path := filepath.Join(dir, name)
++		require.NoError(t, os.WriteFile(path, bytes.Repeat([]byte{byte(i)}, 4096), 0o640))
++		names = append(names, name)
++		if i%2 == 1 {
++			known[name] = proveFile(t, path)
++		}
++	}
++	for range 20 {
++		cache, verified, err := hashStagedFiles(dir, names, known)
++		require.NoError(t, err)
++		require.Len(t, cache, len(names))
++		require.Len(t, verified, len(names))
++		for _, name := range names {
++			want, err := artifacts.SHA256File(filepath.Join(dir, name))
++			require.NoError(t, err)
++			require.Equal(t, want, cache[filepath.Join(dir, name)])
++		}
++	}
++}
++
++// A Full snapshot reads each staged file once for its manifest, and the
++
++// The manifest entries read each native staged file once, in parallel,
++// and reuse a proof that still matches its file.
++func TestCollectSnapshotManifestEntriesHashesEachFileOnce(t *testing.T) {
++	staging := t.TempDir()
++	for _, name := range []string{publishedRootfsName, vmstateSnapshotName, memorySnapshotName} {
++		require.NoError(t, os.WriteFile(filepath.Join(staging, name), []byte(name+"-bytes"), 0o640))
++	}
++	known := map[string]agentpull.VerifiedFile{publishedRootfsName: proveFile(t, filepath.Join(staging, publishedRootfsName))}
++	hashed := countStagedHashes(t)
++
++	entries, err := collectSnapshotManifestEntries(staging, "", "", false, known)
++	require.NoError(t, err)
++	require.ElementsMatch(t, []string{vmstateSnapshotName, memorySnapshotName}, hashed(), "the proven rootfs is not read again")
++	for _, name := range []string{publishedRootfsName, vmstateSnapshotName, memorySnapshotName} {
++		want, err := artifacts.SHA256File(filepath.Join(staging, name))
++		require.NoError(t, err)
++		require.Equal(t, want, entries.Files[name].SHA256)
++		require.Equal(t, want, entries.Verified[name].SHA256())
++	}
++}
++
++// The cloned rootfs is hashed in the background; the assembly gets its proof
++// and does not read the file again.
++func TestBackgroundRootfsHashFeedsTheAssembly(t *testing.T) {
++	staging := t.TempDir()
++	for _, name := range []string{publishedRootfsName, vmstateSnapshotName, memorySnapshotName} {
++		require.NoError(t, os.WriteFile(filepath.Join(staging, name), []byte(name+"-bytes"), 0o640))
++	}
++	plan := &dumpPlan{staging: staging}
++	plan.startRootfsHash(filepath.Join(staging, publishedRootfsName))
++	plan.awaitRootfsHash()
++	require.Nil(t, plan.rootfsHash)
++	require.Contains(t, plan.verifiedFiles, publishedRootfsName)
++
++	hashed := countStagedHashes(t)
++	_, err := collectSnapshotManifestEntries(staging, "", "", false, plan.verifiedFiles)
++	require.NoError(t, err)
++	require.ElementsMatch(t, []string{vmstateSnapshotName, memorySnapshotName}, hashed())
++}
++
++// A failed background hash is dropped; the assembly hashes the file itself.
++func TestFailedBackgroundRootfsHashFallsBack(t *testing.T) {
++	original := hashStagedRootfs
++	t.Cleanup(func() { hashStagedRootfs = original })
++	hashStagedRootfs = func(string) (string, int64, agentpull.VerifiedFile, error) {
++		return "", 0, agentpull.VerifiedFile{}, os.ErrPermission
++	}
++	plan := &dumpPlan{staging: t.TempDir()}
++	plan.startRootfsHash(filepath.Join(plan.staging, publishedRootfsName))
++	plan.awaitRootfsHash()
++	require.Empty(t, plan.verifiedFiles)
++}
++
++// Discarding the staged set waits for the hash that reads from it.
++func TestDiscardStagingWaitsForBackgroundRootfsHash(t *testing.T) {
++	original := hashStagedRootfs
++	t.Cleanup(func() { hashStagedRootfs = original })
++	release := make(chan struct{})
++	var finished bool
++	hashStagedRootfs = func(path string) (string, int64, agentpull.VerifiedFile, error) {
++		<-release
++		finished = true
++		return original(path)
++	}
++	staging := t.TempDir()
++	require.NoError(t, os.WriteFile(filepath.Join(staging, publishedRootfsName), []byte("rootfs"), 0o640))
++	plan := &dumpPlan{staging: staging}
++	plan.startRootfsHash(filepath.Join(staging, publishedRootfsName))
++	close(release)
++	plan.discardStaging()
++	require.True(t, finished, "staging is removed only after the hash finished")
++	require.NoDirExists(t, staging)
++}
+diff --git a/internal/runtime/firecracker/vmm_engine.go b/internal/runtime/firecracker/vmm_engine.go
+index 60b9d9b6..173e00cf 100644
+--- a/internal/runtime/firecracker/vmm_engine.go
++++ b/internal/runtime/firecracker/vmm_engine.go
+@@ -1146,14 +1146,14 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec)
+ 	if err := e.dumpFullSnapshotWindow(ctx, &plan, state, spec.Disk.Path, endpoint, isOCI, precheckNeed, precheckMemBytes, assumedSpillDirect, assumedDiff, prevalidatedDiff); err != nil {
+ 		plan.cleanupSpill()
+ 		e.NotifySpillFreed()
+-		_ = os.RemoveAll(plan.staging)
++		plan.discardStaging()
+ 		return directvm.BootArtifact{}, err
+ 	}
+ 
+ 	if capErr := e.ensurePostDumpPackCapacity(ctx, plan, isOCI); capErr != nil {
+ 		plan.cleanupSpill()
+ 		e.NotifySpillFreed()
+-		_ = os.RemoveAll(plan.staging)
++		plan.discardStaging()
+ 		if plan.keepPaused {
+ 			capErr = e.rollbackPausedCaptureEndpoint(ctx, endpoint, &plan, state, capErr)
+ 		}
+@@ -1162,11 +1162,12 @@ func (e *VMMEngine) captureFull(ctx context.Context, spec directvm.CaptureSpec)
+ 
+ 	vmstatePath := plan.vmstateFilePath()
+ 	memoryPath := plan.memoryFilePath()
+-	sizeBytes, err := assembleSnapshotManifestWithFiles(plan.stateRoot, e.ociRoot, plan.staging, plan.sandboxDir, kind, vmstatePath, memoryPath)
++	plan.awaitRootfsHash()
++	sizeBytes, err := assembleSnapshotManifestWithFiles(plan.stateRoot, e.ociRoot, plan.staging, plan.sandboxDir, kind, vmstatePath, memoryPath, plan.verifiedFiles)
+ 	if err != nil {
+ 		plan.cleanupSpill()
+ 		e.NotifySpillFreed()
+-		_ = os.RemoveAll(plan.staging)
++		plan.discardStaging()
+ 		if plan.keepPaused {
+ 			err = e.rollbackPausedCaptureEndpoint(ctx, endpoint, &plan, state, err)
+ 		}
+@@ -1443,6 +1444,11 @@ func (e *VMMEngine) dumpFullSnapshotWindow(
+ 
+ 	stagedRootfs := filepath.Join(plan.staging, publishedRootfsName)
+ 	rootfsCloned := !isOCI && reflinkOnly(targets.rootfs, stagedRootfs) == nil
++	if rootfsCloned {
++		// The clone is immutable from here on: hash it while the VM is
++		// paused, dumped and its memory relocated.
++		plan.startRootfsHash(stagedRootfs)
++	}
+ 
+ 	client := e.cfg.NewClient(endpoint)
+ 	defer client.Close()
