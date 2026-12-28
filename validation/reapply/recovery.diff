@@ -1,0 +1,2300 @@
+diff --git a/docs/architecture/control-plane/operator.md b/docs/architecture/control-plane/operator.md
+index fbd571f5e..c7de01b9e 100644
+--- a/docs/architecture/control-plane/operator.md
++++ b/docs/architecture/control-plane/operator.md
+@@ -30,6 +30,8 @@ The controller manager runs three independent, level-triggered reconcilers that
+ - **Task orchestration**: Optional `taskTemplate` (and `shardTaskPatches`) instructs an in-pod task executor to run structured workloads with `preStart`/`postStop` hooks and configurable post-completion retention (`Retain` or `Release`).
+ - **Status reporting**: Separates infrastructure health (`Pending`, `Succeed` when Pods are running and ready, `Pausing`, `Paused`, `Resuming`, `Completed`, `Failed` with structured `PodFailed` conditions) from task execution counters.
+ 
++After allocation, changing `spec.poolRef` to another `Pool` keeps existing Pods and additional replicas in the recorded source `Pool`. The controller checks Pod ownership and emits a `PoolRefUpdateRejected` warning. To switch pools while the source `Pool` exists, create a new `BatchSandbox`. Once the API server confirms that the source `Pool` is gone and all its allocated Pods have been released or deleted, an active `BatchSandbox` without a `taskTemplate` can receive a fresh allocation from its current `spec.poolRef`. Failed sandboxes retain their original allocation for recovery.
++
+ ### `Pool` (Two-Level Pre-Warmed Capacity)
+ 
+ Creating a Pod from scratch incurs Kubernetes scheduling, kubelet admission, and image-pull latency. `Pool` eliminates this cold-start path by holding pre-warmed Pods ready for constant-time assignment:
+diff --git a/kubernetes/internal/controller/allocation_store_test.go b/kubernetes/internal/controller/allocation_store_test.go
+index 5f5fd44b1..0fdb8344b 100644
+--- a/kubernetes/internal/controller/allocation_store_test.go
++++ b/kubernetes/internal/controller/allocation_store_test.go
+@@ -26,6 +26,7 @@ import (
+ 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+ 
+ 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
++	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
+ )
+ 
+ func TestInMemoryAllocationStore_GetAllocation_Empty(t *testing.T) {
+@@ -194,13 +195,16 @@ func TestInMemoryAllocationStore_Recover(t *testing.T) {
+ 
+ 	client := fake.NewClientBuilder().
+ 		WithScheme(scheme).
++		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
+ 		WithObjects(sandbox1, sandbox2, sandbox3).
+ 		Build()
+ 
+ 	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
+ 	ctx := context.Background()
+ 
+-	err := store.Recover(ctx, client)
++	err := store.RecoverPool(ctx, client, "default", "pool1")
++	assert.NoError(t, err)
++	err = store.RecoverPool(ctx, client, "default", "pool2")
+ 	assert.NoError(t, err)
+ 
+ 	assert.Equal(t, "sandbox1", store.pools["default/pool1"].data["pod1"])
+@@ -254,13 +258,14 @@ func TestInMemoryAllocationStore_Recover_ReleaseOnlyOwnPods(t *testing.T) {
+ 
+ 	client := fake.NewClientBuilder().
+ 		WithScheme(scheme).
++		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
+ 		WithObjects(sandbox2, sandbox1).
+ 		Build()
+ 
+ 	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
+ 	ctx := context.Background()
+ 
+-	err := store.Recover(ctx, client)
++	err := store.RecoverPool(ctx, client, "default", "pool1")
+ 	assert.NoError(t, err)
+ 
+ 	assert.Equal(t, "sandbox2", store.pools["default/pool1"].data["pod1"])
+@@ -319,13 +324,14 @@ func TestInMemoryAllocationStore_Recover_ReleasePodReassignedMultipleTimes(t *te
+ 
+ 	client := fake.NewClientBuilder().
+ 		WithScheme(scheme).
++		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
+ 		WithObjects(sandbox3, sandbox2, sandbox1).
+ 		Build()
+ 
+ 	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
+ 	ctx := context.Background()
+ 
+-	err := store.Recover(ctx, client)
++	err := store.RecoverPool(ctx, client, "default", "pool1")
+ 	assert.NoError(t, err)
+ 
+ 	assert.Equal(t, "sandbox3", store.pools["default/pool1"].data["pod1"])
+@@ -359,10 +365,11 @@ func TestInMemoryAllocationStore_Recover_ClearsExisting(t *testing.T) {
+ 
+ 	client = fake.NewClientBuilder().
+ 		WithScheme(scheme).
++		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
+ 		WithObjects(sandbox).
+ 		Build()
+ 
+-	err := store.Recover(ctx, client)
++	err := store.RecoverPool(ctx, client, "default", "pool1")
+ 	assert.NoError(t, err)
+ 
+ 	_, exists := store.pools["default/pool1"].data["old-pod"]
+diff --git a/kubernetes/internal/controller/allocator.go b/kubernetes/internal/controller/allocator.go
+index 215421e81..42c856b0a 100644
+--- a/kubernetes/internal/controller/allocator.go
++++ b/kubernetes/internal/controller/allocator.go
+@@ -19,12 +19,11 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+-	"os"
++	"slices"
+ 	"sync"
+ 	"time"
+ 
+ 	corev1 "k8s.io/api/core/v1"
+-	"k8s.io/apimachinery/pkg/types"
+ 	"k8s.io/apimachinery/pkg/util/sets"
+ 	"k8s.io/client-go/util/retry"
+ 	"sigs.k8s.io/controller-runtime/pkg/client"
+@@ -34,6 +33,7 @@ import (
+ 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+ 	algorithm "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/algorithm"
+ 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
++	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
+ )
+ 
+ type allocationStore interface {
+@@ -45,7 +45,7 @@ type allocationStore interface {
+ 	// ReleaseSandboxAllocation releases all pods allocated to the given sandbox name.
+ 	// This is used when a BatchSandbox is deleted and its allocation needs to be cleaned up.
+ 	ReleaseSandboxAllocation(ctx context.Context, ns string, poolName string, sandboxName string)
+-	Recover(ctx context.Context, c client.Client) error
++	RecoverPool(ctx context.Context, c client.Client, ns string, poolName string) error
+ }
+ 
+ // poolEntry represents a single pool's allocation data with its own lock for fine-grained concurrency control
+@@ -68,61 +68,55 @@ func newInMemoryAllocationStore() allocationStore {
+ 	}
+ }
+ 
+-// Recover builds the allocation map from all BatchSandboxes
+-// This should be called once during controller initialization before reconcile starts
+-func (store *inMemoryAllocationStore) Recover(ctx context.Context, c client.Client) error {
++// RecoverPool builds the allocation map for one namespace/Pool from its BatchSandboxes.
++// The snapshot is published only after every matching sandbox has been decoded, so a
++// malformed record keeps that Pool unavailable without disturbing healthy Pools or
++// replacing its last complete allocation with an empty one.
++func (store *inMemoryAllocationStore) RecoverPool(ctx context.Context, c client.Client, ns, poolName string) error {
+ 	log := logf.FromContext(ctx)
+-	log.Info("Starting allocation recovery from BatchSandboxes")
+ 
++	// Scope the list to the requested namespace/Pool via the manager's poolRef
++	// field index so recovering each Pool does not scan every BatchSandbox in
++	// the cluster while holding the allocator-wide recovery lock.
+ 	batchSandboxList := &sandboxv1alpha1.BatchSandboxList{}
+-	if err := c.List(ctx, batchSandboxList); err != nil {
++	if err := c.List(ctx, batchSandboxList,
++		client.InNamespace(ns),
++		client.MatchingFields{fieldindex.IndexNameForPoolRef: poolName},
++	); err != nil {
+ 		return fmt.Errorf("failed to list batch sandboxes for recovery: %w", err)
+ 	}
+ 
+-	// Build new pools map first without holding the lock
+-	newPools := make(map[string]*poolEntry)
+-
+-	for _, sbx := range batchSandboxList.Items {
+-		poolRef := sbx.Spec.PoolRef
+-		if poolRef == "" {
++	// Build the complete snapshot before publishing it to the store.
++	data := make(map[string]string)
++	for i := range batchSandboxList.Items {
++		sbx := &batchSandboxList.Items[i]
++		if sbx.Namespace != ns || sbx.Spec.PoolRef != poolName {
+ 			continue
+ 		}
+-		allocation, err := store.syncer.GetAllocation(ctx, &sbx)
++		allocation, err := store.syncer.GetAllocation(ctx, sbx)
+ 		if err != nil {
+-			log.Error(err, "Failed to unmarshal sandbox allocation during recovery", "sandbox", sbx.Name)
+-			return err
+-		}
+-		key := store.poolKey(sbx.Namespace, poolRef)
+-		entry, exists := newPools[key]
+-		if !exists {
+-			entry = &poolEntry{
+-				data: make(map[string]string),
+-			}
+-			newPools[key] = entry
++			return fmt.Errorf("failed to unmarshal sandbox allocation %s/%s during recovery: %w", sbx.Namespace, sbx.Name, err)
+ 		}
+-
+-		allocReleased, err := store.syncer.GetReleased(ctx, &sbx)
++		allocReleased, err := store.syncer.GetReleased(ctx, sbx)
+ 		if err != nil {
+-			log.Error(err, "Failed to unmarshal sandbox released during recovery", "sandbox", sbx.Name)
+-			return err
++			return fmt.Errorf("failed to unmarshal sandbox released %s/%s during recovery: %w", sbx.Namespace, sbx.Name, err)
+ 		}
+ 		// Skip completed releases before assigning pods so a previous owner
+ 		// cannot overwrite a recovered reservation. Keep in-progress alloc-release pods reserved.
+ 		releasedSet := sets.New(allocReleased.Pods...)
+ 		for _, podName := range allocation.Pods {
+ 			if !releasedSet.Has(podName) {
+-				entry.data[podName] = sbx.Name
++				data[podName] = sbx.Name
+ 			}
+ 		}
+-
+-		log.Info("Recovered sandbox allocation", "pool", poolRef, "sandbox", sbx.Name, "pods", len(allocation.Pods))
+ 	}
+ 
+-	store.poolsMu.Lock()
+-	store.pools = newPools
+-	store.poolsMu.Unlock()
++	entry := store.getOrCreatePool(ns, poolName)
++	entry.mu.Lock()
++	entry.data = data
++	entry.mu.Unlock()
+ 
+-	log.Info("Allocation recovery completed", "totalPools", len(store.pools))
++	log.Info("Allocation recovery completed", "pool", store.poolKey(ns, poolName), "pods", len(data))
+ 	return nil
+ }
+ 
+@@ -273,43 +267,33 @@ func newAnnoAllocationSyncer(c client.Client, apiReader client.Reader) allocatio
+ }
+ 
+ func (syncer *annoAllocationSyncer) SetAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, allocation *sandboxAllocation) error {
+-	allocation.PoolRef = sandbox.Spec.PoolRef
++	currentAllocation, err := parseSandboxAllocation(sandbox)
++	if err != nil {
++		return fmt.Errorf("read current sandbox allocation: %w", err)
++	}
++	allocation.PoolRef = currentAllocation.EffectivePoolRef(sandbox.Spec.PoolRef)
+ 	allocation.Generation = sandbox.Generation
+ 	js, err := json.Marshal(allocation)
+ 	if err != nil {
+ 		return err
+ 	}
+-	anno := sandbox.GetAnnotations()
+-	if anno == nil {
+-		anno = make(map[string]string)
+-	}
+-	anno[annoAllocStatusKey] = string(js)
+-	sandbox.SetAnnotations(anno)
+-
+-	needAddFinalizer := !controllerutil.ContainsFinalizer(sandbox, finalizerPoolAllocation)
+-	if needAddFinalizer {
+-		sandbox.SetFinalizers(append(sandbox.GetFinalizers(), finalizerPoolAllocation))
++	updated := sandbox.DeepCopy()
++	if updated.Annotations == nil {
++		updated.Annotations = make(map[string]string)
+ 	}
++	updated.Annotations[annoAllocStatusKey] = string(js)
++	controllerutil.AddFinalizer(updated, finalizerPoolAllocation)
+ 
+-	meta := map[string]any{
+-		"annotations": map[string]string{
+-			annoAllocStatusKey: string(js),
+-		},
+-	}
+-	if needAddFinalizer {
+-		meta["finalizers"] = sandbox.GetFinalizers()
+-	}
+-	patchData, err := json.Marshal(map[string]any{"metadata": meta})
+-	if err != nil {
+-		return err
+-	}
+-	obj := &sandboxv1alpha1.BatchSandbox{}
+-	obj.Name = sandbox.Name
+-	obj.Namespace = sandbox.Namespace
++	// A stale scheduling decision must not commit after the requested pool
++	// changed or a different controller committed an allocation.
++	patch := client.MergeFromWithOptions(sandbox, client.MergeFromWithOptimisticLock{})
+ 	persistStart := time.Now()
+-	patchErr := syncer.client.Patch(ctx, obj, client.RawPatch(types.MergePatchType, patchData))
+-	recordAllocatorPersistAllocStateDuration(ctx, sandbox, time.Since(persistStart), patchErr)
+-	return patchErr
++	err = syncer.client.Patch(ctx, updated, patch)
++	recordAllocatorPersistAllocStateDuration(ctx, sandbox, time.Since(persistStart), err)
++	if err == nil {
++		updated.DeepCopyInto(sandbox)
++	}
++	return err
+ }
+ 
+ func (syncer *annoAllocationSyncer) GetAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox) (*sandboxAllocation, error) {
+@@ -428,27 +412,29 @@ type Allocator interface {
+ }
+ 
+ type defaultAllocator struct {
+-	store       allocationStore
+-	syncer      allocationSyncer
+-	client      client.Client
+-	algorithm   algorithm.Algorithm
+-	recoverOnce sync.Once
++	store          allocationStore
++	syncer         allocationSyncer
++	client         client.Client
++	algorithm      algorithm.Algorithm
++	recoveryMu     sync.Mutex
++	recoveredPools map[string]bool
+ }
+ 
+ // NewDefaultAllocator requires an uncached reader for release/finalizer retries.
+ func NewDefaultAllocator(c client.Client, apiReader client.Reader) Allocator {
+ 	return &defaultAllocator{
+-		store:     newInMemoryAllocationStore(),
+-		syncer:    newAnnoAllocationSyncer(c, apiReader),
+-		client:    c,
+-		algorithm: &algorithm.PackedSchedule{},
++		store:          newInMemoryAllocationStore(),
++		syncer:         newAnnoAllocationSyncer(c, apiReader),
++		client:         c,
++		algorithm:      &algorithm.PackedSchedule{},
++		recoveredPools: make(map[string]bool),
+ 	}
+ }
+ 
+ func (allocator *defaultAllocator) Schedule(ctx context.Context, spec *allocSpec) (*algorithm.AllocAction, error) {
+ 	log := logf.FromContext(ctx)
+ 	log.Info("Schedule started", "pool", spec.Pool.Name, "totalPods", len(spec.Pods), "sandboxes", len(spec.Sandboxes))
+-	if err := allocator.checkRecovery(ctx); err != nil {
++	if err := allocator.checkRecovery(ctx, spec.Pool); err != nil {
+ 		return nil, err
+ 	}
+ 
+@@ -465,7 +451,7 @@ func (allocator *defaultAllocator) Schedule(ctx context.Context, spec *allocSpec
+ 	// handles them without any special-casing outside this function.
+ 	// Terminating sandboxes are handled inside getSandboxRequest: they receive no new supplement and
+ 	// task cleanup hands back pods before they can be recycled.
+-	allRequest, err := allocator.getAllRequest(ctx, spec.Sandboxes, podAllocation)
++	allRequest, err := allocator.getAllRequest(ctx, spec, podAllocation)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -486,16 +472,20 @@ func (allocator *defaultAllocator) Schedule(ctx context.Context, spec *allocSpec
+ // orphan entries for pods in podAllocation whose sandbox is no longer in the sandboxes list
+ // (e.g. force-deleted). Orphan entries carry PodSupplement=0 and ToRelease set to the orphan
+ // pods so the normal recycle path handles them without special-casing in the caller.
+-func (allocator *defaultAllocator) getAllRequest(ctx context.Context, sandboxes []*sandboxv1alpha1.BatchSandbox, podAllocation map[string]string) ([]*algorithm.SandboxRequest, error) {
++func (allocator *defaultAllocator) getAllRequest(ctx context.Context, spec *allocSpec, podAllocation map[string]string) ([]*algorithm.SandboxRequest, error) {
+ 	log := logf.FromContext(ctx)
+-	existingSandboxes := make(map[string]struct{}, len(sandboxes))
+-	allRequest := make([]*algorithm.SandboxRequest, 0, len(sandboxes))
+-	for _, sandbox := range sandboxes {
++	existingSandboxes := make(map[string]struct{}, len(spec.Sandboxes))
++	allRequest := make([]*algorithm.SandboxRequest, 0, len(spec.Sandboxes))
++	for _, sandbox := range spec.Sandboxes {
+ 		existingSandboxes[sandbox.Name] = struct{}{}
+ 		request, err := allocator.getSandboxRequest(ctx, sandbox, podAllocation)
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		if request.PodSupplement > 0 && sandbox.Spec.PoolRef != "" && sandbox.Spec.PoolRef != spec.Pool.Name &&
++			!hasSourcePoolReservation(spec, sandbox.Name, request.CurAllocation, podAllocation) {
++			request.PodSupplement = 0
++		}
+ 		allRequest = append(allRequest, request)
+ 	}
+ 	orphanToRelease := make(map[string][]string)
+@@ -515,6 +505,18 @@ func (allocator *defaultAllocator) getAllRequest(ctx context.Context, sandboxes
+ 	return allRequest, nil
+ }
+ 
++// A recorded source that differs from the requested Pool may grow its
++// allocation only while the current Pool actually owns a reserved Pod.
++func hasSourcePoolReservation(spec *allocSpec, sandbox string, allocated []string, reservations map[string]string) bool {
++	for _, pod := range spec.Pods {
++		if reservations[pod.Name] == sandbox && slices.Contains(allocated, pod.Name) &&
++			podBelongsToSourcePool(pod, spec.Pool.Name, spec.Pool) {
++			return true
++		}
++	}
++	return false
++}
++
+ func (allocator *defaultAllocator) getSandboxRequest(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, podAllocation map[string]string) (*algorithm.SandboxRequest, error) {
+ 	allocated, err := allocator.GetSandboxAllocation(ctx, sandbox)
+ 	if err != nil {
+@@ -598,7 +600,7 @@ func (allocator *defaultAllocator) GetSandboxReleased(ctx context.Context, sandb
+ 
+ func (allocator *defaultAllocator) GetPoolAllocation(ctx context.Context, pool *sandboxv1alpha1.Pool) (map[string]string, error) {
+ 	// Eviction and the capacity metrics read the store before the first Schedule.
+-	if err := allocator.checkRecovery(ctx); err != nil {
++	if err := allocator.checkRecovery(ctx, pool); err != nil {
+ 		return nil, err
+ 	}
+ 	alloc, err := allocator.store.GetAllocation(ctx, pool)
+@@ -612,37 +614,29 @@ func (allocator *defaultAllocator) GetPoolAllocation(ctx context.Context, pool *
+ }
+ 
+ func (allocator *defaultAllocator) ClearPoolAllocation(ctx context.Context, ns string, poolName string) error {
+-	return allocator.store.ClearAllocation(ctx, ns, poolName)
++	if err := allocator.store.ClearAllocation(ctx, ns, poolName); err != nil {
++		return err
++	}
++	allocator.recoveryMu.Lock()
++	delete(allocator.recoveredPools, ns+"/"+poolName)
++	allocator.recoveryMu.Unlock()
++	return nil
+ }
+ 
+ func (allocator *defaultAllocator) ReleasePodsAllocation(ctx context.Context, ns string, poolName string, pods []string) {
+ 	allocator.store.ReleaseAllocation(ctx, ns, poolName, "", pods)
+ }
+ 
+-// SyncSandboxAllocation updates the in-memory allocation store and then persists to the sandbox annotation.
+-// If annotation sync fails, the in-memory store is rolled back to the previous state to maintain consistency.
++// SyncSandboxAllocation persists the allocation before updating the in-memory
++// store, so a stale scheduling decision cannot change local reservations.
+ func (allocator *defaultAllocator) SyncSandboxAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, pods []string) error {
+ 	log := logf.FromContext(ctx)
+ 	log.Info("Syncing sandbox allocation", "sandbox", sandbox.Name, "pods", pods)
+-	poolRef := sandbox.Spec.PoolRef
+-
+-	// Snapshot the current in-memory state for rollback on failure.
+-	oldState, err := allocator.syncer.GetAllocation(ctx, sandbox)
+-	if err != nil {
+-		return fmt.Errorf("failed to get current sandbox allocation: %w", err)
+-	}
+-
+-	// Phase 1: update in-memory store optimistically.
+-	allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, pods)
+-
+-	// Phase 2: persist to sandbox annotation.
+ 	allocation := &sandboxAllocation{Pods: pods}
+ 	if err := allocator.syncer.SetAllocation(ctx, sandbox, allocation); err != nil {
+-		// Rollback in-memory store to the previous state.
+-		log.Error(err, "Rollback sandbox allocation", "sandbox", sandbox.Name, "pods", oldState.Pods)
+-		allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, oldState.Pods)
+ 		return err
+ 	}
++	allocator.store.UpdateAllocation(ctx, sandbox.Namespace, allocation.PoolRef, sandbox.Name, pods)
+ 	return nil
+ }
+ 
+@@ -652,7 +646,7 @@ func (allocator *defaultAllocator) SyncSandboxAllocation(ctx context.Context, sa
+ func (allocator *defaultAllocator) SyncSandboxReleased(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, pods []string) error {
+ 	log := logf.FromContext(ctx)
+ 	log.Info("Syncing sandbox released", "sandbox", sandbox.Name, "pods", pods)
+-	poolRef := sandbox.Spec.PoolRef
++	poolRef := utils.EffectivePoolRef(sandbox)
+ 
+ 	// Phase 1: persist to sandbox annotation.
+ 	released := &allocationReleased{Pods: pods}
+@@ -666,18 +660,30 @@ func (allocator *defaultAllocator) SyncSandboxReleased(ctx context.Context, sand
+ 	return nil
+ }
+ 
+-// checkRecovery runs the one-time state recovery. If recovery fails the process
+-// is terminated via os.Exit(1) because the allocator cannot operate with an
+-// inconsistent in-memory state. The error return is kept for interface compatibility
+-// but will never actually be returned.
+-func (allocator *defaultAllocator) checkRecovery(ctx context.Context) error {
+-	allocator.recoverOnce.Do(func() {
+-		log := logf.FromContext(ctx)
+-		if err := allocator.store.Recover(ctx, allocator.client); err != nil {
+-			log.Error(err, "Fatal: allocator state recovery failed, exiting")
+-			os.Exit(1)
+-		}
+-	})
++// checkRecovery recovers a Pool's allocation state on first use. Recovery is scoped
++// per Pool: a malformed record leaves only that Pool unavailable and returns a
++// retryable error, while healthy Pools keep operating. The caller's reconcile error
++// drives the retry backoff for the affected Pool.
++func (allocator *defaultAllocator) checkRecovery(ctx context.Context, pool *sandboxv1alpha1.Pool) error {
++	if pool == nil {
++		return nil
++	}
++	key := pool.Namespace + "/" + pool.Name
++	allocator.recoveryMu.Lock()
++	defer allocator.recoveryMu.Unlock()
++	if allocator.recoveredPools == nil {
++		allocator.recoveredPools = make(map[string]bool)
++	}
++	if allocator.recoveredPools[key] {
++		return nil
++	}
++	log := logf.FromContext(ctx)
++	if err := allocator.store.RecoverPool(ctx, allocator.client, pool.Namespace, pool.Name); err != nil {
++		log.Error(err, "Allocator state recovery failed for pool", "pool", key)
++		return fmt.Errorf("recover allocator state for pool %s: %w", key, err)
++	}
++	allocator.recoveredPools[key] = true
++	log.Info("Allocator state recovered", "pool", key)
+ 	return nil
+ }
+ 
+diff --git a/kubernetes/internal/controller/allocator_mock_test.go b/kubernetes/internal/controller/allocator_mock_test.go
+index cae36f7fd..d1fc6d55d 100644
+--- a/kubernetes/internal/controller/allocator_mock_test.go
++++ b/kubernetes/internal/controller/allocator_mock_test.go
+@@ -66,18 +66,18 @@ func (mr *MockallocationStoreMockRecorder) GetAllocation(ctx, pool interface{})
+ 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAllocation", reflect.TypeOf((*MockallocationStore)(nil).GetAllocation), ctx, pool)
+ }
+ 
+-// Recover mocks base method.
+-func (m *MockallocationStore) Recover(ctx context.Context, c client.Client) error {
++// RecoverPool mocks base method.
++func (m *MockallocationStore) RecoverPool(ctx context.Context, c client.Client, ns, poolName string) error {
+ 	m.ctrl.T.Helper()
+-	ret := m.ctrl.Call(m, "Recover", ctx, c)
++	ret := m.ctrl.Call(m, "RecoverPool", ctx, c, ns, poolName)
+ 	ret0, _ := ret[0].(error)
+ 	return ret0
+ }
+ 
+-// Recover indicates an expected call of Recover.
+-func (mr *MockallocationStoreMockRecorder) Recover(ctx, c interface{}) *gomock.Call {
++// RecoverPool indicates an expected call of RecoverPool.
++func (mr *MockallocationStoreMockRecorder) RecoverPool(ctx, c, ns, poolName interface{}) *gomock.Call {
+ 	mr.mock.ctrl.T.Helper()
+-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Recover", reflect.TypeOf((*MockallocationStore)(nil).Recover), ctx, c)
++	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RecoverPool", reflect.TypeOf((*MockallocationStore)(nil).RecoverPool), ctx, c, ns, poolName)
+ }
+ 
+ // ReleaseAllocation mocks base method.
+diff --git a/kubernetes/internal/controller/allocator_recovery_test.go b/kubernetes/internal/controller/allocator_recovery_test.go
+new file mode 100644
+index 000000000..a9ae5eb4f
+--- /dev/null
++++ b/kubernetes/internal/controller/allocator_recovery_test.go
+@@ -0,0 +1,203 @@
++// Copyright 2025 The OpenSandbox Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package controller
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/runtime"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	"sigs.k8s.io/controller-runtime/pkg/client/fake"
++	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
++
++	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
++	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
++)
++
++func newRecoveryTestSandbox(namespace, name, poolName string, annotations map[string]string) *sandboxv1alpha1.BatchSandbox {
++	return &sandboxv1alpha1.BatchSandbox{
++		ObjectMeta: metav1.ObjectMeta{
++			Name:        name,
++			Namespace:   namespace,
++			Annotations: annotations,
++		},
++		Spec: sandboxv1alpha1.BatchSandboxSpec{PoolRef: poolName},
++	}
++}
++
++func recoveryTestAllocationJSON(t *testing.T, pods ...string) string {
++	t.Helper()
++	raw, err := json.Marshal(&sandboxAllocation{Pods: pods})
++	require.NoError(t, err)
++	return string(raw)
++}
++
++func TestInMemoryAllocationStore_RecoverPoolIsolatesMalformedMetadata(t *testing.T) {
++	scheme := runtime.NewScheme()
++	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
++
++	healthy := newRecoveryTestSandbox("default", "healthy", "pool-a", map[string]string{
++		annoAllocStatusKey: recoveryTestAllocationJSON(t, "pod-a"),
++	})
++	badReleased := newRecoveryTestSandbox("default", "bad-released", "pool-b", map[string]string{
++		annoAllocStatusKey:   recoveryTestAllocationJSON(t, "pod-b"),
++		annoAllocReleasedKey: "{",
++	})
++	badAllocation := newRecoveryTestSandbox("default", "bad-allocation", "pool-c", map[string]string{
++		annoAllocStatusKey: "{",
++	})
++
++	c := fake.NewClientBuilder().WithScheme(scheme).
++		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
++		WithObjects(healthy, badReleased, badAllocation).Build()
++	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
++	ctx := context.Background()
++
++	require.NoError(t, store.RecoverPool(ctx, c, "default", "pool-a"))
++	assert.Equal(t, "healthy", store.pools["default/pool-a"].data["pod-a"])
++
++	err := store.RecoverPool(ctx, c, "default", "pool-b")
++	require.Error(t, err)
++	assert.Contains(t, err.Error(), "bad-released")
++	_, published := store.pools["default/pool-b"]
++	assert.False(t, published, "a malformed record must not publish a partial pool snapshot")
++
++	err = store.RecoverPool(ctx, c, "default", "pool-c")
++	require.Error(t, err)
++	_, published = store.pools["default/pool-c"]
++	assert.False(t, published, "a malformed alloc-status must not publish a partial pool snapshot")
++
++	// Repairing the record recovers the pool without recreating the store.
++	repaired := &sandboxv1alpha1.BatchSandbox{}
++	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(badReleased), repaired))
++	repaired.Annotations[annoAllocReleasedKey] = `{"pods":[]}`
++	require.NoError(t, c.Update(ctx, repaired))
++
++	require.NoError(t, store.RecoverPool(ctx, c, "default", "pool-b"))
++	assert.Equal(t, "bad-released", store.pools["default/pool-b"].data["pod-b"])
++}
++
++func TestInMemoryAllocationStore_RecoverPoolScopesListToNamespaceAndPool(t *testing.T) {
++	scheme := runtime.NewScheme()
++	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
++
++	healthy := newRecoveryTestSandbox("default", "healthy", "pool-a", map[string]string{
++		annoAllocStatusKey: recoveryTestAllocationJSON(t, "pod-a"),
++	})
++	malformedOtherPool := newRecoveryTestSandbox("default", "other-pool", "pool-b", map[string]string{
++		annoAllocStatusKey: "{",
++	})
++	malformedOtherNamespace := newRecoveryTestSandbox("other", "other-ns", "pool-a", map[string]string{
++		annoAllocStatusKey: "{",
++	})
++	base := fake.NewClientBuilder().WithScheme(scheme).
++		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
++		WithObjects(healthy, malformedOtherPool, malformedOtherNamespace).Build()
++
++	var listOpts client.ListOptions
++	c := interceptor.NewClient(base, interceptor.Funcs{
++		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
++			listOpts = client.ListOptions{}
++			for _, opt := range opts {
++				opt.ApplyToList(&listOpts)
++			}
++			return c.List(ctx, list, opts...)
++		},
++	})
++	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
++	require.NoError(t, store.RecoverPool(context.Background(), c, "default", "pool-a"))
++	assert.Equal(t, "default", listOpts.Namespace)
++	assert.Equal(t, "poolRef=pool-a", listOpts.FieldSelector.String())
++	assert.Equal(t, map[string]string{"pod-a": "healthy"}, store.pools["default/pool-a"].data)
++}
++
++type listErrorClient struct {
++	client.Client
++	err error
++}
++
++func (c listErrorClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
++	return c.err
++}
++
++func TestInMemoryAllocationStore_RecoverPoolKeepsSnapshotOnListFailure(t *testing.T) {
++	scheme := runtime.NewScheme()
++	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
++
++	healthy := newRecoveryTestSandbox("default", "healthy", "pool-a", map[string]string{
++		annoAllocStatusKey: recoveryTestAllocationJSON(t, "pod-a"),
++	})
++	fakeClient := fake.NewClientBuilder().WithScheme(scheme).
++		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
++		WithObjects(healthy).Build()
++	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
++	ctx := context.Background()
++
++	require.NoError(t, store.RecoverPool(ctx, fakeClient, "default", "pool-a"))
++
++	listErr := errors.New("list failed")
++	err := store.RecoverPool(ctx, listErrorClient{Client: fakeClient, err: listErr}, "default", "pool-a")
++	require.ErrorIs(t, err, listErr)
++	assert.Equal(t, "healthy", store.pools["default/pool-a"].data["pod-a"], "a failed list must not be treated as an empty allocation set")
++}
++
++func TestDefaultAllocator_PoolRecoveryIsolationAndRetry(t *testing.T) {
++	scheme := runtime.NewScheme()
++	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
++
++	healthy := newRecoveryTestSandbox("default", "healthy", "pool-a", map[string]string{
++		annoAllocStatusKey: recoveryTestAllocationJSON(t, "pod-a"),
++	})
++	broken := newRecoveryTestSandbox("default", "broken", "pool-b", map[string]string{
++		annoAllocStatusKey:   recoveryTestAllocationJSON(t, "pod-b"),
++		annoAllocReleasedKey: "{",
++	})
++	c := fake.NewClientBuilder().WithScheme(scheme).
++		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
++		WithObjects(healthy, broken).Build()
++	allocator := NewDefaultAllocator(c, c)
++	ctx := context.Background()
++
++	poolA := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pool-a"}}
++	poolB := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pool-b"}}
++
++	allocationA, err := allocator.GetPoolAllocation(ctx, poolA)
++	require.NoError(t, err)
++	assert.Equal(t, map[string]string{"pod-a": "healthy"}, allocationA)
++
++	_, err = allocator.GetPoolAllocation(ctx, poolB)
++	require.Error(t, err)
++	assert.Contains(t, err.Error(), "pool-b")
++
++	// Healthy pool keeps serving while the malformed pool is unavailable.
++	allocationA, err = allocator.GetPoolAllocation(ctx, poolA)
++	require.NoError(t, err)
++	assert.Equal(t, map[string]string{"pod-a": "healthy"}, allocationA)
++
++	repaired := &sandboxv1alpha1.BatchSandbox{}
++	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(broken), repaired))
++	repaired.Annotations[annoAllocReleasedKey] = `{"pods":[]}`
++	require.NoError(t, c.Update(ctx, repaired))
++
++	allocationB, err := allocator.GetPoolAllocation(ctx, poolB)
++	require.NoError(t, err)
++	assert.Equal(t, map[string]string{"pod-b": "broken"}, allocationB)
++}
+diff --git a/kubernetes/internal/controller/allocator_test.go b/kubernetes/internal/controller/allocator_test.go
+index 4c3cddb90..6c9e66738 100644
+--- a/kubernetes/internal/controller/allocator_test.go
++++ b/kubernetes/internal/controller/allocator_test.go
+@@ -22,9 +22,11 @@ import (
+ 	"time"
+ 
+ 	corev1 "k8s.io/api/core/v1"
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+ 	"k8s.io/apimachinery/pkg/runtime"
+ 	"k8s.io/utils/ptr"
++	"sigs.k8s.io/controller-runtime/pkg/client"
+ 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+ 
+ 	"github.com/golang/mock/gomock"
+@@ -33,6 +35,7 @@ import (
+ 
+ 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+ 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/algorithm"
++	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
+ )
+ 
+ // newTestAllocator creates an Allocator backed by mock store and syncer.
+@@ -269,7 +272,7 @@ func TestSchedule(t *testing.T) {
+ 
+ 			allocator, store, syncer := newTestAllocator(ctrl)
+ 
+-			store.EXPECT().Recover(gomock.Any(), gomock.Any()).Return(nil).Times(1)
++			store.EXPECT().RecoverPool(gomock.Any(), gomock.Any(), tt.spec.Pool.Namespace, tt.spec.Pool.Name).Return(nil).Times(1)
+ 			store.EXPECT().GetAllocation(gomock.Any(), gomock.Any()).Return(tt.poolAlloc, nil).Times(1)
+ 
+ 			for _, sbx := range tt.spec.Sandboxes {
+@@ -304,7 +307,7 @@ func TestGetPoolAllocation_Empty(t *testing.T) {
+ 	pool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "pool1"}}
+ 
+ 	// The store is recovered before it is first read.
+-	store.EXPECT().Recover(gomock.Any(), gomock.Any()).Return(nil).Times(1)
++	store.EXPECT().RecoverPool(gomock.Any(), gomock.Any(), "", "pool1").Return(nil).Times(1)
+ 	store.EXPECT().GetAllocation(gomock.Any(), pool).Return(nil, nil).Times(1)
+ 
+ 	alloc, err := allocator.GetPoolAllocation(context.Background(), pool)
+@@ -430,58 +433,44 @@ func TestSyncSandboxAllocation_Success(t *testing.T) {
+ 	}
+ 	newPods := []string{"pod1", "pod2"}
+ 
+-	// Phase 1: snapshot old state, then update memory.
+-	syncer.EXPECT().GetAllocation(gomock.Any(), sandbox).Return(&sandboxAllocation{Pods: []string{}}, nil).Times(1)
+-	store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", newPods).Times(1)
+-	// Phase 2: persist to annotation.
+-	syncer.EXPECT().SetAllocation(gomock.Any(), sandbox, gomock.Any()).DoAndReturn(
+-		func(ctx context.Context, sbx *sandboxv1alpha1.BatchSandbox, alloc *sandboxAllocation) error {
+-			assert.Equal(t, newPods, alloc.Pods)
+-			return nil
+-		}).Times(1)
++	gomock.InOrder(
++		syncer.EXPECT().SetAllocation(gomock.Any(), sandbox, gomock.Any()).DoAndReturn(
++			func(ctx context.Context, sbx *sandboxv1alpha1.BatchSandbox, alloc *sandboxAllocation) error {
++				assert.Equal(t, newPods, alloc.Pods)
++				alloc.PoolRef = "pool1"
++				return nil
++			}),
++		store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", newPods),
++	)
+ 
+ 	err := allocator.SyncSandboxAllocation(context.Background(), sandbox, newPods)
+ 	assert.NoError(t, err)
+ }
+ 
+-func TestSyncSandboxAllocation_GetFailed(t *testing.T) {
+-	ctrl := gomock.NewController(t)
+-	defer ctrl.Finish()
+-
+-	allocator, _, syncer := newTestAllocator(ctrl)
++func TestSyncSandboxAllocation_StalePoolChangeDoesNotUpdateStore(t *testing.T) {
+ 	sandbox := &sandboxv1alpha1.BatchSandbox{
+-		ObjectMeta: metav1.ObjectMeta{Name: "sbx1", Namespace: "ns1"},
++		ObjectMeta: metav1.ObjectMeta{Name: "sbx1", Namespace: "default"},
+ 		Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: "pool1"},
+ 	}
+-
+-	// GetAllocation fails: should return early without touching store or SetAllocation.
+-	syncer.EXPECT().GetAllocation(gomock.Any(), sandbox).Return(nil, assert.AnError).Times(1)
+-
+-	err := allocator.SyncSandboxAllocation(context.Background(), sandbox, []string{"pod1"})
+-	assert.Error(t, err)
+-}
+-
+-func TestSyncSandboxAllocation_SetFailed_Rollback(t *testing.T) {
+-	ctrl := gomock.NewController(t)
+-	defer ctrl.Finish()
+-
+-	allocator, store, syncer := newTestAllocator(ctrl)
+-	sandbox := &sandboxv1alpha1.BatchSandbox{
+-		ObjectMeta: metav1.ObjectMeta{Name: "sbx1", Namespace: "ns1"},
+-		Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: "pool1"},
++	syncer, current := newTestSyncer(sandbox)
++	stale := current.DeepCopy()
++	current.Spec.PoolRef = "pool2"
++	ctx := context.Background()
++	if err := syncer.client.Update(ctx, current); err != nil {
++		t.Fatal(err)
+ 	}
+-	oldPods := []string{"pod-old"}
+-	newPods := []string{"pod1"}
+-
+-	syncer.EXPECT().GetAllocation(gomock.Any(), sandbox).Return(&sandboxAllocation{Pods: oldPods}, nil).Times(1)
+-	// Phase 1: optimistic memory update.
+-	store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", newPods).Times(1)
+-	// Phase 2: annotation fails → rollback memory to old state.
+-	syncer.EXPECT().SetAllocation(gomock.Any(), sandbox, gomock.Any()).Return(assert.AnError).Times(1)
+-	store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", oldPods).Times(1)
+ 
+-	err := allocator.SyncSandboxAllocation(context.Background(), sandbox, newPods)
+-	assert.Error(t, err)
++	allocator := &defaultAllocator{syncer: syncer, store: newInMemoryAllocationStore()}
++	err := allocator.SyncSandboxAllocation(ctx, stale, []string{"pod1"})
++	if !apierrors.IsConflict(err) {
++		t.Fatalf("SyncSandboxAllocation error = %v, want conflict", err)
++	}
++	pool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "pool1", Namespace: current.Namespace}}
++	allocation, err := allocator.store.GetAllocation(ctx, pool)
++	assert.NoError(t, err)
++	assert.Empty(t, allocation.PodAllocation)
++	assert.NoError(t, syncer.client.Get(ctx, client.ObjectKeyFromObject(current), current))
++	assert.Empty(t, current.Annotations[annoAllocStatusKey])
+ }
+ 
+ // --- SyncSandboxReleased ---
+@@ -648,7 +637,9 @@ func TestSyncSandboxReleased_PreservesReassignedPods(t *testing.T) {
+ 		Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: pool.Name},
+ 	}
+ 	setSandboxAllocation(sandbox, sandboxAllocation{Pods: []string{"handed-off", "pending", "retained"}})
+-	c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(sandbox).Build()
++	c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(sandbox).
++		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
++		Build()
+ 	allocator := NewDefaultAllocator(c, c)
+ 	_, err := allocator.GetPoolAllocation(ctx, pool)
+ 	assert.NoError(t, err)
+diff --git a/kubernetes/internal/controller/apis.go b/kubernetes/internal/controller/apis.go
+index 169503ec1..902a6712d 100644
+--- a/kubernetes/internal/controller/apis.go
++++ b/kubernetes/internal/controller/apis.go
+@@ -19,11 +19,12 @@ import (
+ 
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+ 
++	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
+ 	pkgutils "github.com/alibaba/OpenSandbox/sandbox-k8s/pkg/utils"
+ )
+ 
+ const (
+-	annoAllocStatusKey           = "sandbox.opensandbox.io/alloc-status"
++	annoAllocStatusKey           = utils.AnnotationAllocationStatus
+ 	annoAllocReleaseKey          = "sandbox.opensandbox.io/alloc-release"
+ 	annoAllocReleasedKey         = "sandbox.opensandbox.io/alloc-released"
+ 	labelBatchSandboxPodIndexKey = "batch-sandbox.sandbox.opensandbox.io/pod-index"
+@@ -37,11 +38,7 @@ const (
+ // annotationSandboxEndpoints Use the exported constant from pkg/utils
+ var annotationSandboxEndpoints = pkgutils.AnnotationEndpoints
+ 
+-type sandboxAllocation struct {
+-	Pods       []string `json:"pods"`
+-	PoolRef    string   `json:"poolRef"`
+-	Generation int64    `json:"generation"`
+-}
++type sandboxAllocation = utils.SandboxAllocation
+ 
+ type allocationRelease struct {
+ 	Pods []string `json:"pods"`
+@@ -56,13 +53,7 @@ type poolAllocation struct {
+ }
+ 
+ func parseSandboxAllocation(obj metav1.Object) (sandboxAllocation, error) {
+-	ret := sandboxAllocation{}
+-	if raw := obj.GetAnnotations()[annoAllocStatusKey]; raw != "" {
+-		if err := json.Unmarshal([]byte(raw), &ret); err != nil {
+-			return ret, err
+-		}
+-	}
+-	return ret, nil
++	return utils.ParseSandboxAllocation(obj)
+ }
+ 
+ func parseSandboxReleased(obj metav1.Object) (allocationRelease, error) {
+diff --git a/kubernetes/internal/controller/batchsandbox_autoassign_test.go b/kubernetes/internal/controller/batchsandbox_autoassign_test.go
+new file mode 100644
+index 000000000..eb613894d
+--- /dev/null
++++ b/kubernetes/internal/controller/batchsandbox_autoassign_test.go
+@@ -0,0 +1,138 @@
++// Copyright 2026 The OpenSandbox Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package controller
++
++import (
++	"context"
++	"testing"
++
++	corev1 "k8s.io/api/core/v1"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/client-go/tools/record"
++	"k8s.io/utils/ptr"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	"sigs.k8s.io/controller-runtime/pkg/client/fake"
++
++	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
++	poolassign "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/poolassign"
++)
++
++func autoAssignPool(image string) *sandboxv1alpha1.Pool {
++	return &sandboxv1alpha1.Pool{
++		ObjectMeta: metav1.ObjectMeta{Name: "pool-python", Namespace: "default"},
++		Spec: sandboxv1alpha1.PoolSpec{
++			Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
++				Containers: []corev1.Container{{Name: "sandbox", Image: image}},
++			}},
++			CapacitySpec: sandboxv1alpha1.CapacitySpec{BufferMax: 2, BufferMin: 1, PoolMax: 5, PoolMin: 2},
++		},
++	}
++}
++
++func autoAssignBatchSandbox(poolRef string, image string) *sandboxv1alpha1.BatchSandbox {
++	bs := &sandboxv1alpha1.BatchSandbox{
++		ObjectMeta: metav1.ObjectMeta{Name: "sbx-auto-assign", Namespace: "default"},
++		Spec: sandboxv1alpha1.BatchSandboxSpec{
++			Replicas: ptr.To(int32(1)),
++			PoolRef:  poolRef,
++		},
++	}
++	if image != "" {
++		bs.Spec.Template = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
++			Containers: []corev1.Container{{Name: "main", Image: image}},
++		}}
++	}
++	return bs
++}
++
++func TestAssignPoolClearsTemplate(t *testing.T) {
++	tests := []struct {
++		name     string
++		template string
++	}{
++		{
++			name:     "sandbox with template matching the pool image",
++			template: "python:3.10",
++		},
++		{
++			name:     "sandbox without template",
++			template: "",
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			pool := autoAssignPool("python:3.10")
++			sbx := autoAssignBatchSandbox("*", tt.template)
++			c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(pool, sbx).Build()
++			r := &BatchSandboxReconciler{
++				Client:       c,
++				Scheme:       testscheme,
++				Recorder:     record.NewFakeRecorder(10),
++				ProfileStore: poolassign.NewProfileStore(),
++			}
++
++			updated, err := r.assignPool(context.Background(), sbx, poolassign.DefaultProfileName)
++			if err != nil {
++				t.Fatalf("assignPool() error = %v", err)
++			}
++			if !updated {
++				t.Fatalf("assignPool() updated = false, want true")
++			}
++
++			got := &sandboxv1alpha1.BatchSandbox{}
++			if err := c.Get(context.Background(), client.ObjectKeyFromObject(sbx), got); err != nil {
++				t.Fatalf("get BatchSandbox: %v", err)
++			}
++			if got.Spec.PoolRef != "pool-python" {
++				t.Errorf("PoolRef = %q, want %q", got.Spec.PoolRef, "pool-python")
++			}
++			// PoolReconciler only allocates sandboxes without a template.
++			if got.Spec.Template != nil {
++				t.Errorf("Template was not cleared after assignment")
++			}
++		})
++	}
++}
++
++func TestAssignPoolKeepsTemplateWhenNoPoolMatches(t *testing.T) {
++	pool := autoAssignPool("node:18")
++	sbx := autoAssignBatchSandbox("*", "python:3.10")
++	c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(pool, sbx).Build()
++	r := &BatchSandboxReconciler{
++		Client:       c,
++		Scheme:       testscheme,
++		Recorder:     record.NewFakeRecorder(10),
++		ProfileStore: poolassign.NewProfileStore(),
++	}
++
++	updated, err := r.assignPool(context.Background(), sbx, poolassign.DefaultProfileName)
++	if err == nil {
++		t.Fatalf("assignPool() error = nil, want no eligible pool error")
++	}
++	if updated {
++		t.Fatalf("assignPool() updated = true, want false")
++	}
++
++	got := &sandboxv1alpha1.BatchSandbox{}
++	if err := c.Get(context.Background(), client.ObjectKeyFromObject(sbx), got); err != nil {
++		t.Fatalf("get BatchSandbox: %v", err)
++	}
++	if got.Spec.PoolRef != "*" {
++		t.Errorf("PoolRef = %q, want %q", got.Spec.PoolRef, "*")
++	}
++	if got.Spec.Template == nil {
++		t.Errorf("Template was cleared although no Pool was assigned")
++	}
++}
+diff --git a/kubernetes/internal/controller/batchsandbox_controller.go b/kubernetes/internal/controller/batchsandbox_controller.go
+index 72e7a1a71..40544d8d1 100644
+--- a/kubernetes/internal/controller/batchsandbox_controller.go
++++ b/kubernetes/internal/controller/batchsandbox_controller.go
+@@ -234,13 +234,19 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
+ 	}
+ 
+ 	runtimeView := buildRuntimeView(batchSbx, pods)
++	if poolRef := utils.EffectivePoolRef(batchSbx); poolRef != batchSbx.Spec.PoolRef &&
++		r.Recorder != nil && batchSbx.Status.ObservedGeneration != batchSbx.Generation {
++		r.Recorder.Eventf(batchSbx, corev1.EventTypeWarning, "PoolRefUpdateRejected",
++			"BatchSandbox remains allocated to Pool %q; restore spec.poolRef from %q to %q",
++			poolRef, batchSbx.Spec.PoolRef, poolRef)
++	}
+ 	poolAllocationPending, err := r.applyFixedPoolCapacityCondition(ctx, batchSbx, runtimeView.status)
+ 	if err != nil {
+ 		aggErrors = append(aggErrors, err)
+ 	}
+ 	if poolAllocationPending {
+ 		durationStore.Push(req.String(), poolAllocationRetryTime)
+-		log.Info("Sandbox is waiting for Pool capacity", "pool", batchSbx.Spec.PoolRef)
++		log.Info("Sandbox is waiting for Pool capacity", "pool", utils.EffectivePoolRef(batchSbx))
+ 	}
+ 	// Ensure PauseObservedGeneration is up-to-date so the status patch ACKs the
+ 	// current generation without requiring a dedicated API call.
+@@ -346,7 +352,8 @@ func (r *BatchSandboxReconciler) applyFixedPoolCapacityCondition(
+ 		)
+ 		return false, nil
+ 	}
+-	if batchSbx.Spec.PoolRef == "" || batchSbx.Spec.PoolRef == poolAutoAssignRef {
++	poolRef := utils.EffectivePoolRef(batchSbx)
++	if poolRef == "" || poolRef == poolAutoAssignRef {
+ 		setConditionInStatus(
+ 			status,
+ 			sandboxv1alpha1.BatchSandboxConditionPoolAllocationPending,
+@@ -374,7 +381,7 @@ func (r *BatchSandboxReconciler) applyFixedPoolCapacityCondition(
+ 	}
+ 
+ 	pool := &sandboxv1alpha1.Pool{}
+-	if err := r.Get(ctx, client.ObjectKey{Namespace: batchSbx.Namespace, Name: batchSbx.Spec.PoolRef}, pool); err != nil {
++	if err := r.Get(ctx, client.ObjectKey{Namespace: batchSbx.Namespace, Name: poolRef}, pool); err != nil {
+ 		if errors.IsNotFound(err) {
+ 			setConditionInStatus(
+ 				status,
+@@ -385,7 +392,7 @@ func (r *BatchSandboxReconciler) applyFixedPoolCapacityCondition(
+ 			)
+ 			return false, nil
+ 		}
+-		return false, fmt.Errorf("failed to inspect pool %s/%s capacity: %w", batchSbx.Namespace, batchSbx.Spec.PoolRef, err)
++		return false, fmt.Errorf("failed to inspect pool %s/%s capacity: %w", batchSbx.Namespace, poolRef, err)
+ 	}
+ 
+ 	available := max(pool.Spec.CapacitySpec.PoolMax-pool.Status.Allocated, 0)
+@@ -479,6 +486,22 @@ func (r *BatchSandboxReconciler) listPods(ctx context.Context, poolStrategy stra
+ 		releasedSet.Insert(released.Pods...)
+ 
+ 		activePods := allocSet.Difference(releasedSet)
++		var sourcePool *sandboxv1alpha1.Pool
++		sourceRef := alloc.EffectivePoolRef(batchSbx.Spec.PoolRef)
++		verifySource := sourceRef != batchSbx.Spec.PoolRef && len(activePods) != 0
++		if verifySource {
++			sourcePool = &sandboxv1alpha1.Pool{}
++			key := client.ObjectKey{Namespace: batchSbx.Namespace, Name: sourceRef}
++			poolReader := reader
++			if r.APIReader != nil {
++				poolReader = r.APIReader
++			}
++			if err := poolReader.Get(ctx, key, sourcePool); errors.IsNotFound(err) {
++				sourcePool = nil
++			} else if err != nil {
++				return nil, fmt.Errorf("verify source pool %s: %w", key, err)
++			}
++		}
+ 		for name := range activePods {
+ 			pod := &corev1.Pod{}
+ 			// TODO maybe performance is problem
+@@ -488,6 +511,9 @@ func (r *BatchSandboxReconciler) listPods(ctx context.Context, poolStrategy stra
+ 				}
+ 				return nil, err
+ 			}
++			if verifySource && !podBelongsToSourcePool(pod, sourceRef, sourcePool) {
++				continue
++			}
+ 			ret = append(ret, pod)
+ 		}
+ 	} else {
+@@ -514,6 +540,13 @@ func (r *BatchSandboxReconciler) listPods(ctx context.Context, poolStrategy stra
+ 	return ret, nil
+ }
+ 
++func podBelongsToSourcePool(pod *corev1.Pod, sourceRef string, pool *sandboxv1alpha1.Pool) bool {
++	owner := metav1.GetControllerOfNoCopy(pod)
++	return owner != nil && owner.APIVersion == sandboxv1alpha1.GroupVersion.String() &&
++		owner.Kind == "Pool" && owner.Name == sourceRef && owner.UID != "" &&
++		(pool == nil || owner.UID == pool.UID)
++}
++
+ func (r *BatchSandboxReconciler) getTaskScheduler(ctx context.Context, batchSbx *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod) (taskscheduler.TaskScheduler, error) {
+ 	log := logf.FromContext(ctx)
+ 	var tSch taskscheduler.TaskScheduler
+@@ -849,6 +882,10 @@ func (r *BatchSandboxReconciler) assignPool(ctx context.Context, batchSbx *sandb
+ 
+ 	oldSbx := batchSbx.DeepCopy()
+ 	batchSbx.Spec.PoolRef = poolName
++	// The template only feeds the assignment predicates (image, nodeSelector,
++	// resources). A pooled sandbox runs on Pool pods, and PoolReconciler only
++	// allocates sandboxes without a template, so drop it once a Pool is chosen.
++	batchSbx.Spec.Template = nil
+ 	patch := client.MergeFrom(oldSbx)
+ 	if err := r.Patch(ctx, batchSbx, patch); err != nil {
+ 		return false, fmt.Errorf("failed to patch poolRef: %w", err)
+@@ -885,9 +922,10 @@ func allocatedPoolPodKeys(obj client.Object) []string {
+ 		// Reconcile reports parse errors outside the cache write lock.
+ 		return nil
+ 	}
++	poolRef := allocation.EffectivePoolRef(batchSandbox.Spec.PoolRef)
+ 	keys := make([]string, 0, len(allocation.Pods))
+ 	for _, podName := range allocation.Pods {
+-		keys = append(keys, allocatedPoolPodKey(batchSandbox.Spec.PoolRef, podName))
++		keys = append(keys, allocatedPoolPodKey(poolRef, podName))
+ 	}
+ 	return keys
+ }
+diff --git a/kubernetes/internal/controller/batchsandbox_controller_test.go b/kubernetes/internal/controller/batchsandbox_controller_test.go
+index 22e3a900b..29bf5d06c 100644
+--- a/kubernetes/internal/controller/batchsandbox_controller_test.go
++++ b/kubernetes/internal/controller/batchsandbox_controller_test.go
+@@ -749,6 +749,44 @@ func TestBatchSandboxReconciler_scheduleTasks(t *testing.T) {
+ 	}
+ }
+ 
++func TestListPodsChecksControllerUIDWhenKeepingSourcePool(t *testing.T) {
++	ctx := context.Background()
++	source := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{
++		Namespace: "default", Name: "source", UID: "source-uid",
++	}}
++	sandbox := &sandboxv1alpha1.BatchSandbox{
++		ObjectMeta: metav1.ObjectMeta{Namespace: source.Namespace, Name: "sandbox"},
++		Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: "target"},
++	}
++	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
++		Namespace: source.Namespace, Name: "pod",
++		OwnerReferences: []metav1.OwnerReference{
++			*metav1.NewControllerRef(source, sandboxv1alpha1.GroupVersion.WithKind("Pool")),
++		},
++	}}
++	setSandboxAllocation(sandbox, sandboxAllocation{PoolRef: source.Name, Pods: []string{pod.Name}})
++	c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(source, pod).Build()
++	r := &BatchSandboxReconciler{Client: c, APIReader: c}
++
++	pods, err := r.listPods(ctx, strategy.NewPoolStrategy(sandbox), sandbox)
++	require.NoError(t, err)
++	require.Len(t, pods, 1)
++	require.Equal(t, pod.Name, pods[0].Name)
++
++	require.NoError(t, c.Delete(ctx, source))
++	pods, err = r.listPods(ctx, strategy.NewPoolStrategy(sandbox), sandbox)
++	require.NoError(t, err)
++	require.Len(t, pods, 1)
++
++	replacement := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{
++		Namespace: source.Namespace, Name: source.Name, UID: "replacement-uid",
++	}}
++	require.NoError(t, c.Create(ctx, replacement))
++	pods, err = r.listPods(ctx, strategy.NewPoolStrategy(sandbox), sandbox)
++	require.NoError(t, err)
++	require.Empty(t, pods)
++}
++
+ func TestFindBatchSandboxesForPooledPod(t *testing.T) {
+ 	ctx := context.Background()
+ 	allocated := &sandboxv1alpha1.BatchSandbox{
+diff --git a/kubernetes/internal/controller/batchsandbox_pause_resume_test.go b/kubernetes/internal/controller/batchsandbox_pause_resume_test.go
+index 334f03a38..b3240430f 100644
+--- a/kubernetes/internal/controller/batchsandbox_pause_resume_test.go
++++ b/kubernetes/internal/controller/batchsandbox_pause_resume_test.go
+@@ -50,6 +50,7 @@ func newTestReconciler(objs ...client.Object) *BatchSandboxReconciler {
+ 	fakeClient := fake.NewClientBuilder().
+ 		WithScheme(testscheme).
+ 		WithIndex(&corev1.Pod{}, fieldindex.IndexNameForOwnerRefUID, fieldindex.OwnerIndexFunc).
++		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
+ 		WithStatusSubresource(
+ 			&sandboxv1alpha1.BatchSandbox{},
+ 			&sandboxv1alpha1.SandboxSnapshot{},
+diff --git a/kubernetes/internal/controller/capacity_metrics.go b/kubernetes/internal/controller/capacity_metrics.go
+index 7717ca38e..b7db6c060 100644
+--- a/kubernetes/internal/controller/capacity_metrics.go
++++ b/kubernetes/internal/controller/capacity_metrics.go
+@@ -25,6 +25,7 @@ import (
+ 	"k8s.io/apimachinery/pkg/fields"
+ 	resourcehelper "k8s.io/component-helpers/resource"
+ 	"sigs.k8s.io/controller-runtime/pkg/client"
++	logf "sigs.k8s.io/controller-runtime/pkg/log"
+ 
+ 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+ 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
+@@ -207,7 +208,8 @@ func collectCapacitySnapshot(ctx context.Context, reader client.Reader, allocati
+ 		}
+ 		capacity, err := collectPoolCapacity(ctx, reader, allocations, pool)
+ 		if err != nil {
+-			return capacitySnapshot{}, err
++			logf.FromContext(ctx).Error(err, "Failed to collect pool capacity; skipping pool", "pool", pool.Namespace+"/"+pool.Name)
++			continue
+ 		}
+ 		snapshot.pools = append(snapshot.pools, capacity)
+ 	}
+diff --git a/kubernetes/internal/controller/capacity_metrics_test.go b/kubernetes/internal/controller/capacity_metrics_test.go
+index 69b8d7fb4..b54a26187 100644
+--- a/kubernetes/internal/controller/capacity_metrics_test.go
++++ b/kubernetes/internal/controller/capacity_metrics_test.go
+@@ -16,6 +16,7 @@ package controller
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"testing"
+ 
+ 	"github.com/stretchr/testify/require"
+@@ -207,6 +208,32 @@ func TestCapacityMetricsRunnerRequiresLeaderElection(t *testing.T) {
+ 	require.True(t, (&capacityMetricsRunner{}).NeedLeaderElection())
+ }
+ 
++type failingPoolAllocationReader struct {
++	failedPool string
++}
++
++func (r failingPoolAllocationReader) GetPoolAllocation(_ context.Context, pool *sandboxv1alpha1.Pool) (map[string]string, error) {
++	if pool.Name == r.failedPool {
++		return nil, errors.New("pool recovery failed")
++	}
++	return map[string]string{}, nil
++}
++
++func TestCapacityMetricsSkipsPoolWithRecoveryFailure(t *testing.T) {
++	scheme := runtime.NewScheme()
++	require.NoError(t, corev1.AddToScheme(scheme))
++	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
++
++	healthyPool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "healthy", Namespace: "tenant-a"}}
++	brokenPool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "broken", Namespace: "tenant-a"}}
++	c := capacityMetricsClient(scheme, healthyPool, brokenPool)
++
++	snapshot, err := collectCapacitySnapshot(context.Background(), c, failingPoolAllocationReader{failedPool: "broken"})
++	require.NoError(t, err)
++	require.Len(t, snapshot.pools, 1)
++	require.Equal(t, "healthy", snapshot.pools[0].name)
++}
++
+ func poolPod(name, pool string, ready bool, cpu, memory string) *corev1.Pod {
+ 	status := corev1.ConditionFalse
+ 	if ready {
+diff --git a/kubernetes/internal/controller/metrics.go b/kubernetes/internal/controller/metrics.go
+index 5fa26d64c..aebb95499 100644
+--- a/kubernetes/internal/controller/metrics.go
++++ b/kubernetes/internal/controller/metrics.go
+@@ -23,6 +23,7 @@ import (
+ 
+ 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+ 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/telemetry"
++	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
+ )
+ 
+ // Allocator-path metrics; see docs/telemetry.md for the signal specification.
+@@ -64,7 +65,7 @@ func recordAllocatorScheduleDuration(ctx context.Context, pool *sandboxv1alpha1.
+ func recordAllocatorPersistAllocStateDuration(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, duration time.Duration, err error) {
+ 	allocatorPersistAllocStateDurationHistogram.Record(ctx, duration.Seconds(), metric.WithAttributes(
+ 		attribute.String("namespace", sandbox.Namespace),
+-		attribute.String("pool_name", sandbox.Spec.PoolRef),
++		attribute.String("pool_name", utils.EffectivePoolRef(sandbox)),
+ 		attribute.Bool(allocatorSuccessAttribute, err == nil),
+ 	))
+ }
+@@ -80,7 +81,7 @@ func recordAllocatorSyncAllocResultDuration(ctx context.Context, pool *sandboxv1
+ func recordAllocatorSyncSingleAllocResultDuration(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, duration time.Duration, err error) {
+ 	allocatorSyncSingleAllocResultHistogram.Record(ctx, duration.Seconds(), metric.WithAttributes(
+ 		attribute.String("namespace", sandbox.Namespace),
+-		attribute.String("pool_name", sandbox.Spec.PoolRef),
++		attribute.String("pool_name", utils.EffectivePoolRef(sandbox)),
+ 		attribute.Bool(allocatorSuccessAttribute, err == nil),
+ 	))
+ }
+diff --git a/kubernetes/internal/controller/pool_controller.go b/kubernetes/internal/controller/pool_controller.go
+index 149399866..509d4e487 100644
+--- a/kubernetes/internal/controller/pool_controller.go
++++ b/kubernetes/internal/controller/pool_controller.go
+@@ -146,7 +146,7 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
+ 			controllerKey := req.NamespacedName.String()
+ 			r.forgetPoolScale(controllerKey)
+ 			r.Allocator.ClearPoolAllocation(ctx, req.Namespace, req.Name)
+-			cleanupComplete, cleanupErr := r.cleanupTerminatingSandboxesForUnavailablePool(ctx, req.Namespace, req.Name, "")
++			cleanupComplete, cleanupErr := r.cleanupSandboxesForUnavailablePool(ctx, req.Namespace, req.Name, "")
+ 			if cleanupErr != nil {
+ 				return ctrl.Result{}, cleanupErr
+ 			}
+@@ -172,7 +172,7 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
+ 		controllerKey := controllerutils.GetControllerKey(pool)
+ 		r.forgetPoolScale(controllerKey)
+ 		r.Allocator.ClearPoolAllocation(ctx, req.Namespace, req.Name)
+-		cleanupComplete, cleanupErr := r.cleanupTerminatingSandboxesForUnavailablePool(ctx, req.Namespace, req.Name, pool.UID)
++		cleanupComplete, cleanupErr := r.cleanupSandboxesForUnavailablePool(ctx, req.Namespace, req.Name, pool.UID)
+ 		if cleanupErr != nil {
+ 			return ctrl.Result{}, cleanupErr
+ 		}
+@@ -221,7 +221,7 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
+ 	batchSandboxes := make([]*sandboxv1alpha1.BatchSandbox, 0, len(batchSandboxList.Items))
+ 	for i := range batchSandboxList.Items {
+ 		batchSandbox := batchSandboxList.Items[i]
+-		if batchSandbox.Spec.Template != nil {
++		if !usesPoolAllocation(&batchSandbox) {
+ 			continue
+ 		}
+ 		batchSandboxes = append(batchSandboxes, &batchSandbox)
+@@ -230,6 +230,13 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
+ 	return r.reconcilePool(ctx, pool, batchSandboxes, pods, int32(len(podList.Items)))
+ }
+ 
++// Reapplying an auto-assignment manifest can restore its matching template.
++// The allocation finalizer still binds the sandbox to the Pool until handback.
++func usesPoolAllocation(sandbox *sandboxv1alpha1.BatchSandbox) bool {
++	return sandbox.Spec.PoolRef != "" && (sandbox.Spec.Template == nil ||
++		controllerutil.ContainsFinalizer(sandbox, finalizerPoolAllocation))
++}
++
+ func (r *PoolReconciler) forgetPoolScale(controllerKey string) {
+ 	r.scaleOwners.Delete(controllerKey)
+ 	poolScaleExpectations.DeleteExpectations(controllerKey)
+@@ -265,10 +272,10 @@ func (r *PoolReconciler) confirmPoolUnavailable(ctx context.Context, poolKey cli
+ 	return latestPool.UID == expectedUID && !latestPool.DeletionTimestamp.IsZero(), nil
+ }
+ 
+-// cleanupTerminatingSandboxesForUnavailablePool removes Pool-owned finalizers
+-// once pending allocated pods are gone. It returns false while cleanup is pending
+-// or the Pool becomes available again, so the caller retries.
+-func (r *PoolReconciler) cleanupTerminatingSandboxesForUnavailablePool(ctx context.Context, namespace, poolName string, expectedPoolUID types.UID) (bool, error) {
++// cleanupSandboxesForUnavailablePool removes Pool-owned finalizers once pending
++// Pods are gone. An active sandbox can request capacity again only after its
++// source Pool is absent and its old allocation has been cleared.
++func (r *PoolReconciler) cleanupSandboxesForUnavailablePool(ctx context.Context, namespace, poolName string, expectedPoolUID types.UID) (bool, error) {
+ 	log := logf.FromContext(ctx)
+ 	batchSandboxList := &sandboxv1alpha1.BatchSandboxList{}
+ 	if err := r.List(ctx, batchSandboxList, &client.ListOptions{
+@@ -282,10 +289,10 @@ func (r *PoolReconciler) cleanupTerminatingSandboxesForUnavailablePool(ctx conte
+ 	var errs []error
+ 	for i := range batchSandboxList.Items {
+ 		sandbox := &batchSandboxList.Items[i]
+-		if sandbox.DeletionTimestamp.IsZero() || !controllerutil.ContainsFinalizer(sandbox, finalizerPoolAllocation) {
++		if !needsUnavailablePoolCleanup(sandbox, expectedPoolUID) {
+ 			continue
+ 		}
+-		poolUnavailable, removed, err := r.removePoolAllocationFinalizerIfUnavailable(
++		poolUnavailable, done, err := r.clearSandboxAllocationIfPoolUnavailable(
+ 			ctx,
+ 			client.ObjectKeyFromObject(sandbox),
+ 			client.ObjectKey{Namespace: namespace, Name: poolName},
+@@ -303,7 +310,7 @@ func (r *PoolReconciler) cleanupTerminatingSandboxesForUnavailablePool(ctx conte
+ 			log.Info("Stopped finalizer cleanup because Pool is available", "pool", poolName)
+ 			return false, gerrors.Join(errs...)
+ 		}
+-		if removed {
++		if done {
+ 			log.Info("Removed stale pool allocation finalizer", "pool", poolName, "sandbox", sandbox.Name)
+ 		} else {
+ 			complete = false
+@@ -312,26 +319,45 @@ func (r *PoolReconciler) cleanupTerminatingSandboxesForUnavailablePool(ctx conte
+ 	return complete, gerrors.Join(errs...)
+ }
+ 
+-func (r *PoolReconciler) removePoolAllocationFinalizerIfUnavailable(
++func needsUnavailablePoolCleanup(sandbox *sandboxv1alpha1.BatchSandbox, expectedPoolUID types.UID) bool {
++	if !controllerutil.ContainsFinalizer(sandbox, finalizerPoolAllocation) {
++		return false
++	}
++	if !sandbox.DeletionTimestamp.IsZero() {
++		return true
++	}
++	// Task bindings survive handback even when the runtime phase is Pending.
++	// Failed sandboxes can recover only with their original Pod UIDs.
++	return expectedPoolUID == "" && sandbox.Spec.PoolRef != "" && sandbox.Spec.TaskTemplate == nil &&
++		(sandbox.Spec.Pause == nil || !*sandbox.Spec.Pause) &&
++		sandbox.Status.Phase != sandboxv1alpha1.BatchSandboxPhasePausing &&
++		sandbox.Status.Phase != sandboxv1alpha1.BatchSandboxPhasePaused &&
++		sandbox.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseResuming &&
++		sandbox.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseCompleted &&
++		sandbox.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseFailed &&
++		sandbox.Annotations[annoAllocStatusKey] != ""
++}
++
++func (r *PoolReconciler) clearSandboxAllocationIfPoolUnavailable(
+ 	ctx context.Context,
+ 	sandboxKey client.ObjectKey,
+ 	poolKey client.ObjectKey,
+ 	expectedPoolUID types.UID,
+-) (poolUnavailable bool, removed bool, retErr error) {
++) (poolUnavailable bool, done bool, retErr error) {
+ 	if r.APIReader == nil {
+ 		return false, false, fmt.Errorf("uncached API reader is not configured")
+ 	}
+ 
+ 	poolUnavailable = true
+ 	retErr = retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+-		removed = false
++		done = false
+ 		latestSandbox := &sandboxv1alpha1.BatchSandbox{}
+ 		if err := r.APIReader.Get(ctx, sandboxKey, latestSandbox); err != nil {
+ 			return err
+ 		}
+-		if latestSandbox.Spec.PoolRef != poolKey.Name ||
+-			latestSandbox.DeletionTimestamp.IsZero() ||
+-			!controllerutil.ContainsFinalizer(latestSandbox, finalizerPoolAllocation) {
++		if utils.EffectivePoolRef(latestSandbox) != poolKey.Name ||
++			!needsUnavailablePoolCleanup(latestSandbox, expectedPoolUID) {
++			done = true
+ 			return nil
+ 		}
+ 
+@@ -359,13 +385,23 @@ func (r *PoolReconciler) removePoolAllocationFinalizerIfUnavailable(
+ 
+ 		base := latestSandbox.DeepCopy()
+ 		controllerutil.RemoveFinalizer(latestSandbox, finalizerPoolAllocation)
++		if latestSandbox.DeletionTimestamp.IsZero() {
++			poolUnavailable, err = r.confirmPoolUnavailable(ctx, poolKey, expectedPoolUID)
++			if err != nil || !poolUnavailable {
++				return err
++			}
++			delete(latestSandbox.Annotations, annoAllocStatusKey)
++			delete(latestSandbox.Annotations, annoAllocReleaseKey)
++			delete(latestSandbox.Annotations, annoAllocReleasedKey)
++			delete(latestSandbox.Annotations, annotationSandboxEndpoints)
++		}
+ 		if err := r.Patch(ctx, latestSandbox, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+ 			return err
+ 		}
+-		removed = true
++		done = true
+ 		return nil
+ 	})
+-	return poolUnavailable, removed, retErr
++	return poolUnavailable, done, retErr
+ }
+ 
+ // reconcilePool contains the main reconciliation logic
+@@ -527,7 +563,8 @@ func (r *PoolReconciler) backfillLegacyPoolAllocation(ctx context.Context, pool
+ 	}
+ 	patchData, err := json.Marshal(map[string]any{
+ 		"metadata": map[string]any{
+-			"annotations": map[string]string{annoAllocStatusKey: string(rawAllocation)},
++			"resourceVersion": sandbox.ResourceVersion,
++			"annotations":     map[string]string{annoAllocStatusKey: string(rawAllocation)},
+ 		},
+ 	})
+ 	if err != nil {
+@@ -674,13 +711,23 @@ func shouldReconcilePoolForBatchSandboxUpdate(e event.UpdateEvent) bool {
+ 		allocationAnnotationRepaired[allocationReleased](before[annoAllocReleasedKey], after[annoAllocReleasedKey]) {
+ 		return true
+ 	}
+-	// Trigger reconcile when PoolRef changes, e.g. auto-assign resolves "*" to a concrete Pool.
+ 	if oldObj.Spec.PoolRef != newObj.Spec.PoolRef {
+ 		return true
+ 	}
++	// A cleared allocation can change the effective Pool without changing spec.
++	if oldObj.Annotations[annoAllocStatusKey] != newObj.Annotations[annoAllocStatusKey] &&
++		utils.EffectivePoolRef(oldObj) != utils.EffectivePoolRef(newObj) {
++		return true
++	}
+ 	if !equality.Semantic.DeepEqual(oldObj.Spec.Replicas, newObj.Spec.Replicas) {
+ 		return true
+ 	}
++	lifecycleChanged := oldObj.Status.Phase != newObj.Status.Phase ||
++		(oldObj.Spec.TaskTemplate == nil) != (newObj.Spec.TaskTemplate == nil) ||
++		!equality.Semantic.DeepEqual(oldObj.Spec.Pause, newObj.Spec.Pause)
++	if lifecycleChanged && !needsUnavailablePoolCleanup(oldObj, "") && needsUnavailablePoolCleanup(newObj, "") {
++		return true
++	}
+ 	// Trigger reconcile when sandbox enters terminating state (DeletionTimestamp is set).
+ 	if oldObj.DeletionTimestamp.IsZero() && !newObj.DeletionTimestamp.IsZero() {
+ 		return true
+@@ -733,7 +780,7 @@ func (r *PoolReconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrentReconci
+ 			{
+ 				NamespacedName: types.NamespacedName{
+ 					Namespace: batchSandbox.Namespace,
+-					Name:      batchSandbox.Spec.PoolRef,
++					Name:      utils.EffectivePoolRef(batchSandbox),
+ 				},
+ 			},
+ 		}
+@@ -759,7 +806,7 @@ func (r *PoolReconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrentReconci
+ 			q.Add(reconcile.Request{
+ 				NamespacedName: types.NamespacedName{
+ 					Namespace: oldObj.Namespace,
+-					Name:      oldObj.Spec.PoolRef,
++					Name:      utils.EffectivePoolRef(oldObj),
+ 				},
+ 			})
+ 		},
+@@ -952,14 +999,14 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
+ // owned by the live sandbox in this pool and confirmed orphans left behind by
+ // an earlier sandbox of the same name.
+ func partitionRecyclePodsByOwnership(poolName string, sandbox *sandboxv1alpha1.BatchSandbox, podNames []string) (owned, orphans []string, err error) {
+-	if sandbox.Spec.PoolRef != poolName || sandbox.Spec.Template != nil {
++	if !usesPoolAllocation(sandbox) {
+ 		return nil, podNames, nil
+ 	}
+ 	alloc, err := parseSandboxAllocation(sandbox)
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
+-	if alloc.PoolRef != "" && alloc.PoolRef != poolName {
++	if alloc.EffectivePoolRef(sandbox.Spec.PoolRef) != poolName {
+ 		return nil, podNames, nil
+ 	}
+ 	allocated := sets.New(alloc.Pods...)
+diff --git a/kubernetes/internal/controller/pool_controller_test.go b/kubernetes/internal/controller/pool_controller_test.go
+index 68fbded6d..61d11e30c 100644
+--- a/kubernetes/internal/controller/pool_controller_test.go
++++ b/kubernetes/internal/controller/pool_controller_test.go
+@@ -648,6 +648,43 @@ var _ = Describe("Pool allocate", func() {
+ 			Expect(k8sClient.Delete(ctx, batchSandbox)).To(Succeed())
+ 		})
+ 
++		It("should allocate a pod to a BatchSandbox that auto-assigns the Pool with a template", func() {
++			bsbxNamespaceName := types.NamespacedName{
++				Name:      "batch-sandbox-auto-assign-" + rand.String(8),
++				Namespace: typeNamespacedName.Namespace,
++			}
++			batchSandbox := &sandboxv1alpha1.BatchSandbox{
++				ObjectMeta: metav1.ObjectMeta{
++					Name:      bsbxNamespaceName.Name,
++					Namespace: bsbxNamespaceName.Namespace,
++				},
++				Spec: sandboxv1alpha1.BatchSandboxSpec{
++					Replicas: ptr.To(int32(1)),
++					PoolRef:  "*",
++					Template: &v1.PodTemplateSpec{
++						Spec: v1.PodSpec{
++							Containers: []v1.Container{{Name: "main", Image: "example.com"}},
++						},
++					},
++				},
++			}
++			Expect(k8sClient.Create(ctx, batchSandbox)).To(Succeed())
++			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, batchSandbox)).To(Succeed()) })
++
++			Eventually(func(g Gomega) {
++				g.Expect(k8sClient.Get(ctx, bsbxNamespaceName, batchSandbox)).To(Succeed())
++				g.Expect(batchSandbox.Spec.PoolRef).To(Equal(typeNamespacedName.Name))
++				g.Expect(batchSandbox.Spec.Template).To(BeNil())
++			}, timeout, interval).Should(Succeed())
++
++			Eventually(func(g Gomega) {
++				g.Expect(k8sClient.Get(ctx, bsbxNamespaceName, batchSandbox)).To(Succeed())
++				alloc, err := getSandboxAllocation(batchSandbox)
++				g.Expect(err).NotTo(HaveOccurred())
++				g.Expect(alloc.Pods).To(HaveLen(1))
++			}, timeout, interval).Should(Succeed())
++		})
++
+ 		It("should keep the idle buffer within BufferMax after an allocated pod is deleted", func() {
+ 			batchSandbox := &sandboxv1alpha1.BatchSandbox{
+ 				ObjectMeta: metav1.ObjectMeta{
+@@ -724,6 +761,93 @@ var _ = Describe("Pool allocate", func() {
+ 			Expect(allocation.Pods).To(Equal([]string{allocatedPodName}))
+ 		})
+ 
++		DescribeTable("keeps the original allocation after a poolRef edit", func(auto bool) {
++			source := &sandboxv1alpha1.Pool{}
++			Expect(k8sClient.Get(ctx, typeNamespacedName, source)).To(Succeed())
++			target := &sandboxv1alpha1.Pool{
++				ObjectMeta: metav1.ObjectMeta{Name: source.Name + "-target", Namespace: source.Namespace},
++				Spec:       *source.Spec.DeepCopy(),
++			}
++			Expect(k8sClient.Create(ctx, target)).To(Succeed())
++			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, target)).To(Succeed()) })
++
++			sandbox := &sandboxv1alpha1.BatchSandbox{
++				ObjectMeta: metav1.ObjectMeta{Name: "pool-ref-edit-" + rand.String(8), Namespace: source.Namespace},
++				Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: source.Name, Replicas: ptr.To(int32(1))},
++			}
++			Expect(k8sClient.Create(ctx, sandbox)).To(Succeed())
++			DeferCleanup(func() { Expect(kclient.IgnoreNotFound(k8sClient.Delete(ctx, sandbox))).To(Succeed()) })
++			sandboxKey := kclient.ObjectKeyFromObject(sandbox)
++			var firstPod string
++			Eventually(func(g Gomega) {
++				g.Expect(k8sClient.Get(ctx, sandboxKey, sandbox)).To(Succeed())
++				allocation, err := parseSandboxAllocation(sandbox)
++				g.Expect(err).NotTo(HaveOccurred())
++				g.Expect(allocation.Pods).To(HaveLen(1))
++				firstPod = allocation.Pods[0]
++			}, timeout, interval).Should(Succeed())
++
++			// Give both pools an eligible Pod so changing the spec can expose
++			// which pool actually serves the next replica.
++			for _, pool := range []*sandboxv1alpha1.Pool{source, target} {
++				pods := &v1.PodList{}
++				Eventually(func(g Gomega) {
++					g.Expect(k8sClient.List(ctx, pods, kclient.InNamespace(pool.Namespace),
++						kclient.MatchingFields{fieldindex.IndexNameForOwnerRefUID: string(pool.UID)})).To(Succeed())
++					g.Expect(pods.Items).To(ContainElement(HaveField("Name", Not(Equal(firstPod)))))
++				}, timeout, interval).Should(Succeed())
++				for i := range pods.Items {
++					pod := &pods.Items[i]
++					if pod.Name != firstPod {
++						pod.Status.Phase = v1.PodRunning
++						pod.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
++						Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
++					}
++				}
++			}
++
++			apiReader := k8sManager.GetAPIReader()
++			Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
++				if err := apiReader.Get(ctx, sandboxKey, sandbox); err != nil {
++					return err
++				}
++				if auto {
++					sandbox.Spec.PoolRef = "*"
++					sandbox.Spec.Template = source.Spec.Template.DeepCopy()
++				} else {
++					sandbox.Spec.PoolRef = target.Name
++				}
++				sandbox.Spec.Replicas = ptr.To(int32(2))
++				return k8sClient.Update(ctx, sandbox)
++			})).To(Succeed())
++			Eventually(func(g Gomega) {
++				g.Expect(apiReader.Get(ctx, sandboxKey, sandbox)).To(Succeed())
++				allocation, err := parseSandboxAllocation(sandbox)
++				g.Expect(err).NotTo(HaveOccurred())
++				g.Expect(allocation.PoolRef).To(Equal(source.Name))
++				g.Expect(allocation.Pods).To(HaveLen(2))
++				g.Expect(allocation.Pods).To(ContainElement(firstPod))
++				g.Expect(sandbox.Status.ObservedGeneration).To(Equal(sandbox.Generation))
++				for _, name := range allocation.Pods {
++					pod := &v1.Pod{}
++					g.Expect(apiReader.Get(ctx, types.NamespacedName{Namespace: sandbox.Namespace, Name: name}, pod)).To(Succeed())
++					g.Expect(pod.Labels).To(HaveKeyWithValue(labelPoolName, source.Name))
++					g.Expect(pod.DeletionTimestamp).To(BeNil())
++				}
++			}, timeout, interval).Should(Succeed())
++
++			allocator := NewDefaultAllocator(k8sClient, apiReader)
++			Expect(allocator.GetPoolAllocation(ctx, source)).To(HaveKeyWithValue(firstPod, sandbox.Name))
++			Expect(allocator.GetPoolAllocation(ctx, target)).To(BeEmpty())
++			Expect(k8sClient.Delete(ctx, sandbox)).To(Succeed())
++			Eventually(func() bool {
++				return errors.IsNotFound(apiReader.Get(ctx, sandboxKey, &sandboxv1alpha1.BatchSandbox{}))
++			}, timeout, interval).Should(BeTrue(), "the source Pool must release the allocation finalizer")
++		},
++			Entry("when the request names another Pool", false),
++			Entry("when the auto-assignment template is reapplied", true),
++		)
++
+ 		It("should GC allocation when a pooled BatchSandbox detaches from its pool", func() {
+ 			pool := &sandboxv1alpha1.Pool{}
+ 			bsbxNamespaceName := types.NamespacedName{
+@@ -817,7 +941,7 @@ func getSandboxAllocation(obj kclient.Object) (*sandboxAllocation, error) {
+ 
+ func getPoolAllocation(pool *sandboxv1alpha1.Pool) (*poolAllocation, error) {
+ 	store := newInMemoryAllocationStore()
+-	if err := store.Recover(ctx, k8sClient); err != nil {
++	if err := store.RecoverPool(ctx, k8sClient, pool.Namespace, pool.Name); err != nil {
+ 		return nil, err
+ 	}
+ 	return store.GetAllocation(ctx, pool)
+diff --git a/kubernetes/internal/controller/pool_eviction_test.go b/kubernetes/internal/controller/pool_eviction_test.go
+index fb2fcb443..651ad0272 100644
+--- a/kubernetes/internal/controller/pool_eviction_test.go
++++ b/kubernetes/internal/controller/pool_eviction_test.go
+@@ -29,6 +29,7 @@ import (
+ 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+ 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/algorithm"
+ 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/eviction"
++	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
+ )
+ 
+ type stubAllocator struct {
+@@ -261,7 +262,9 @@ func TestHandleEvictionRecoversAllocationsFirst(t *testing.T) {
+ 		},
+ 		Spec: sandboxv1alpha1.BatchSandboxSpec{PoolRef: "test-pool"},
+ 	}
+-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod.DeepCopy(), sandbox).Build()
++	c := fake.NewClientBuilder().WithScheme(scheme).
++		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
++		WithObjects(pod.DeepCopy(), sandbox).Build()
+ 	r := &PoolReconciler{
+ 		Client:    c,
+ 		Scheme:    scheme,
+diff --git a/kubernetes/internal/controller/pool_recycle_guard_test.go b/kubernetes/internal/controller/pool_recycle_guard_test.go
+index f6ec13abf..e6d07a627 100644
+--- a/kubernetes/internal/controller/pool_recycle_guard_test.go
++++ b/kubernetes/internal/controller/pool_recycle_guard_test.go
+@@ -35,6 +35,7 @@ import (
+ 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+ 
+ 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
++	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
+ )
+ 
+ func TestPoolRecycleGuardDefersRestartUntilTaskCleanup(t *testing.T) {
+@@ -328,6 +329,7 @@ func recycleGuardTestPod(t *testing.T, pool *sandboxv1alpha1.Pool, name string)
+ 
+ func newRecycleGuardTestReconciler(objects ...client.Object) *PoolReconciler {
+ 	c := fake.NewClientBuilder().WithScheme(testscheme).
++		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
+ 		WithStatusSubresource(&sandboxv1alpha1.Pool{}).WithObjects(objects...).Build()
+ 	return &PoolReconciler{
+ 		Client:    c,
+diff --git a/kubernetes/internal/controller/pool_stale_release_test.go b/kubernetes/internal/controller/pool_stale_release_test.go
+index beec5a34f..07a108bcb 100644
+--- a/kubernetes/internal/controller/pool_stale_release_test.go
++++ b/kubernetes/internal/controller/pool_stale_release_test.go
+@@ -36,6 +36,7 @@ import (
+ 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+ 
+ 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
++	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
+ )
+ 
+ type staleReleaseFixture struct {
+@@ -319,9 +320,36 @@ func runStaleReleaseEnvtest(t *testing.T, deleting bool) {
+ 	config, err := environment.Start()
+ 	require.NoError(t, err)
+ 	t.Cleanup(func() { require.NoError(t, environment.Stop()) })
+-	c, err := client.New(config, client.Options{Scheme: testscheme})
++	c, err := client.NewWithWatch(config, client.Options{Scheme: testscheme})
+ 	require.NoError(t, err)
+-	runStaleCompletedRelease(t, newStaleReleaseFixture(t, c), deleting)
++	runStaleCompletedRelease(t, newStaleReleaseFixture(t, poolRefIndexClient(c)), deleting)
++}
++
++// poolRefIndexClient emulates the manager cache's poolRef field index for the
++// uncached envtest client, since the API server cannot evaluate CRD field selectors.
++func poolRefIndexClient(c client.Client) client.Client {
++	return interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
++		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
++			var listOpts client.ListOptions
++			listOpts.ApplyOptions(opts)
++			if bsList, ok := list.(*sandboxv1alpha1.BatchSandboxList); ok {
++				if poolName, found := listOpts.FieldSelector.RequiresExactMatch(fieldindex.IndexNameForPoolRef); found {
++					if err := cl.List(ctx, bsList, client.InNamespace(listOpts.Namespace)); err != nil {
++						return err
++					}
++					items := bsList.Items[:0]
++					for i := range bsList.Items {
++						if bsList.Items[i].Spec.PoolRef == poolName {
++							items = append(items, bsList.Items[i])
++						}
++					}
++					bsList.Items = items
++					return nil
++				}
++			}
++			return cl.List(ctx, list, opts...)
++		},
++	})
+ }
+ 
+ func TestPoolReleaseUnreservedForeignPodIgnoresCachedPod(t *testing.T) {
+diff --git a/kubernetes/internal/controller/strategy/pool_strategy_default.go b/kubernetes/internal/controller/strategy/pool_strategy_default.go
+index d0ac61e46..f9fba6109 100644
+--- a/kubernetes/internal/controller/strategy/pool_strategy_default.go
++++ b/kubernetes/internal/controller/strategy/pool_strategy_default.go
+@@ -17,6 +17,7 @@ package strategy
+ import (
+ 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+ 	poolassign "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/poolassign"
++	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
+ )
+ 
+ type defaultPoolStrategy struct {
+@@ -34,7 +35,7 @@ func (s *defaultPoolStrategy) IsPooledMode() bool {
+ }
+ 
+ func (s *defaultPoolStrategy) AssignProfile() string {
+-	if s.Spec.PoolRef == "*" {
++	if utils.EffectivePoolRef(s.BatchSandbox) == "*" {
+ 		return poolassign.DefaultProfileName
+ 	}
+ 	return ""
+diff --git a/kubernetes/internal/controller/suite_test.go b/kubernetes/internal/controller/suite_test.go
+index eb1f10602..b97dda0c6 100644
+--- a/kubernetes/internal/controller/suite_test.go
++++ b/kubernetes/internal/controller/suite_test.go
+@@ -35,6 +35,7 @@ import (
+ 	. "github.com/onsi/gomega"
+ 
+ 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
++	poolassign "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/poolassign"
+ 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/expectations"
+ 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
+ 	// +kubebuilder:scaffold:imports
+@@ -100,6 +101,7 @@ var _ = BeforeSuite(func() {
+ 		Scheme:              k8sManager.GetScheme(),
+ 		Recorder:            k8sManager.GetEventRecorderFor("test-batch-sandbox-controller"),
+ 		StatusRVExpectation: expectations.NewResourceVersionExpectation(),
++		ProfileStore:        poolassign.NewProfileStore(),
+ 	}).SetupWithManager(k8sManager, 32)).Should(Succeed())
+ 	Expect((&PoolReconciler{
+ 		Client:     k8sManager.GetClient(),
+diff --git a/kubernetes/internal/controller/termination_cleanup_test.go b/kubernetes/internal/controller/termination_cleanup_test.go
+index 80751a182..54652cfd5 100644
+--- a/kubernetes/internal/controller/termination_cleanup_test.go
++++ b/kubernetes/internal/controller/termination_cleanup_test.go
+@@ -449,9 +449,9 @@ func TestCleanupTerminatingSandboxesForUnavailablePool(t *testing.T) {
+ 		Build()
+ 	r := &PoolReconciler{Client: fakeClient, APIReader: fakeClient, Allocator: NewDefaultAllocator(fakeClient, fakeClient)}
+ 
+-	cleanupComplete, err := r.cleanupTerminatingSandboxesForUnavailablePool(context.Background(), "default", "missing-pool", "")
++	cleanupComplete, err := r.cleanupSandboxesForUnavailablePool(context.Background(), "default", "missing-pool", "")
+ 	if err != nil {
+-		t.Fatalf("cleanupTerminatingSandboxesForUnavailablePool() error = %v", err)
++		t.Fatalf("cleanupSandboxesForUnavailablePool() error = %v", err)
+ 	}
+ 	if !cleanupComplete {
+ 		t.Fatal("cleanup remained pending after all allocations were released or absent")
+@@ -477,6 +477,123 @@ func TestCleanupTerminatingSandboxesForUnavailablePool(t *testing.T) {
+ 	assertPoolFinalizerPresent(t, fakeClient, otherPool)
+ }
+ 
++func TestMissingPoolClearsActiveSandboxAllocationAfterPodsDisappear(t *testing.T) {
++	ctx := context.Background()
++	pool := &sandboxv1alpha1.Pool{
++		ObjectMeta: metav1.ObjectMeta{Name: "source", Namespace: "default", UID: "source-uid"},
++	}
++	sandbox := terminatingPoolSandbox("active", "target", nil)
++	sandbox.Spec.Replicas = ptr.To(int32(1))
++	setSandboxAllocation(sandbox, sandboxAllocation{PoolRef: pool.Name, Pods: []string{"source-pod"}})
++	sandbox.Annotations[annoAllocReleaseKey] = `{"pods":["source-pod"]}`
++	sandbox.Annotations[annoAllocReleasedKey] = `{"pods":[]}`
++	sandbox.Annotations[annotationSandboxEndpoints] = `["192.0.2.1"]`
++	sandbox.Annotations["example.com/keep"] = "keep"
++	reapplied := terminatingPoolSandbox("reapplied", "*", nil)
++	reapplied.Spec.Template = &corev1.PodTemplateSpec{}
++	setSandboxAllocation(reapplied, sandboxAllocation{PoolRef: pool.Name, Pods: []string{"gone-pod"}})
++	paused := sandbox.DeepCopy()
++	paused.Name = "paused"
++	paused.Status.Phase = sandboxv1alpha1.BatchSandboxPhasePaused
++	setSandboxAllocation(paused, sandboxAllocation{PoolRef: pool.Name, Pods: []string{"paused-pod"}})
++	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
++		Name: "source-pod", Namespace: pool.Namespace,
++		OwnerReferences: []metav1.OwnerReference{
++			*metav1.NewControllerRef(pool, sandboxv1alpha1.GroupVersion.WithKind("Pool")),
++		},
++	}}
++	c := fake.NewClientBuilder().WithScheme(testscheme).
++		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
++		WithObjects(sandbox, reapplied, paused, pod).Build()
++	r := &PoolReconciler{Client: c, APIReader: c, Allocator: NewDefaultAllocator(c, c)}
++	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pool)}
++
++	result, err := r.Reconcile(ctx, req)
++	require.NoError(t, err)
++	require.Equal(t, defaultRetryTime, result.RequeueAfter)
++	assertPoolFinalizerPresent(t, c, sandbox)
++	auto := &sandboxv1alpha1.BatchSandbox{}
++	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(reapplied), auto))
++	require.NotContains(t, auto.Finalizers, finalizerPoolAllocation)
++	require.NotContains(t, auto.Annotations, annoAllocStatusKey)
++	require.Equal(t, "*", auto.Spec.PoolRef)
++	require.NotNil(t, auto.Spec.Template)
++
++	require.NoError(t, c.Delete(ctx, pod))
++	result, err = r.Reconcile(ctx, req)
++	require.NoError(t, err)
++	require.Zero(t, result.RequeueAfter)
++	current := &sandboxv1alpha1.BatchSandbox{}
++	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sandbox), current))
++	require.Equal(t, "target", current.Spec.PoolRef)
++	require.Equal(t, map[string]string{"example.com/keep": "keep"}, current.Annotations)
++	require.NotContains(t, current.Finalizers, finalizerPoolAllocation)
++	assertPoolFinalizerPresent(t, c, paused)
++	require.True(t, shouldReconcilePoolForBatchSandboxUpdate(event.UpdateEvent{ObjectOld: sandbox, ObjectNew: current}))
++	activeAgain := paused.DeepCopy()
++	activeAgain.Status.Phase = sandboxv1alpha1.BatchSandboxPhaseSucceed
++	require.True(t, shouldReconcilePoolForBatchSandboxUpdate(event.UpdateEvent{ObjectOld: paused, ObjectNew: activeAgain}))
++
++	_, err = r.Reconcile(ctx, req)
++	require.NoError(t, err)
++
++	target := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{
++		Name: current.Spec.PoolRef, Namespace: pool.Namespace, UID: "target-uid",
++	}}
++	targetPod := &corev1.Pod{
++		ObjectMeta: metav1.ObjectMeta{Name: "target-pod", Namespace: target.Namespace},
++		Status: corev1.PodStatus{
++			Phase:      corev1.PodRunning,
++			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
++		},
++	}
++	restartedAllocator := NewDefaultAllocator(c, c)
++	action, err := restartedAllocator.Schedule(ctx, &allocSpec{
++		Pool: target, Pods: []*corev1.Pod{targetPod}, Sandboxes: []*sandboxv1alpha1.BatchSandbox{current},
++	})
++	require.NoError(t, err)
++	require.Equal(t, []string{targetPod.Name}, action.ToAllocate[current.Name])
++}
++
++func TestMissingPoolPreservesTaskAndFailedAllocationsUntilDeletion(t *testing.T) {
++	ctx := context.Background()
++	done := terminatingPoolSandbox("done", "target", nil)
++	done.Spec.Replicas = ptr.To(int32(1))
++	done.Spec.TaskTemplate = &sandboxv1alpha1.TaskTemplateSpec{}
++	done.Spec.TaskResourcePolicyWhenCompleted = ptr.To(sandboxv1alpha1.TaskResourcePolicyRelease)
++	done.Status.Phase = sandboxv1alpha1.BatchSandboxPhasePending
++	done.Status.TaskSucceed = 1
++	setSandboxAllocation(done, sandboxAllocation{PoolRef: "source", Pods: []string{"released"}})
++	done.Annotations[annoAllocReleaseKey] = `{"pods":["released"]}`
++	done.Annotations[annoAllocReleasedKey] = done.Annotations[annoAllocReleaseKey]
++
++	failed := terminatingPoolSandbox("failed", "target", nil)
++	failed.Status.Phase = sandboxv1alpha1.BatchSandboxPhaseFailed
++	failed.Status.FailedPodUIDs = []string{"old-uid"}
++	setSandboxAllocation(failed, sandboxAllocation{PoolRef: "source", Pods: []string{"missing"}})
++
++	c := fake.NewClientBuilder().WithScheme(testscheme).
++		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
++		WithObjects(done, failed).Build()
++	r := &PoolReconciler{Client: c, APIReader: c, Allocator: NewDefaultAllocator(c, c)}
++	req := ctrl.Request{NamespacedName: client.ObjectKey{Namespace: "default", Name: "source"}}
++	_, err := r.Reconcile(ctx, req)
++	require.NoError(t, err)
++	for _, sb := range []*sandboxv1alpha1.BatchSandbox{done, failed} {
++		got := &sandboxv1alpha1.BatchSandbox{}
++		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sb), got))
++		require.Equal(t, sb.Annotations, got.Annotations)
++		require.Contains(t, got.Finalizers, finalizerPoolAllocation)
++		require.NoError(t, c.Delete(ctx, got))
++	}
++
++	_, err = r.Reconcile(ctx, req)
++	require.NoError(t, err)
++	for _, sb := range []*sandboxv1alpha1.BatchSandbox{done, failed} {
++		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(sb), &sandboxv1alpha1.BatchSandbox{})))
++	}
++}
++
+ func TestPoolReconcileDoesNotCleanUpOnCachedNotFound(t *testing.T) {
+ 	mockController := gomock.NewController(t)
+ 	allocator := NewMockAllocator(mockController)
+diff --git a/kubernetes/internal/utils/fieldindex/register.go b/kubernetes/internal/utils/fieldindex/register.go
+index dae0085cd..90f3a6efa 100644
+--- a/kubernetes/internal/utils/fieldindex/register.go
++++ b/kubernetes/internal/utils/fieldindex/register.go
+@@ -23,6 +23,7 @@ import (
+ 	"sigs.k8s.io/controller-runtime/pkg/client"
+ 
+ 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
++	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
+ )
+ 
+ const (
+@@ -50,7 +51,7 @@ var OwnerIndexFunc = func(obj client.Object) []string {
+ var PoolRefIndexFunc = func(obj client.Object) []string {
+ 	batchSandbox, ok := obj.(*sandboxv1alpha1.BatchSandbox)
+ 	if ok {
+-		return []string{batchSandbox.Spec.PoolRef}
++		return []string{utils.EffectivePoolRef(batchSandbox)}
+ 	}
+ 	return nil
+ }
+diff --git a/kubernetes/internal/utils/pool_allocation.go b/kubernetes/internal/utils/pool_allocation.go
+new file mode 100644
+index 000000000..ca00b0260
+--- /dev/null
++++ b/kubernetes/internal/utils/pool_allocation.go
+@@ -0,0 +1,62 @@
++// Copyright 2025 The OpenSandbox Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package utils
++
++import (
++	"encoding/json"
++
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++
++	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
++)
++
++const AnnotationAllocationStatus = "sandbox.opensandbox.io/alloc-status"
++
++type SandboxAllocation struct {
++	Pods       []string `json:"pods"`
++	PoolRef    string   `json:"poolRef"`
++	Generation int64    `json:"generation"`
++}
++
++func ParseSandboxAllocation(obj metav1.Object) (SandboxAllocation, error) {
++	var allocation SandboxAllocation
++	if raw := obj.GetAnnotations()[AnnotationAllocationStatus]; raw != "" {
++		err := json.Unmarshal([]byte(raw), &allocation)
++		return allocation, err
++	}
++	return allocation, nil
++}
++
++// EffectivePoolRef keeps a committed allocation with its source pool. A
++// cleared spec still detaches the sandbox during pause or resume. Legacy
++// allocations use the spec until the controller has verified and backfilled
++// their source.
++func (allocation SandboxAllocation) EffectivePoolRef(requested string) string {
++	if requested != "" && len(allocation.Pods) > 0 && allocation.PoolRef != "" && allocation.PoolRef != "*" {
++		return allocation.PoolRef
++	}
++	return requested
++}
++
++func EffectivePoolRef(sandbox *sandboxv1alpha1.BatchSandbox) string {
++	if sandbox.Spec.PoolRef == "" {
++		return ""
++	}
++	allocation, err := ParseSandboxAllocation(sandbox)
++	if err != nil {
++		return sandbox.Spec.PoolRef
++	}
++	return allocation.EffectivePoolRef(sandbox.Spec.PoolRef)
++}
+diff --git a/kubernetes/test/e2e/e2e_test.go b/kubernetes/test/e2e/e2e_test.go
+index 105b4ba1d..3f5cc6f7b 100644
+--- a/kubernetes/test/e2e/e2e_test.go
++++ b/kubernetes/test/e2e/e2e_test.go
+@@ -4544,6 +4544,15 @@ spec:
+ 				g.Expect(output).To(Equal(poolMatchName))
+ 			}, 2*time.Minute).Should(Succeed())
+ 
++			By("verifying pods are allocated to the BatchSandbox")
++			Eventually(func(g Gomega) {
++				cmd := exec.Command("kubectl", "get", "batchsandbox", batchSandboxName, "-n", testNamespace,
++					"-o", "jsonpath={.status.allocated}")
++				output, err := utils.Run(cmd)
++				g.Expect(err).NotTo(HaveOccurred())
++				g.Expect(output).To(Equal("1"))
++			}, 2*time.Minute).Should(Succeed())
++
+ 			By("cleaning up")
+ 			cmd = exec.Command("kubectl", "delete", "batchsandbox", batchSandboxName, "-n", testNamespace)
+ 			_, _ = utils.Run(cmd)
+diff --git a/server/opensandbox_server/services/k8s/batchsandbox_provider.py b/server/opensandbox_server/services/k8s/batchsandbox_provider.py
+index 652c57e83..b0dc3e450 100644
+--- a/server/opensandbox_server/services/k8s/batchsandbox_provider.py
++++ b/server/opensandbox_server/services/k8s/batchsandbox_provider.py
+@@ -66,6 +66,7 @@ from opensandbox_server.services.k8s.client import (
+     OPENSANDBOX_API_GROUP,
+     OPENSANDBOX_API_VERSION,
+     POOL_AUTO_ASSIGN_REF,
++    POOL_KIND,
+     POOL_PLURAL,
+ )
+ from opensandbox_server.services.egress_signing import (
+@@ -440,7 +441,41 @@ class BatchSandboxProvider(WorkloadProvider):
+         return pool
+ 
+     def get_allocation(self, workload: Any) -> Optional[AllocationSummary]:
+-        return extract_confirmed_pool_allocation_from_workload(workload)
++        return extract_confirmed_pool_allocation_from_workload(
++            workload, verify_source=self._source_pool_owns_pods
++        )
++
++    def _source_pool_owns_pods(self, namespace: str, name: str, pods: list[str]) -> bool:
++        try:
++            pool = self.k8s_client.get_custom_object(
++                group=OPENSANDBOX_API_GROUP,
++                version=OPENSANDBOX_API_VERSION,
++                namespace=namespace,
++                plural=POOL_PLURAL,
++                name=name,
++                use_cache=False,
++            )
++            metadata = (pool or {}).get("metadata") or {}
++            uid = metadata.get("uid")
++            if not uid or metadata.get("deletionTimestamp"):
++                return False
++            for pod_name in pods:
++                pod = self.k8s_client.read_pod(namespace, pod_name)
++                if pod is None or pod.metadata.deletion_timestamp:
++                    return False
++                if not any(
++                    ref.controller
++                    and ref.api_version == f"{OPENSANDBOX_API_GROUP}/{OPENSANDBOX_API_VERSION}"
++                    and ref.kind == POOL_KIND
++                    and ref.name == name
++                    and ref.uid == uid
++                    for ref in pod.metadata.owner_references or []
++                ):
++                    return False
++            return True
++        except (ApiException, HTTPError):
++            logger.debug("Could not verify source Pool ownership", exc_info=True)
++            return False
+ 
+     def get_allocated_pod_names(self, workload: Any) -> List[str]:
+         return allocated_pod_names(workload)
+diff --git a/server/opensandbox_server/services/k8s/workload_mapper.py b/server/opensandbox_server/services/k8s/workload_mapper.py
+index 9b26f4df5..20fab1734 100644
+--- a/server/opensandbox_server/services/k8s/workload_mapper.py
++++ b/server/opensandbox_server/services/k8s/workload_mapper.py
+@@ -16,7 +16,7 @@ from __future__ import annotations
+ 
+ import json
+ import re
+-from typing import Any, Optional
++from typing import Any, Callable, Optional
+ 
+ from opensandbox_server.api.schema import (
+     AllocationSummary,
+@@ -27,6 +27,7 @@ from opensandbox_server.api.schema import (
+ )
+ from opensandbox_server.extensions import extract_extensions_from_mapping
+ from opensandbox_server.services.constants import SANDBOX_ID_LABEL, SANDBOX_SNAPSHOT_ID_LABEL
++from opensandbox_server.services.validators import DNS_SUBDOMAIN_RE
+ 
+ 
+ def _is_opensandbox_label(label_key: str) -> bool:
+@@ -107,6 +108,8 @@ _ALLOCATION_RELEASE_ANNOTATION_KEYS = (
+ 
+ def extract_confirmed_pool_allocation_from_workload(
+     workload: Any,
++    *,
++    verify_source: Callable[[str, str, list[str]], bool] | None = None,
+ ) -> Optional[AllocationSummary]:
+     """Extract confirmed BatchSandbox Pool allocation from a workload dict or object."""
+     if workload is None:
+@@ -115,6 +118,7 @@ def extract_confirmed_pool_allocation_from_workload(
+         _field(workload, "metadata"),
+         _field(workload, "spec"),
+         _field(workload, "status"),
++        verify_source,
+     )
+ 
+ 
+@@ -122,10 +126,11 @@ def _extract_confirmed_pool_allocation(
+     metadata: Any,
+     spec: Any,
+     status: Any,
++    verify_source: Callable[[str, str, list[str]], bool] | None,
+ ) -> Optional[AllocationSummary]:
+     """Return a summary only when current pool allocation evidence is complete."""
+-    pool_ref = _field(spec, "poolRef", "pool_ref")
+-    if not isinstance(pool_ref, str) or not pool_ref.strip() or pool_ref == "*":
++    requested = _field(spec, "poolRef", "pool_ref")
++    if not isinstance(requested, str) or not requested.strip():
+         return None
+ 
+     if _field(metadata, "deletionTimestamp", "deletion_timestamp"):
+@@ -147,7 +152,14 @@ def _extract_confirmed_pool_allocation(
+         annotation = json.loads(raw_allocation)
+     except (TypeError, ValueError):
+         return None
+-    if not isinstance(annotation, dict) or annotation.get("poolRef") != pool_ref:
++    if not isinstance(annotation, dict):
++        return None
++    pool_ref = annotation.get("poolRef")
++    if (
++        not isinstance(pool_ref, str)
++        or len(pool_ref) > 253
++        or not DNS_SUBDOMAIN_RE.fullmatch(pool_ref)
++    ):
+         return None
+ 
+     pods = annotation.get("pods")
+@@ -168,6 +180,24 @@ def _extract_confirmed_pool_allocation(
+     if _has_released_or_releasing_allocation_pods(annotations, pods):
+         return None
+ 
++    if pool_ref != requested:
++        # The controller checks ownership on a pool edit. Annotation-only
++        # changes do not advance generation, so also check the current owners.
++        generation = _field(metadata, "generation")
++        observed = _field(status, "observedGeneration", "observed_generation")
++        namespace = _field(metadata, "namespace")
++        if (
++            type(generation) is not int
++            or generation <= 0
++            or type(observed) is not int
++            or observed != generation
++            or not isinstance(namespace, str)
++            or not namespace
++            or verify_source is None
++            or not verify_source(namespace, pool_ref, pods)
++        ):
++            return None
++
+     return AllocationSummary(pool_ref=pool_ref)
+ 
+ 
+diff --git a/server/tests/k8s/test_batchsandbox_provider.py b/server/tests/k8s/test_batchsandbox_provider.py
+index 70a1deb8b..4eb06bc46 100644
+--- a/server/tests/k8s/test_batchsandbox_provider.py
++++ b/server/tests/k8s/test_batchsandbox_provider.py
+@@ -4046,8 +4046,56 @@ spec:
+             "status": {"allocated": 1},
+         }
+         assert provider.get_allocation(workload).pool_ref == "pool-a"
++        mock_k8s_client.get_custom_object.assert_not_called()
++        mock_k8s_client.read_pod.assert_not_called()
+         assert provider.get_allocated_pod_names(workload) == ["pod-1"]
+ 
++    @pytest.mark.parametrize("requested", ["pool-b", "*"])
++    def test_pool_edit_requires_current_source_ownership(self, mock_k8s_client, requested):
++        provider = BatchSandboxProvider(mock_k8s_client)
++        annotations = {
++            "sandbox.opensandbox.io/alloc-status": (
++                '{"pods":["pod-1","pod-2"],"poolRef":"pool-a","generation":1}'
++            )
++        }
++        workload = {
++            "metadata": {
++                "namespace": "test-ns",
++                "generation": 2,
++                "annotations": annotations,
++                "finalizers": ["pool.sandbox.opensandbox.io/pool-allocation"],
++            },
++            "spec": {"poolRef": requested},
++            "status": {"allocated": 2, "observedGeneration": 1},
++        }
++        assert provider.get_allocation(workload) is None
++        workload["status"]["observedGeneration"] = 2
++        annotations["sandbox.opensandbox.io/alloc-release"] = '{"pods":["pod-1"]}'
++        assert provider.get_allocation(workload) is None
++        mock_k8s_client.get_custom_object.assert_not_called()
++        del annotations["sandbox.opensandbox.io/alloc-release"]
++
++        owner = SimpleNamespace(
++            controller=True, api_version="sandbox.opensandbox.io/v1alpha1",
++            kind="Pool", name="pool-a", uid="uid-a",
++        )
++        pod = SimpleNamespace(
++            metadata=SimpleNamespace(owner_references=[owner], deletion_timestamp=None)
++        )
++        mock_k8s_client.get_custom_object.return_value = {"metadata": {"uid": "uid-a"}}
++        mock_k8s_client.read_pod.return_value = pod
++        allocation = provider.get_allocation(workload)
++        assert allocation is not None and allocation.pool_ref == "pool-a"
++        mock_k8s_client.read_pod.assert_called_with("test-ns", "pod-2")
++
++        mock_k8s_client.read_pod.side_effect = [pod, None]
++        assert provider.get_allocation(workload) is None
++        mock_k8s_client.read_pod.side_effect = None
++        mock_k8s_client.get_custom_object.return_value = {"metadata": {"uid": "recreated"}}
++        assert provider.get_allocation(workload) is None
++        mock_k8s_client.get_custom_object.side_effect = ApiException(status=403)
++        assert provider.get_allocation(workload) is None
++
+     def test_validate_create_request_rejects_secure_access_with_pool_ref(
+         self, mock_k8s_client
+     ):

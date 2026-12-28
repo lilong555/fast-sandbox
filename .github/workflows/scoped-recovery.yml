@@ -1,0 +1,222 @@
+name: Automatic pool template reapply, restart, scoped allocation recovery and handback
+'on':
+  push:
+    branches:
+    - validation/source-recovery-4fd9923-ef41212
+permissions:
+  contents: read
+jobs:
+  controller:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/reapply
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/reapply "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 9b2848a5c3ea4c8f9476bd21d684332eb84f7889
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Prepare the current PR and Kubernetes 1.36.2
+      run: 'set -euo pipefail
+
+        file="$RUNNER_TEMP/checks"
+
+        cat "$file/heads.json"
+
+        test "$(git rev-parse HEAD)" = "$(jq -r .base "$file/heads.json")"
+
+        git apply --index "$file/recovery.diff"
+
+        test "$(git write-tree)" = "$(jq -r .requested_tree "$file/heads.json")"
+
+        git diff --cached --check
+
+        git apply --index "$file/filter.diff"
+
+        test "$(git write-tree)" = "$(jq -r .recorded_tree "$file/heads.json")"
+
+        git diff --cached --check
+
+        make -C kubernetes setup-envtest ENVTEST_K8S_VERSION=1.36.2
+
+        cd kubernetes
+
+        echo "KUBEBUILDER_ASSETS=$(bin/setup-envtest use 1.36.2 --bin-dir "$PWD/bin" -p path)" >> "$GITHUB_ENV"'
+    - name: Exercise pool recovery isolation, template assignment and completed releases
+      run: "set -euo pipefail\ncd kubernetes\nfor trial in 1 2;do\n go test -v -count=1 -run '^TestControllers$' ./internal/controller -ginkgo.no-color -ginkgo.focus='should\
+        \ allocate a pod to a BatchSandbox that auto-assigns the Pool with a template|keeps the original allocation after a poolRef edit|should GC allocation\
+        \ when a pooled BatchSandbox detaches' >\"$RUNNER_TEMP/focused-$trial.log\" 2>&1 || { tail -70 \"$RUNNER_TEMP/focused-$trial.log\"; exit 1; }\n grep\
+        \ -E 'Ran [0-9]+ of|SUCCESS|[0-9] Passed|^ok' \"$RUNNER_TEMP/focused-$trial.log\"|tail -6\n grep -q '4 Passed' \"$RUNNER_TEMP/focused-$trial.log\"\
+        \ndone\ngo test -count=3 -run '^Test(MissingPool|CleanupTerminatingSandboxesForUnavailablePool|UnavailablePoolWaits|AutoAssign|InMemoryAllocationStore_RecoverPool|DefaultAllocator_PoolRecovery|PoolRecycleEnvtestStaleCompletedRelease)'\
+        \ ./internal/controller\n"
+    - name: Complete Kubernetes suite
+      run: 'make -C kubernetes test ENVTEST_K8S_VERSION=1.36.2
+
+        git diff --exit-code -- kubernetes/internal
+
+        '
+  requested:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/reapply
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/reapply "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 9b2848a5c3ea4c8f9476bd21d684332eb84f7889
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build controller
+      run: 'set -euo pipefail
+
+        file="$RUNNER_TEMP/checks"
+
+        cat "$file/heads.json"
+
+        test "$(git rev-parse HEAD)" = "$(jq -r .base "$file/heads.json")"
+
+        git apply --index "$file/recovery.diff"
+
+        test "$(git write-tree)" = "$(jq -r .requested_tree "$file/heads.json")"
+
+        git diff --cached --check
+
+        go build -C kubernetes -o "$RUNNER_TEMP/manager-requested" ./cmd/controller
+
+        '
+    - name: Start a single-node cluster
+      run: 'curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+
+        echo ''517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind'' | sha256sum -c -
+
+        chmod +x /tmp/kind
+
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+
+        kubectl create -f kubernetes/config/crd/bases/
+
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+
+        pause=$(docker exec kind-control-plane crictl images | awk ''$1 ~ /\/pause$/ && $2 != "<none>" && !seen {print $1 ":" $2;seen=1}'')
+
+        test -n "$pause"
+
+        echo "PAUSE=$pause" >> "$GITHUB_ENV"'
+    - name: Compare four requests with three reapplied manifests and one unchanged control
+      env:
+        SCENARIO: requested
+        POD_NAMESPACE: default
+      run: python3 -u "$RUNNER_TEMP/checks/recovery.py"
+    - name: Diagnostics
+      if: failure()
+      run: 'kubectl get pools,batchsandboxes,pods -A -o wide || true
+
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -35 || true
+
+        grep -Eiv ''password|secret|token|bearer|keydata|credential'' "$RUNNER_TEMP/manager.log" | tail -40 | cut -c1-310 || true'
+    - if: always()
+      name: Remove disposable cluster
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
+  recorded:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/reapply
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/reapply "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 9b2848a5c3ea4c8f9476bd21d684332eb84f7889
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build controller
+      run: 'set -euo pipefail
+
+        file="$RUNNER_TEMP/checks"
+
+        cat "$file/heads.json"
+
+        test "$(git rev-parse HEAD)" = "$(jq -r .base "$file/heads.json")"
+
+        git apply --index "$file/recovery.diff"
+
+        test "$(git write-tree)" = "$(jq -r .requested_tree "$file/heads.json")"
+
+        git diff --cached --check
+
+        git apply --index "$file/filter.diff"
+
+        test "$(git write-tree)" = "$(jq -r .recorded_tree "$file/heads.json")"
+
+        git diff --cached --check
+
+        go build -C kubernetes -o "$RUNNER_TEMP/manager-recorded" ./cmd/controller
+
+        '
+    - name: Start a single-node cluster
+      run: 'curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+
+        echo ''517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind'' | sha256sum -c -
+
+        chmod +x /tmp/kind
+
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+
+        kubectl create -f kubernetes/config/crd/bases/
+
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+
+        pause=$(docker exec kind-control-plane crictl images | awk ''$1 ~ /\/pause$/ && $2 != "<none>" && !seen {print $1 ":" $2;seen=1}'')
+
+        test -n "$pause"
+
+        echo "PAUSE=$pause" >> "$GITHUB_ENV"'
+    - name: Compare four requests with three reapplied manifests and one unchanged control
+      env:
+        SCENARIO: recorded
+        POD_NAMESPACE: default
+      run: python3 -u "$RUNNER_TEMP/checks/recovery.py"
+    - name: Diagnostics
+      if: failure()
+      run: 'kubectl get pools,batchsandboxes,pods -A -o wide || true
+
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -35 || true
+
+        grep -Eiv ''password|secret|token|bearer|keydata|credential'' "$RUNNER_TEMP/manager.log" | tail -40 | cut -c1-310 || true'
+    - if: always()
+      name: Remove disposable cluster
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
