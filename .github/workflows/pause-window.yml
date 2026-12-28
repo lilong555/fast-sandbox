@@ -1,8 +1,8 @@
-name: One Fastlet slot with 1536 MiB, 512 MiB guest and controlled pause windows
+name: OpenSandbox pause measurements on the official Fast Sandbox pin
 'on':
   push:
     branches:
-    - validation/pause-window-614dca0-e
+    - validation/pause-window-pin-597d80c-a
 permissions:
   contents: read
 jobs:
@@ -26,56 +26,72 @@ jobs:
     - uses: astral-sh/setup-uv@v7
     - name: Set up the CLI, server, gateway, Kind, KVM, XFS and RustFS
       run: bash setup.sh
-    - name: Measure the actual CLI invocations and state waits
-      run: 'sudo env -i PATH="$PATH" GITHUB_ACTIONS=true python3 "$PWD/memory.py"
-        2300 > "$RUNNER_TEMP/evidence/memory-4.jsonl" &
+    - name: Measure both real CLI commands and waits on both versions
+      run: 'set -euo pipefail
 
-        observer=$!
-
-        trap ''sudo kill "$observer" 2>/dev/null || true'' EXIT
-
-        test -f "$RUNNER_TEMP/round/ready" || exit 1
+        test -f "$RUNNER_TEMP/round/ready"
 
         bash check.sh'
-      if: always() && !cancelled()
-    - name: Time real agent rounds across the server, FastPath, Firecracker and signed
-        gateway
-      if: always() && !cancelled()
-      run: 'sudo env -i PATH="$PATH" GITHUB_ACTIONS=true python3 "$PWD/memory.py"
-        2300 > "$RUNNER_TEMP/evidence/memory-5.jsonl" &
-
-        observer=$!
-
-        trap ''sudo kill "$observer" 2>/dev/null || true'' EXIT
-
-        test -e "$RUNNER_TEMP/round/ready" || exit 1
-
-        source "$RUNNER_TEMP/round/env"
-
-        source "$OSB/scripts/fast-sandbox-env/lib.sh"
-
-        require_template_id
-
-        test -z "$(kubectl -n "$RESOURCE_NS" get sandboxes.sandbox.fast.io -o name)"
-
-        prune_artifact_store
-
-        bash diagnostics.sh summary
-
-        rc=0
-
-        python3 rounds.py || rc=$?
-
-        if [[ $rc != 0 ]];then bash diagnostics.sh api |tee "$E/api.state"; python3
-        finalize.py; fi
-
-        exit "$rc"'
-    - name: Release the test environment
-      if: always()
-      run: bash clean.sh
     - uses: actions/upload-artifact@v4
       if: always()
       with:
         name: pause-windows
         path: ${{ runner.temp }}/evidence
         retention-days: 7
+  scripts:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/pause-window
+    - name: Prepare the proposed three files
+      run: cp validation/pause-window/timing.diff "$RUNNER_TEMP/timing.diff"
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        repository: opensandbox-group/OpenSandbox
+        ref: 597d80c7199a19789ce1f26f412508f9769db173
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: Install YAML parser for the manifest fixtures
+      run: python3 -m pip install --quiet PyYAML==6.0.3
+    - name: Reproduce both incorrect windows
+      run: 'set -eu
+
+        git apply --include=''scripts/fast-sandbox-env/tests/*'' "$RUNNER_TEMP/timing.diff"
+
+        cd scripts/fast-sandbox-env
+
+        rc=0
+
+        python3 -m unittest discover -s tests -p test_latency_evidence.py -k test_pause_and_resume_timing_excludes_probes >"$RUNNER_TEMP/control" 2>&1 || rc=$?
+
+        cat "$RUNNER_TEMP/control"
+
+        test "$rc" != 0
+
+        grep -q ''FAILED (failures=2)'' "$RUNNER_TEMP/control"
+
+        '
+    - name: Test all shell fixtures and check the exact tree
+      run: 'set -euo pipefail
+
+        git apply --exclude=''scripts/fast-sandbox-env/tests/*'' "$RUNNER_TEMP/timing.diff"
+
+        git add -- scripts/fast-sandbox-env
+
+        git diff --cached --check
+
+        git diff --cached --stat
+
+        test "$(git write-tree)" = 98fac6ecfdc855ae38173654e19ab3a99248b5fa
+
+        bash -n scripts/fast-sandbox-env/integration-env.sh
+
+        bash -n scripts/fast-sandbox-env/verify/pause-resume.sh
+
+        python3 -m unittest discover -s scripts/fast-sandbox-env/tests -v'
