@@ -1,0 +1,36 @@
+diff --git a/kubernetes/internal/controller/pool_controller.go b/kubernetes/internal/controller/pool_controller.go
+index a7a3ce3fa..c2a433236 100644
+--- a/kubernetes/internal/controller/pool_controller.go
++++ b/kubernetes/internal/controller/pool_controller.go
+@@ -221,7 +221,7 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
+ 	batchSandboxes := make([]*sandboxv1alpha1.BatchSandbox, 0, len(batchSandboxList.Items))
+ 	for i := range batchSandboxList.Items {
+ 		batchSandbox := batchSandboxList.Items[i]
+-		if batchSandbox.Spec.Template != nil {
++		if !usesPoolAllocation(&batchSandbox) {
+ 			continue
+ 		}
+ 		batchSandboxes = append(batchSandboxes, &batchSandbox)
+@@ -230,6 +230,13 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
+ 	return r.reconcilePool(ctx, pool, batchSandboxes, pods, int32(len(podList.Items)))
+ }
+ 
++// Reapplying an auto-assignment manifest can restore its matching template.
++// The allocation finalizer still binds the sandbox to the Pool until handback.
++func usesPoolAllocation(sandbox *sandboxv1alpha1.BatchSandbox) bool {
++	return sandbox.Spec.PoolRef != "" && (sandbox.Spec.Template == nil ||
++		controllerutil.ContainsFinalizer(sandbox, finalizerPoolAllocation))
++}
++
+ func (r *PoolReconciler) forgetPoolScale(controllerKey string) {
+ 	r.scaleOwners.Delete(controllerKey)
+ 	poolScaleExpectations.DeleteExpectations(controllerKey)
+@@ -992,7 +999,7 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
+ // owned by the live sandbox in this pool and confirmed orphans left behind by
+ // an earlier sandbox of the same name.
+ func partitionRecyclePodsByOwnership(poolName string, sandbox *sandboxv1alpha1.BatchSandbox, podNames []string) (owned, orphans []string, err error) {
+-	if sandbox.Spec.PoolRef == "" || sandbox.Spec.Template != nil {
++	if !usesPoolAllocation(sandbox) {
+ 		return nil, podNames, nil
+ 	}
+ 	alloc, err := parseSandboxAllocation(sandbox)

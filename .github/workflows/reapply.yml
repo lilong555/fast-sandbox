@@ -2,7 +2,7 @@ name: Source pool and automatic selection with a reapplied matching template
 'on':
   push:
     branches:
-    - validation/reapply-3542-a
+    - validation/reapply-3542-b
 permissions:
   contents: read
 jobs:
@@ -48,6 +48,12 @@ jobs:
         test "$rc" != 0
         grep -F 'when the auto-assignment template is reapplied' "$out"
         grep -E 'Timed out|Expected|expected' "$out" |tail -6
+
+        rc=0
+        go test -count=1 -run '^TestMissingPoolClearsActiveSandboxAllocationAfterPodsDisappear$' ./internal/controller > "$RUNNER_TEMP/missing.log" 2>&1 || rc=$?
+        cat "$RUNNER_TEMP/missing.log" | tail -16
+        test "$rc" != 0
+        grep -F -- '--- FAIL: TestMissingPoolClearsActiveSandboxAllocationAfterPodsDisappear' "$RUNNER_TEMP/missing.log"
     - name: Verify the allocation and source on both edits
       run: |
         set -euo pipefail
@@ -60,6 +66,7 @@ jobs:
           go test -v -count=1 -run '^TestControllers$' ./internal/controller -ginkgo.no-color -ginkgo.focus='keeps the original allocation after a poolRef edit|should GC allocation when a pooled BatchSandbox detaches' >"$RUNNER_TEMP/focused-$trial.log" 2>&1 || { tail -55 "$RUNNER_TEMP/focused-$trial.log"; exit 1; }
           grep -E 'Ran [0-9]+ of|SUCCESS|[0-9] Passed|^ok' "$RUNNER_TEMP/focused-$trial.log"|tail -6
         done
+        go test -count=5 -run '^Test(MissingPool|CleanupTerminatingSandboxesForUnavailablePool|UnavailablePoolWaits)' ./internal/controller
     - name: Complete Kubernetes suite
       run: |
         make -C kubernetes test ENVTEST_K8S_VERSION=1.36.2
@@ -101,6 +108,9 @@ jobs:
         git apply --index "$RUNNER_TEMP/checks/reapply-change.diff"
         git diff --cached --check
         go build -C kubernetes -o "$RUNNER_TEMP/manager-guard" ./cmd/controller
+        git apply -R --index "$RUNNER_TEMP/checks/reapply-change.diff"
+        git apply --index "$RUNNER_TEMP/checks/live-only.diff"
+        go build -C kubernetes -o "$RUNNER_TEMP/manager-live-only" ./cmd/controller
     - name: Start a single-node cluster
       run: |-
         curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
@@ -113,7 +123,7 @@ jobs:
         pause=$(docker exec kind-control-plane crictl images | awk '$1 ~ /\/pause$/ && $2 != "<none>" && !seen {print $1 ":" $2;seen=1}')
         test -n "$pause"
         echo "PAUSE=$pause" >> "$GITHUB_ENV"
-    - name: Check live Pod UIDs, competing allocations and finalizer removal across restarts
+    - name: Inspect Pod UID retention, deletion, handback, source removal and reassignment
       env:
         SCENARIO: main
         POD_NAMESPACE: default

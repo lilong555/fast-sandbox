@@ -32,19 +32,20 @@ def spec(ref):
  return {"poolRef":"*","replicas":1,"template":tpl(ref)}
 def read():
  assert active.poll() is None
- s={"objects":{},"pods":{},"pools":{}}
+ s={"allPods":{},"objects":{},"pods":{},"pools":{}}
  for o in json.loads(k('get',B+','+P+',pods','-o','json'))['items']:
   name=o['metadata']['name']
   a=o['metadata'].get('annotations',{})
   st=o.get('status') or {}
   if o['kind']=='Pod':
+   s['allPods'][name]={'uid':o['metadata']['uid'],'deleting':bool(o['metadata'].get('deletionTimestamp')),'owners':[r['name'] for r in o['metadata'].get('ownerReferences',[])]}
    if any(c['type']=='Ready' and c['status']=='True' for c in st.get('conditions',[])) and not o['metadata'].get('deletionTimestamp'):
     s['pods'][name]=o['metadata']['uid']
   elif o['kind']=='Pool':
    s['pools'][name]=[st.get('available',0),st.get('allocated',0)]
   elif o['kind']=='BatchSandbox':
    alloc=json.loads(a.get('sandbox.opensandbox.io/alloc-status','{}'))
-   s['objects'][name]={"ref":o["spec"].get("poolRef"),"template":bool(o["spec"].get("template")),"pods":alloc.get("pods") or [],"source":alloc.get("poolRef"),"ready":st.get("ready",0),"allocated":st.get("allocated",0),"phase":st.get("phase"),"deleting":bool(o["metadata"].get("deletionTimestamp"))}
+   s['objects'][name]={"finalizers":o["metadata"].get("finalizers",[]),"ref":o["spec"].get("poolRef"),"template":bool(o["spec"].get("template")),"pods":alloc.get("pods") or [],"source":alloc.get("poolRef"),"ready":st.get("ready",0),"allocated":st.get("allocated",0),"phase":st.get("phase"),"deleting":bool(o["metadata"].get("deletionTimestamp"))}
  return s
 def until(check,timeout=45):
  deadline=time.monotonic()+timeout
@@ -94,7 +95,7 @@ def workload(version,size):
  sample("initial",before)
  t=time.monotonic()
  for i in range(2):emit("apply",message=submit("BatchSandbox","live-"+str(i),spec(image)))
- for offset in (2,10):
+ for offset in (2,9):
   time.sleep(max(0,t+offset-time.monotonic()))
   sample("edit",before,t)
  stop();start(version)
@@ -105,6 +106,7 @@ def workload(version,size):
  s=sample("next",before,t)
  if version in ("guard","candidate"):
   assert all(s['pods'].get(name)==uid for name,uid in before.items())
+  assert all(s['objects']['live-'+str(i)]['pods']==state['objects']['live-'+str(i)]['pods'] for i in range(3))
   assert allocated(s,'next')==(size>3)
   assert all(allocated(s,'live-'+str(x)) for x in range(3))
   assert len({p for o in s['objects'].values() for p in o['pods']})==min(4,size)
@@ -115,8 +117,43 @@ def workload(version,size):
  cleanup(size)
  if version in ("guard","candidate"):until(lambda s:not s['objects'])
  stop()
+def removal(version):
+ space(version+"-source")
+ start(version)
+ pool('src',3)
+ for i in range(3):submit('BatchSandbox','live-'+str(i),spec(image))
+ s=until(lambda s:all(allocated(s,'live-'+str(i)) for i in range(3)))
+ before=s['pods']
+ sample('first',before)
+ for i in range(3):submit('BatchSandbox','live-'+str(i),spec(image))
+ pool('replacement',4)
+ time.sleep(3)
+ s=sample('reapplied',before)
+ assert all(s['pods'].get(name)==uid for name,uid in before.items())
+ assert all(o['ref']=='*' and o['template'] and o['source']=='src' for o in s['objects'].values())
+ t=time.monotonic()
+ k('delete',P,'src','--wait=false')
+ for sec in (.25,2,5,12):
+  time.sleep(max(0,t+sec-time.monotonic()))
+  s=sample("source-deleted",before,t)
+  if all(allocated(s,x) and o['source']=='replacement' for x,o in s['objects'].items()):break
+ stop();start(version)
+ time.sleep(6)
+ s=sample('after-source-restart',before,t)
+ assert not (set(s['allPods']) & set(before))
+ if version=='guard':
+  assert len(s['objects'])==3 and len(set(p for o in s['objects'].values() for p in o['pods']))==3
+  assert all(allocated(s,x) and o['source']=='replacement' and o['ref']=='replacement' and not o['template'] for x,o in s['objects'].items())
+  assert s['pools']['replacement']==[1,3]
+ k('delete',B,'--all','--wait=false')
+ until(lambda x:not x['objects'] and x['pools'].get('replacement')==[4,0])
+ sample("source-clean",when=t)
+ k("delete",P,"--all","--wait=false")
+ stop()
 try:
- for v in ('submitted','candidate','pair','guard'):
+ for v in ('live-only','guard'):
+  removal(v)
+ for v in ('candidate','guard','pair'):
   for count in (3,5):
    workload(v,count)
 finally:
