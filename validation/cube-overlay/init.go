@@ -17,6 +17,8 @@ func stamp(buf []byte, token, epoch uint64) {
 	}
 }
 
+var workload string
+
 func main() {
 	runtime.GOMAXPROCS(1)
 	id := uint64(time.Now().UnixNano())
@@ -25,9 +27,20 @@ func main() {
 	const slots = 8
 	pattern := make([]byte, 2*slots*block)
 	stamp(pattern, id, 0)
+	var bulk []byte
+	size := map[string]int{"448": 448, "576": 576}[workload]
 	for tick := uint64(1); ; tick++ {
 		index := (slots + int((tick-1)%slots)) * block
 		stamp(pattern[index:index+block], id, tick)
+		if tick == 17 && size > 0 {
+			bulk = make([]byte, size*block)
+			for i := 0; i < size; i++ {
+				stamp(bulk[i*block:(i+1)*block], id, uint64(i+1))
+			}
+		}
+		if bulk != nil {
+			fmt.Printf("PAYLOAD %d %d %x END\n", size, tick, sha256.Sum256(bulk))
+		}
 		sum := sha256.Sum256(pattern)
 		fmt.Printf("WITNESS %016x %d %d %x END\n", id, os.Getpid(), tick, sum)
 		time.Sleep(175 * time.Millisecond)
