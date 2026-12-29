@@ -1,0 +1,32 @@
+[
+  {
+    "id": "ggml-org-dev/tiny-d1-Omni-2B-for-testing-GGUF",
+    "revision": "acd9cbd1ce967836c43a6a97420f597580c96e12",
+    "filename": "mmproj-tiny-d1-Omni-2B-for-testing-Q8_0.gguf",
+    "sha256": "e04194f09aa15443e733d16ef5c136a1a2f774bebe0df2319d9a52eba010602b"
+  },
+  {
+    "id": "ggml-org-dev/tiny-d1-Omni-2B-for-testing-GGUF",
+    "revision": "acd9cbd1ce967836c43a6a97420f597580c96e12",
+    "filename": "tiny-d1-Omni-2B-for-testing-Q4_0.gguf",
+    "sha256": "1854b488966e0b54555acfd69792779162eb45e14a44b37efa7d39af7872c6c2"
+  },
+  {
+    "id": "ggml-org-dev/tiny-clef-omni-for-testing-GGUF",
+    "revision": "fca46b37c8edbf9c2ac9fdec17c75af308f476c3",
+    "filename": "mmproj-tiny-clef-omni-for-testing-Q8_0.gguf",
+    "sha256": "a8ff553d92f591624486e03ee0284d0c1ff735e59061a4a755fd8ababb12ce64"
+  },
+  {
+    "id": "ggml-org-dev/tiny-clef-omni-for-testing-GGUF",
+    "revision": "fca46b37c8edbf9c2ac9fdec17c75af308f476c3",
+    "filename": "tiny-clef-omni-for-testing-Q4_0.gguf",
+    "sha256": "5f6baf5f334b325e1f8d0124d3ec123fa853da0acd92bf7794e672e007e0d06a"
+  },
+  {
+    "id": "ggml-org-dev/test-model-stories260K",
+    "revision": "0724641ef52d46f564590e6121ceaa22dc97e5d0",
+    "filename": "stories260K-f32.gguf",
+    "sha256": "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d"
+  }
+]
