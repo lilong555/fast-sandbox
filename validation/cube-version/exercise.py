@@ -178,6 +178,16 @@ def guest(i,tid):
         assert control==root,(control,root)
         if actual==reported:
             assert implicit==root
+        if reported!=actual and not any(r["reported"]!=r["actual"] for r in results):
+            start=time.monotonic()
+            for delay in (5,30):
+                time.sleep(max(0,delay-(time.monotonic()-start)))
+                current=sandbox.get_info(request_timeout=10).envd_version
+                default=test(None)
+                explicit=test("root")
+                assert explicit==control
+                emit("repeat",trial=i,template=tid,sandbox=sid,after_seconds=round(time.monotonic()-start,3),
+                     reported=current,implicit=default,explicit=explicit)
         results.append(row)
         return row
     finally:
@@ -197,8 +207,6 @@ try:
             if i==1 or row["reported"]!=row["actual"]:
                 guest(i,tid)
         assert not instances and not templates
-        if len({e["template"] for e in results if e["reported"]!=e["actual"]}) >= 3:
-            break
 finally:
     for sid in list(instances):
         try:

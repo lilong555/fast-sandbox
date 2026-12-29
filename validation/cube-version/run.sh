@@ -13,12 +13,14 @@ echo "Release $CUBE_RELEASE"
 (cd "$RUNNER_TEMP/guest" && sha256sum -c envd.sha256)
 chmod 0755 "$RUNNER_TEMP/guest/envd"
 test "$("$RUNNER_TEMP/guest/envd" --version)" = 0.5.7
-cat "$RUNNER_TEMP/guest/envd.sha256"
+echo '99503343433d0b33e0e69830250a85b45a72ff8f8d6f9f24ac2cff9ff27433fc  envd' | (cd "$RUNNER_TEMP/guest" && sha256sum -c -)
+sha256sum "$RUNNER_TEMP/guest/envd"
 uname -rm
 sudo sha256sum "$MASTER_CLI" "$CUBE_CLI"
 sudo "$MASTER_CLI" template create-from-image --help | grep -E 'enable-inject-envd|envd-path|cpu |memory '
 sudo "$CUBE_CLI" containerd-ctr containers list -q | wc -l
-export E2B_API_URL=http://127.0.0.1:3000 E2B_SANDBOX_URL=http://127.0.0.1:80 E2B_API_KEY=local-kvm-only
+export E2B_API_URL=http://127.0.0.1:3000 E2B_SANDBOX_URL=http://127.0.0.1:80 E2B_API_KEY="e2b_$(openssl rand -hex 20)"
+echo "::add-mask::$E2B_API_KEY"
 export NO_PROXY=127.0.0.1,localhost
 uv venv --python 3.12 "$RUNNER_TEMP/e2b"
 uv pip install --python "$RUNNER_TEMP/e2b/bin/python" 'e2b==2.29.5'
