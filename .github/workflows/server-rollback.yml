@@ -1,0 +1,44 @@
+name: Local CPU server slot rollback and KV preemption
+'on':
+  push:
+    branches: ['validation/slot-rollback-333ab2e2-a']
+permissions:
+  contents: read
+jobs:
+  recovery:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 48
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: validation/server-rollback
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 333ab2e26dcde7a169f85dade54aa1de3845265d
+          path: server
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build the server and verify the pinned tiny model
+        id: build
+        run: bash validation/server-rollback/test.sh prepare
+      - name: Run the completion, rollback, prompt sharing, KV and draft cases
+        run: bash validation/server-rollback/test.sh candidate
+      - name: Check the same injected exception on the unmodified rollback path
+        if: always() && steps.build.outcome == 'success' && !cancelled()
+        run: bash validation/server-rollback/test.sh control
+      - uses: actions/upload-artifact@v6
+        if: always() && !cancelled()
+        with:
+          name: cpu-server-results
+          path: |
+            ${{ runner.temp }}/results/*.xml
+            ${{ runner.temp }}/results/*.txt
+            ${{ runner.temp }}/results/*/*/server.log
+            ${{ runner.temp }}/results/summary.json
+          if-no-files-found: warn
+          retention-days: 5

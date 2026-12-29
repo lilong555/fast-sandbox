@@ -1,0 +1,23 @@
+{
+  "main": "333ab2e26dcde7a169f85dade54aa1de3845265d",
+  "pr": "b84beb183dc98e2ee37d56e058d9ecc4130c61a6",
+  "base": "6859813352d80dd668d97c4ba68fd52149cf6bce",
+  "mechanical": {
+    "tree": "83cecf3064b213c1fe78ffb32b4a8da908688c49",
+    "sha256": "62413220d0d5e1d6b6f30b805c8e2de29c5e0551036c2bf63f64f0daa1c60ec5"
+  },
+  "candidate": {
+    "tree": "944f577a7841c05442a5f429ff5672420d53a265",
+    "sha256": "0e972cad54e27a012048d9748cfc9e94511f5c8ccc51dc0bdf1c5756c5129584"
+  },
+  "baseline": {
+    "tree": "6dbe9d1aca9a60d11613cfbcf2564cec8f8b2f44",
+    "sha256": "ef0f5bd189cb50e0fe68ae54259a341e477754e822b1f384995eee8a7d3b570f"
+  },
+  "model": {
+    "id": "ggml-org-dev/test-model-stories260K",
+    "revision": "0724641ef52d46f564590e6121ceaa22dc97e5d0",
+    "filename": "stories260K-f32.gguf",
+    "sha256": "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d"
+  }
+}
