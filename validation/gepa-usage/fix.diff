@@ -1,0 +1,38 @@
+diff --git a/src/gepa/lm.py b/src/gepa/lm.py
+index e7224c5..e80b1d9 100644
+--- a/src/gepa/lm.py
++++ b/src/gepa/lm.py
+@@ -200,6 +200,9 @@ class LM:
+                 # litellm.batch_completion returns failed requests as exception objects; surface the real error.
+                 raise resp
+             self._check_truncation(resp.choices)
++
++        # A failed batch must not charge just the responses preceding the error.
++        for resp in responses:
+             choice = resp.choices[0]
+             results.append(
+                 LMOutput(
+diff --git a/tests/test_proposal_reflection_usage.py b/tests/test_proposal_reflection_usage.py
+index e744552..a7b3bb2 100644
+--- a/tests/test_proposal_reflection_usage.py
++++ b/tests/test_proposal_reflection_usage.py
+@@ -169,3 +169,19 @@ def test_plain_callable_has_unknown_usage():
+     assert usage["calls"] == 1
+     assert usage["cost_usd"] is None
+     assert usage["tokens_in"] is None
++
++
++@pytest.mark.parametrize("error_first", [False, True])
++def test_failed_batch_preserves_prior_totals_in_either_order(monkeypatch, provider, error_first):
++    monkeypatch.setattr("litellm.completion", lambda **kwargs: _response(0.01, 100, 20))
++    responses = [_response(0.03, 300, 60), ValueError("request failed")]
++    if error_first:
++        responses.reverse()
++    monkeypatch.setattr("litellm.batch_completion", lambda **kwargs: responses)
++    lm = LM("test/model")
++    lm("prior")
++
++    with pytest.raises(ValueError, match="request failed"):
++        lm.batch_complete([[], []])
++
++    assert (lm.total_cost, lm.total_tokens_in, lm.total_tokens_out) == (0.01, 100, 20)

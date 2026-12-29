@@ -1,0 +1,14 @@
+{
+  "head": "f596f4ac0ef39253a885dcff9da05b67bce0db74",
+  "base_at_submit": "cb7674c8b231270134b8e5ea8b9db1a62ed8d081",
+  "current": "787d151907eaed16c68385b7e00fefbb2b8cf937",
+  "current_merge": "8ce09b8bf5db9f1e56d10a12222b0defd6ce0e43",
+  "fix_merge": "ad5572a9ef6fa9b7fce06632e7854bc58b4ed9e5",
+  "fix_branch": "3a13df80f2b01d808630cb82d00ec80dd4824592",
+  "can_append": true,
+  "proposal_sha256": "5bfb2f0c2ab653f65fd80aaaacabed229b25a0f74e2283fab5d3b45d68701a55",
+  "fix_sha256": "11a56aba6e8b30fee766101ecc2bd53b7fdf9d7dc3696bd6e042d853359525a9",
+  "tests_sha256": "7a87356f6638370616b7caf46d5449567b896a7e5148e9255437445ede9d9e89",
+  "patched_sha256": "07cc7ee271ddd1fd005da6a15b0dbc3674903449124e198babf495a5046fdd8f",
+  "head-update_sha256": "2b6d14021ac5ef0cab657345ec189cc0805dabc8792abbdd60a3e9a32b5f8de8"
+}

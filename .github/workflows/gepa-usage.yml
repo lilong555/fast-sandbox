@@ -2,11 +2,11 @@ name: Validate reflection costs and per-job retries using local HTTP only
 'on':
   push:
     branches:
-    - validation/gepa-usage-787d1519-a
+    - validation/gepa-usage-787d1519-b
 permissions:
   contents: read
 jobs:
-  inspect:
+  combined:
     if: github.repository == 'lilong555/fast-sandbox'
     runs-on: ubuntu-24.04
     timeout-minutes: 24
@@ -29,6 +29,30 @@ jobs:
       with:
         enable-cache: false
         version: 0.11.1
-    - name: Compare per-proposal accounting using real loopback replies, run checks
-        and the offline suite
-      run: bash evidence/validation/gepa-usage/run.sh
+    - name: Compare per-proposal accounting using real loopback replies, run checks and the offline suite
+      run: bash evidence/validation/gepa-usage/run.sh combined
+  original_branch:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        path: evidence
+        sparse-checkout: validation/gepa-usage
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        repository: lilong555/gepa
+        ref: f596f4ac0ef39253a885dcff9da05b67bce0db74
+        path: project
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.11'
+    - uses: astral-sh/setup-uv@v7
+      with:
+        enable-cache: false
+        version: 0.11.1
+    - name: Compare per-proposal accounting using real loopback replies, run checks and the offline suite
+      run: bash evidence/validation/gepa-usage/run.sh branch

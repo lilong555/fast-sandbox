@@ -125,6 +125,10 @@ def run(label, server, order, fail, threshold):
         stopped=stopped,
         per_proposal=used,
     )
+    partial = label == "proposal" and fail and order[0] == "alpha"
+    assert lm.total_tokens_in == (4000 if partial else 3000)
+    assert lm.total_tokens_out == (400 if partial else 300)
+    assert stopped == partial
     print("ACCOUNT", json.dumps(record, sort_keys=True), flush=True)
     return threshold
 
