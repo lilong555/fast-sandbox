@@ -1,0 +1,14 @@
+{
+  "shim_base": "816c77f9bdc630f0a41a07d9144ec4058d27e597",
+  "timings": "fded56c2ac231109d44f9d18e478f1da2f80be44",
+  "router": "0bb3c0148062f6f17a50a075d854f350a778bc00",
+  "tree": "62cd557007f1e052dff223b34302bd428aea0ec7",
+  "shim": "1ddfa7d02a5f6cb0e02de254701cc04062936409",
+  "server": "48b0ead2a0d2648ba22c877383e95a00c0b3648a",
+  "fast_sandbox": "96e41031cb091d099ab6f15d4da5528835d065b0",
+  "environment_source": "91c7b25c344f1cf4f8f346437a393eb81854746c",
+  "envd": "0.8.0",
+  "sdk": "2.62.1",
+  "sdk_retries": 0,
+  "ttl_s": 120
+}

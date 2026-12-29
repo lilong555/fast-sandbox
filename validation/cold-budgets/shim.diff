@@ -1,0 +1,2725 @@
+diff --git a/components/e2b-shim/DEVELOPMENT.md b/components/e2b-shim/DEVELOPMENT.md
+index 731276b07..6db6d39e7 100644
+--- a/components/e2b-shim/DEVELOPMENT.md
++++ b/components/e2b-shim/DEVELOPMENT.md
+@@ -28,5 +28,5 @@ The scaffold uses only the standard library because it serves a single liveness
+ 
+ - Routing: `net/http.ServeMux` while it is enough; otherwise a maintained router such as `chi`, or `gin`, which `execd` already uses.
+ - Request validation for the pinned SDK models: `go-playground/validator` or an equivalent, not hand-written field checks.
+-- envd passthrough in `router`: `httputil.ReverseProxy`, as in `ingress`, so streaming responses and WebSocket upgrades keep working.
++- envd passthrough in `router`: `httputil.ReverseProxy`, as in `ingress`, so streaming responses keep working. envd has no WebSocket route, and the router does not forward upgrades.
+ - Error envelopes and middleware: existing packages where they fit, with tests against the error shapes of the pinned SDK.
+diff --git a/components/e2b-shim/README.md b/components/e2b-shim/README.md
+index ddab7bb50..0875ed160 100644
+--- a/components/e2b-shim/README.md
++++ b/components/e2b-shim/README.md
+@@ -21,6 +21,17 @@ The caller supplies the native client, envd initializer and admission controller
+ 
+ With envd `0.4.0` or later, the pinned SDK names no user unless the caller does. envd would then run commands and file operations as `root`, so every template needs an explicit `default_user`. This is a default, not a restriction: a client with the access token can still name another user, including `root`. The initializer does not check that the user exists in the guest image. If it does not, envd rejects requests that name no user. Sandboxes resumed from a pause need separate handling.
+ 
++[`pkg/router`](pkg/router) forwards E2B data-plane requests to envd and implements the adapter's admission controller. Neither subcommand uses it.
++
++- **Request checks.** The sandbox ID and port come from the host name `<port>-<sandbox-id>.<domain>`, from the `E2b-Sandbox-Id` and `E2b-Sandbox-Port` headers, or from both if they agree. Only port `49983` is allowed. `X-Access-Token` must match the token derived for that sandbox, and a request that fails this check causes no native request. Signed file URLs without the token are therefore rejected. `/init`, `/upgrade` and envd's freeze operations return `403`. All other envd methods pass, including those the shim has not tested.
++- **Forwarding.** The path, query, body and response are not changed. The router removes native routing headers sent by the client and `X-API-KEY`, then adds the headers of the native endpoint. It uses HTTP/1.1, ignores proxy environment variables and opens a connection for each request, so `net/http` never resends one. It does not forward connection upgrades.
++- **Admission.** A request is forwarded only while native state shows a `Running` sandbox that this adapter owns and that has not expired. A successful read is valid for two seconds from its start, or until the expiration that it reported if that is earlier. While requests are active, the router reads the state and route again halfway through this period, which is normally after one second (`GetSandbox` and `GetEndpoint`, about two native reads per second for each sandbox with active requests, and none while a sandbox is idle). It repeats a failed read at shorter and shorter intervals. Native changes take effect at the next read, for new requests as well: a deletion, a pause or a changed route then ends all active requests to that sandbox, and an earlier expiration observed by `GetSandbox` immediately caps the admission, endpoint lookup and retries even if `GetEndpoint` stalls or fails. If no further read succeeds before the period ends, active requests end too, even if a native read is still in progress. This also happens when native reads are slow: sequential reads that keep taking more than one second interrupt long requests. Per-sandbox polling and the two-second validity window are a Gate 1a implementation over the `/v1` API, not a long-term scale design. No request is replayed.
++- **Restart.** The adapter returns a token only after envd is initialized, so a verified token also admits sandboxes created before the router started. No admission records need to be restored.
++- **Close.** `Close` rejects new requests, interrupts active ones and waits up to five seconds for them to end. Access then stays closed in memory until a successful `Open`. Once active requests have ended, the router checks native state after `timeout_max_seconds` and drops the closed record only if the sandbox is absent (`404`) or `Terminated`; if a deletion failed or native renewal extended the lifetime beyond `timeout_max_seconds`, access stays denied and the router checks again later. At most eight of these checks run at once and the rest wait, so after a bulk deletion, records can be kept for longer while access stays denied. This state is lost on restart: if a native deletion failed and the router restarts, the token holder can reach the sandbox again until it is deleted or expires. `Close` covers only requests handled by the same `Handler` and is not shared across replicas. It does not stop commands that envd has already started.
++- **Errors.** A sandbox that is closed, expired, terminated or not found returns `502` with a message that the pinned SDK reports as not running. An unconfirmed state returns `503`.
++
++The router does not detect an envd restart in a running sandbox. envd then has no token until it is initialized again. The router still checks the token, but other network paths to envd are not protected.
++
+ Development commands and dependency guidelines: [DEVELOPMENT.md](DEVELOPMENT.md)
+ 
+ ## What the scaffold does
+@@ -152,7 +163,7 @@ Precedence, highest first: `--listen` flag, environment variable, configuration
+ 
+ ## Limitations
+ 
+-- The binary exposes no E2B routes. The handler and initializer tests use local fixtures and do not exercise the pinned SDK candidate `e2b==2.62.1`, envd `0.8.0`, or a Fast Sandbox backend.
++- The binary exposes no E2B routes. The handler, initializer and router tests use local fixtures and do not exercise the pinned SDK candidate `e2b==2.62.1`, envd `0.8.0`, or a Fast Sandbox backend.
+ - `/healthz` is liveness only.
+ - `timeout_max_seconds` is not checked against the native server.
+ - Template mappings are not checked against native templates.
+diff --git a/components/e2b-shim/pkg/adapter/adapter.go b/components/e2b-shim/pkg/adapter/adapter.go
+index 5128b721f..51e04bd1c 100644
+--- a/components/e2b-shim/pkg/adapter/adapter.go
++++ b/components/e2b-shim/pkg/adapter/adapter.go
+@@ -293,19 +293,27 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
+ 		return
+ 	}
+ 
++	stages := make([]slog.Attr, 0, 7)
++	record := func(name string, since time.Time) {
++		stages = append(stages, slog.Int64(name, max(h.clock().Sub(since).Milliseconds(), 0)))
++	}
++	timings := func() slog.Attr { return slog.GroupAttrs("stages_ms", stages...) }
++
+ 	// Strictly single native create attempt: never replay on ambiguous outcomes.
++	started := h.clock()
+ 	created, err := h.native.CreateTemplateSandbox(r.Context(), native.CreateTemplateSandboxRequest{
+ 		TemplateID:     validated.Template.NativeTemplateID,
+ 		TimeoutSeconds: validated.TimeoutSeconds,
+ 		Metadata:       validated.NativeMetadata,
+ 	})
++	record("allocate", started)
+ 	if native.IsDefiniteFailure(err) {
+ 		st, errMsg, errCode, noRetry := mapNativeDefiniteError(err, true)
+-		h.respondError(w, start, reqID, opCreate, "", st, errMsg, errCode, noRetry)
++		h.respondError(w, start, reqID, opCreate, "", st, errMsg, errCode, noRetry, timings())
+ 		return
+ 	}
+ 	if err != nil || created == nil || !isValidSandboxID(created.ID) {
+-		h.respondError(w, start, reqID, opCreate, "", http.StatusServiceUnavailable, "sandbox creation outcome is ambiguous", "create_outcome_ambiguous", true)
++		h.respondError(w, start, reqID, opCreate, "", http.StatusServiceUnavailable, "sandbox creation outcome is ambiguous", "create_outcome_ambiguous", true, timings())
+ 		return
+ 	}
+ 
+@@ -313,15 +321,17 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
+ 	if _, busy := h.inFlight.LoadOrStore(sandboxID, struct{}{}); busy {
+ 		// A conflicting native ID cannot safely be initialized or deleted.
+ 		h.respondError(w, start, reqID, opCreate, sandboxID, http.StatusServiceUnavailable,
+-			"sandbox creation outcome is ambiguous", "create_outcome_ambiguous", true)
++			"sandbox creation outcome is ambiguous", "create_outcome_ambiguous", true, timings())
+ 		return
+ 	}
+ 	defer h.inFlight.Delete(sandboxID)
+ 	a := allocation{id: sandboxID, revision: validated.Template.Revision}
+ 	failPostAlloc := func(errMsg, errCode string) {
++		started := h.clock()
+ 		revoked, deletion := h.cleanupOnCreateFailure(&a)
++		record("cleanup", started)
+ 		h.respondError(w, start, reqID, opCreate, sandboxID, http.StatusServiceUnavailable, errMsg, errCode, true,
+-			slog.Bool("admission_revoked", revoked), slog.String("native_delete", deletion))
++			slog.Bool("admission_revoked", revoked), slog.String("native_delete", deletion), timings())
+ 	}
+ 
+ 	// Native allocation has its own request timeout. Polling, endpoint lookup,
+@@ -332,12 +342,15 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
+ 		if errors.Is(err, errIdentityChanged) {
+ 			// An ID alone is no longer enough to target a compensating delete.
+ 			h.respondError(w, start, reqID, opCreate, sandboxID, http.StatusServiceUnavailable,
+-				"sandbox identity could not be confirmed", "sandbox_identity_unconfirmed", true)
++				"sandbox identity could not be confirmed", "sandbox_identity_unconfirmed", true, timings())
+ 			return
+ 		}
+ 		failPostAlloc("sandbox failed to reach Running readiness", "sandbox_readiness_failed")
+ 	}
+-	if err := h.waitForRunning(ctx, &a, created.Status.State); err != nil {
++	started = h.clock()
++	err = h.waitForRunning(ctx, &a, created.Status.State)
++	record("wait_running", started)
++	if err != nil {
+ 		failReadiness(err)
+ 		return
+ 	}
+@@ -346,11 +359,14 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
+ 		failPostAlloc("failed to derive sandbox access token", "initialization_failed")
+ 		return
+ 	}
++	started = h.clock()
+ 	ep, err := h.native.GetEndpoint(ctx, sandboxID, EnvdPort)
++	record("endpoint", started)
+ 	if err != nil || ep == nil || ep.URL == "" {
+ 		failPostAlloc("failed to resolve sandbox envd endpoint", "endpoint_resolution_failed")
+ 		return
+ 	}
++	started = h.clock()
+ 	initRes, err := h.initializer.Initialize(ctx, EnvdInitRequest{
+ 		SandboxID:           sandboxID,
+ 		AccessToken:         token,
+@@ -359,19 +375,25 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
+ 		Endpoint:            &native.Endpoint{URL: ep.URL, Headers: maps.Clone(ep.Headers)},
+ 		EnvVars:             maps.Clone(validated.EnvVars),
+ 	})
++	record("envd_init", started)
+ 	if err != nil || initRes == nil || initRes.EnvdVersion == "" || initRes.EnvdVersion != validated.Template.ExpectedEnvdVersion {
+ 		failPostAlloc("failed to initialize sandbox envd daemon", "envd_init_failed")
+ 		return
+ 	}
++	started = h.clock()
+ 	after, err := h.readAllocation(ctx, &a)
++	record("verify", started)
+ 	if err != nil || after.Status.State != native.StateRunning || !h.live(after) || ctx.Err() != nil {
+ 		failReadiness(err)
+ 		return
+ 	}
+-	if err := h.admission.Open(ctx, AdmissionRecord{
++	started = h.clock()
++	err = h.admission.Open(ctx, AdmissionRecord{
+ 		SandboxID: sandboxID, TemplateRevision: a.revision,
+ 		EnvdVersion: initRes.EnvdVersion, Initialized: true,
+-	}); err != nil || ctx.Err() != nil || !h.live(after) {
++	})
++	record("admission", started)
++	if err != nil || ctx.Err() != nil || !h.live(after) {
+ 		failPostAlloc("failed to open sandbox admission", "admission_open_failed")
+ 		return
+ 	}
+@@ -380,7 +402,7 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
+ 		TemplateID: validated.Template.TemplateID, SandboxID: sandboxID, ClientID: h.adapterID,
+ 		EnvdVersion: initRes.EnvdVersion, EnvdAccessToken: token, Domain: h.domain,
+ 	})
+-	h.logRequest(start, reqID, opCreate, "success", http.StatusCreated, sandboxID, "")
++	h.logRequest(start, reqID, opCreate, "success", http.StatusCreated, sandboxID, "", timings())
+ }
+ 
+ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request, start time.Time, reqID, sandboxID string) {
+diff --git a/components/e2b-shim/pkg/adapter/adapter_test.go b/components/e2b-shim/pkg/adapter/adapter_test.go
+index 3bdc67fc2..4388b9137 100644
+--- a/components/e2b-shim/pkg/adapter/adapter_test.go
++++ b/components/e2b-shim/pkg/adapter/adapter_test.go
+@@ -607,19 +607,36 @@ func TestCreateRejectionsBeforeAllocation(t *testing.T) {
+ 	}
+ }
+ 
++func (h *harness) checkStageTimings(t *testing.T, want map[string]int64) {
++	t.Helper()
++	var log struct {
++		Stages map[string]int64 `json:"stages_ms"`
++	}
++	if err := json.Unmarshal([]byte(h.logs.String()), &log); err != nil {
++		t.Fatal(err)
++	}
++	if !maps.Equal(log.Stages, want) {
++		t.Fatalf("stages_ms = %v, want %v", log.Stages, want)
++	}
++}
++
+ func TestCreateHappyPathReadinessPollingAndAdmissionOrdering(t *testing.T) {
++	now := time.Now()
+ 	var h *harness
+-	h = newHarness(t, harnessOpts{domain: "sandbox.example.internal", observe: func(read int, s *native.Sandbox) *native.Sandbox {
++	observe := func(read int, s *native.Sandbox) *native.Sandbox {
+ 		if read == 1 {
++			now = now.Add(21 * time.Millisecond)
+ 			if err := h.fakeNative.ScheduleTransitions(s.ID, []fakenative.TransitionStep{{State: native.StatePending}, {State: native.StateRunning}}); err != nil {
+ 				t.Error(err)
+ 			}
+ 		}
+ 		return s
+-	}})
++	}
++	h = newHarness(t, harnessOpts{domain: "sandbox.example.internal", clock: func() time.Time { return now }, observe: observe})
+ 	h.fakeNative.SetTemplate(fakenative.TemplateSpec{ID: "native-tpl-base", Ready: true, InitialState: native.StatePending})
+ 
+ 	h.init.fn = func(ctx context.Context, req adapter.EnvdInitRequest) (*adapter.EnvdInitResult, error) {
++		now = now.Add(7 * time.Millisecond)
+ 		if openNow, err := h.admission.IsOpen(ctx, req.SandboxID); err != nil || openNow {
+ 			t.Errorf("admission IsOpen during Initialize = (%v, %v), want (false, nil)", openNow, err)
+ 		}
+@@ -669,6 +686,10 @@ func TestCreateHappyPathReadinessPollingAndAdmissionOrdering(t *testing.T) {
+ 		t.Fatalf("unexpected persisted native metadata: %v", snap.Metadata)
+ 	}
+ 
++	h.checkStageTimings(t, map[string]int64{
++		"allocate": 0, "wait_running": 21, "endpoint": 0, "envd_init": 7, "verify": 0, "admission": 0,
++	})
++
+ 	hNoDomain := newHarness(t, harnessOpts{})
+ 	resp2, raw2 := hNoDomain.do(t, http.MethodPost, "/compat/e2b/v2/sandboxes", testAdapterAPIKey, `{"templateID":"tpl-base"}`)
+ 	if resp2.StatusCode != http.StatusCreated {
+@@ -773,6 +794,25 @@ func TestCreateFailuresZeroReplayAndPostAllocationCleanup(t *testing.T) {
+ 	}
+ }
+ 
++func TestCreateStageTimingsOnInitFailure(t *testing.T) {
++	now := time.Now()
++	h := newHarness(t, harnessOpts{clock: func() time.Time { return now }})
++	h.init.fn = func(context.Context, adapter.EnvdInitRequest) (*adapter.EnvdInitResult, error) {
++		now = now.Add(7 * time.Millisecond)
++		return nil, errors.New("init failed")
++	}
++	h.admission.onClose = func(context.Context, string) error {
++		now = now.Add(3 * time.Millisecond)
++		return nil
++	}
++
++	resp, raw := h.do(t, http.MethodPost, "/compat/e2b/v2/sandboxes", testAdapterAPIKey, `{"templateID":"tpl-base"}`)
++	assertAPIError(t, resp, raw, http.StatusServiceUnavailable, "envd_init_failed", true)
++	h.checkStageTimings(t, map[string]int64{
++		"allocate": 0, "wait_running": 0, "endpoint": 0, "envd_init": 7, "cleanup": 3,
++	})
++}
++
+ func TestCreateCleanupRechecksOwnership(t *testing.T) {
+ 	revision := "tpl-capped.rev-1"
+ 	changes := native.MetadataPatch{rules.MetaKeyManaged: nil, rules.MetaKeyRevision: &revision}
+@@ -1150,7 +1190,7 @@ func TestRedactionAndStructuredLogSafety(t *testing.T) {
+ 	allowedLogKeys := map[string]bool{
+ 		"time": true, "level": true, "msg": true, "operation": true, "outcome": true,
+ 		"status": true, "duration_ms": true, "request_id": true, "sandbox_id": true, "error_code": true,
+-		"admission_revoked": true, "native_delete": true,
++		"admission_revoked": true, "native_delete": true, "stages_ms": true,
+ 	}
+ 	for _, line := range strings.Split(strings.TrimSpace(h.logs.String()), "\n") {
+ 		if line == "" {
+diff --git a/components/e2b-shim/pkg/router/admission.go b/components/e2b-shim/pkg/router/admission.go
+new file mode 100644
+index 000000000..323d5ed22
+--- /dev/null
++++ b/components/e2b-shim/pkg/router/admission.go
+@@ -0,0 +1,407 @@
++// Copyright 2026 The OpenSandbox Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package router
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"log/slog"
++	"time"
++
++	"github.com/alibaba/opensandbox/e2b-shim/pkg/adapter"
++	"github.com/alibaba/opensandbox/e2b-shim/pkg/native"
++)
++
++const (
++	// staleness limits how long one native observation admits requests and keeps
++	// them running. It is a Gate 1a freshness/load trade-off over /v1 polling.
++	staleness = 2 * time.Second
++	// minReadInterval stops the rereads shortly before an observation expires.
++	minReadInterval = 25 * time.Millisecond
++	// closeTimeout limits how long Close waits for active requests to end.
++	closeTimeout = 5 * time.Second
++	// closeConfirmTimeout bounds the native read before dropping a closed entry.
++	closeConfirmTimeout = 5 * time.Second
++	// maxCloseConfirms limits concurrent confirmation reads. Later ones wait, so
++	// closing many sandboxes at once cannot flood the native API.
++	maxCloseConfirms = 8
++)
++
++// admission is one period of access to one sandbox. Each request and native read
++// belongs to the admission that started it. A change to another sandbox therefore
++// cannot affect it, and an outdated read cannot restore access.
++//
++// An admission ends once and keeps its map entry until its last request has
++// ended. Close keeps the entry until Open or confirmed native absence or
++// termination so that a failed delete or a renewed lifetime cannot reopen it.
++type admission struct {
++	ctx     context.Context // Canceled when the admission ends.
++	cancel  context.CancelFunc
++	ready   chan struct{} // Closed when route is first set.
++	drained chan struct{} // Closed when the admission has ended with no active request.
++
++	// Guarded by Handler.mu.
++	route     *route // Immutable after publication; replaced, never mutated.
++	active    int
++	denied    error       // Set while new requests must be rejected.
++	closed    bool        // Set by Close; kept until Open or native death evidence.
++	closeGen  uint64      // Incremented on each Close to fence in-flight confirmations.
++	forgetGen uint64      // Identifies the active forget timer callback.
++	forget    *time.Timer // Schedules native confirmation once closed and drained.
++}
++
++func (h *Handler) addLocked(id string) *admission {
++	a := &admission{ready: make(chan struct{}), drained: make(chan struct{})}
++	a.ctx, a.cancel = context.WithCancel(context.Background())
++	h.admissions[id] = a
++	return a
++}
++
++func (h *Handler) endLocked(id string, a *admission, reason error) {
++	if a.ctx.Err() != nil {
++		return
++	}
++	a.denied = reason
++	a.cancel()
++	h.settleLocked(id, a)
++}
++
++func (h *Handler) settleLocked(id string, a *admission) {
++	if a.active > 0 || a.ctx.Err() == nil {
++		return
++	}
++	close(a.drained)
++	if h.admissions[id] != a {
++		return
++	}
++	if !a.closed {
++		delete(h.admissions, id)
++	} else if a.forget == nil {
++		h.armForgetLocked(id, a)
++	}
++}
++
++// closeLocked denies access until the next successful Open. Once drained, the
++// entry is dropped only after a native read confirms absence or termination,
++// because native renewal can extend lifetime beyond timeout_max_seconds.
++func (h *Handler) closeLocked(id string, a *admission) {
++	a.closed = true
++	a.closeGen++
++	h.endLocked(id, a, errNotFound)
++	a.denied = errNotFound
++	// Once armed, the timer only triggers native confirmation and never drops a
++	// live sandbox; keeping its schedule prevents repeated Close calls from
++	// postponing reclamation indefinitely.
++	if a.active == 0 && a.forget == nil && h.admissions[id] == a {
++		h.armForgetLocked(id, a)
++	}
++}
++
++func (h *Handler) armForgetLocked(id string, a *admission) {
++	if a.forget != nil {
++		a.forget.Stop()
++	}
++	a.forgetGen++
++	gen := a.forgetGen
++	a.forget = time.AfterFunc(h.retention, func() { h.confirmClosed(id, a, gen) })
++}
++
++// confirmClosed drops a drained Close record only after native state confirms
++// that the sandbox is absent (404) or Terminated. Any live, transitional, or
++// ambiguous observation keeps the denial and rechecks later.
++func (h *Handler) confirmClosed(id string, a *admission, forgetGen uint64) {
++	h.confirms <- struct{}{}
++	defer func() { <-h.confirms }()
++
++	h.mu.Lock() // Check for an Open or Close only once the read can start.
++	if h.admissions[id] != a || a.forgetGen != forgetGen {
++		h.mu.Unlock()
++		return
++	}
++	if a.active > 0 {
++		a.forget = nil
++		a.forgetGen++
++		h.mu.Unlock()
++		return
++	}
++	closeGen := a.closeGen
++	h.mu.Unlock()
++
++	ctx, cancel := context.WithTimeout(context.Background(), closeConfirmTimeout)
++	sbx, err := h.native.GetSandbox(ctx, id)
++	cancel()
++	gone := native.IsNotFound(err) ||
++		(err == nil && sbx != nil && sbx.ID == id && sbx.Status.State == native.StateTerminated)
++
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if h.admissions[id] != a || a.forgetGen != forgetGen || a.active > 0 {
++		return
++	}
++	if gone && a.closeGen == closeGen {
++		delete(h.admissions, id)
++		return
++	}
++	h.armForgetLocked(id, a)
++}
++
++// acquire registers a request before any native read, so Close also covers
++// requests that are still waiting for one. The caller must release a.
++func (h *Handler) acquire(ctx context.Context, id string) (*admission, *route, error) {
++	h.mu.Lock()
++	a := h.admissions[id]
++	if a == nil {
++		// The adapter returns a token only after envd is initialized, so a verified
++		// token also admits sandboxes created before this process started.
++		a = h.addLocked(id)
++		go h.watch(id, a, nil)
++	}
++	if a.denied != nil {
++		defer h.mu.Unlock()
++		return nil, nil, a.denied
++	}
++	a.active++
++	h.mu.Unlock()
++
++	select {
++	case <-a.ready:
++	case <-a.ctx.Done():
++	case <-ctx.Done():
++	}
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	err := a.denied
++	if err == nil {
++		now := time.Now()
++		switch {
++		case a.route == nil:
++			err = errUnavailable
++		case !now.Before(a.route.deadline):
++			err = errNotFound
++		case !now.Before(a.route.expires):
++			err = errUnavailable
++		}
++	}
++	if err != nil {
++		h.releaseLocked(id, a)
++		return nil, nil, err
++	}
++	return a, a.route, nil
++}
++
++func (h *Handler) release(id string, a *admission) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	h.releaseLocked(id, a)
++}
++
++func (h *Handler) releaseLocked(id string, a *admission) {
++	a.active--
++	h.settleLocked(id, a)
++}
++
++// watch rereads native state while a has active requests. One watch serves all
++// requests to a sandbox. It ends a when the sandbox is no longer running, its
++// route changes, or no read succeeds before the last observation expires.
++func (h *Handler) watch(id string, a *admission, current *route) {
++	wait, limit := time.Duration(0), time.Now().Add(staleness)
++	if current != nil {
++		wait, limit = time.Until(current.reread), current.expires
++	}
++	for {
++		select {
++		case <-a.ctx.Done():
++			return
++		case <-time.After(wait):
++		}
++		if current != nil && h.endIdle(id, a) {
++			return
++		}
++		next, err := h.observe(a.ctx, id, a, limit)
++
++		var ended error
++		var active int
++		revoke := func(reason error) {
++			if a.ctx.Err() == nil {
++				ended, active = reason, a.active
++				h.endLocked(id, a, reason)
++			}
++		}
++
++		h.mu.Lock()
++		if a.ctx.Err() == nil && a.route != nil {
++			current = a.route
++		}
++		switch now := time.Now(); {
++		case a.ctx.Err() != nil:
++		case err == nil && current != nil && !now.Before(current.expires):
++			// The read finished too late. It must not outrun the expiry timer.
++			revoke(current.expiryReason())
++		case err == nil && current != nil && !next.same(current):
++			revoke(errRouteChanged)
++		case err == nil:
++			if current == nil {
++				close(a.ready)
++			}
++			current = next
++			h.publishLocked(id, a, next)
++			wait, limit = next.reread.Sub(now), next.expires
++		case current != nil && !now.Before(current.deadline):
++			revoke(errNotFound)
++		case current != nil && err == errUnavailable && now.Before(current.expires):
++			wait, limit = nextRead(now, current.expires).Sub(now), current.expires
++		default:
++			revoke(err)
++		}
++		stop := a.ctx.Err() != nil
++		h.mu.Unlock()
++		if ended != nil {
++			h.logEnded(id, ended, active)
++		}
++		if stop {
++			return
++		}
++	}
++}
++
++// publishLocked makes next the current observation of a and ends a when next
++// expires, unless a newer observation has replaced it by then. This does not
++// depend on a native read in progress, which can ignore its context.
++func (h *Handler) publishLocked(id string, a *admission, next *route) {
++	a.route = next
++	time.AfterFunc(time.Until(next.expires), func() { h.expire(id, a, next) })
++}
++
++func (h *Handler) expire(id string, a *admission, observed *route) {
++	h.mu.Lock()
++	if a.ctx.Err() != nil || a.route != observed {
++		h.mu.Unlock()
++		return
++	}
++	reason, active := observed.expiryReason(), a.active
++	h.endLocked(id, a, reason)
++	h.mu.Unlock()
++	h.logEnded(id, reason, active)
++}
++
++func (h *Handler) logEnded(id string, reason error, active int) {
++	h.logger.Info("sandbox admission ended", slog.String("sandbox_id", id),
++		slog.String("reason", reason.Error()), slog.Int("active_requests", active))
++}
++
++// nextRead returns when to read native state again after a read at from: halfway
++// to expires, so that the read has time to finish and a failed one can be
++// repeated. It returns expires, when access ends, if too little time is left.
++func nextRead(from, expires time.Time) time.Time {
++	if half := expires.Sub(from) / 2; half >= minReadInterval {
++		return from.Add(half)
++	}
++	return expires
++}
++
++func (h *Handler) endIdle(id string, a *admission) bool {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if a.active == 0 {
++		h.endLocked(id, a, errUnavailable)
++	}
++	return a.ctx.Err() != nil
++}
++
++func (h *Handler) capExpiration(id string, a *admission, expiresAt time.Time) {
++	if a == nil {
++		return
++	}
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if a.ctx.Err() != nil || a.route == nil || !expiresAt.Before(a.route.deadline) {
++		return
++	}
++	capped := *a.route
++	capped.deadline = expiresAt
++	if expiresAt.Before(capped.expires) {
++		capped.expires = expiresAt
++	}
++	h.publishLocked(id, a, &capped)
++}
++
++// Open confirms with a new native read that an initialized sandbox is routable
++// and lifts an earlier Close. A failed Open leaves access denied. Open fails while
++// requests to the sandbox are active.
++func (h *Handler) Open(ctx context.Context, rec adapter.AdmissionRecord) error {
++	template, err := h.catalog.ResolveByRevision(rec.TemplateRevision)
++	if err != nil || rec.SandboxID == "" || !rec.Initialized || rec.EnvdVersion != template.ExpectedEnvdVersion {
++		return errors.New("router: invalid admission record")
++	}
++	id := rec.SandboxID
++	h.mu.Lock()
++	if old := h.admissions[id]; old != nil {
++		if old.active > 0 {
++			h.mu.Unlock()
++			return errors.New("router: sandbox has active requests")
++		}
++		if old.forget != nil {
++			old.forget.Stop()
++			old.forget = nil
++			old.forgetGen++
++		}
++		h.endLocked(id, old, errUnavailable)
++	}
++	a := h.addLocked(id)
++	a.denied = errNotReady
++	h.mu.Unlock()
++
++	next, err := h.observe(ctx, id, nil, time.Now().Add(staleness))
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if a.ctx.Err() != nil {
++		return errors.New("router: admission changed during open")
++	}
++	if err == nil && next.revision != rec.TemplateRevision {
++		err = errors.New("template revision does not match")
++	}
++	if err != nil {
++		h.closeLocked(id, a)
++		return fmt.Errorf("router: open: %w", err)
++	}
++	a.denied = nil
++	h.publishLocked(id, a, next)
++	close(a.ready)
++	go h.watch(id, a, next)
++	return nil
++}
++
++// Close denies new requests and interrupts active ones, then waits until none is
++// left. After an error access stays denied and Close can be called again. Commands
++// that envd already started can still be running.
++func (h *Handler) Close(ctx context.Context, sandboxID string) error {
++	h.mu.Lock()
++	a := h.admissions[sandboxID]
++	if a == nil {
++		a = h.addLocked(sandboxID)
++	}
++	h.closeLocked(sandboxID, a)
++	h.mu.Unlock()
++
++	ctx, cancel := context.WithTimeout(ctx, closeTimeout)
++	defer cancel()
++	select {
++	case <-a.drained:
++		return nil
++	case <-ctx.Done():
++		return fmt.Errorf("router: sandbox has active requests: %w", ctx.Err())
++	}
++}
+diff --git a/components/e2b-shim/pkg/router/admission_test.go b/components/e2b-shim/pkg/router/admission_test.go
+new file mode 100644
+index 000000000..dcf9ad8c1
+--- /dev/null
++++ b/components/e2b-shim/pkg/router/admission_test.go
+@@ -0,0 +1,1009 @@
++// Copyright 2026 The OpenSandbox Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package router
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"fmt"
++	"log/slog"
++	"maps"
++	"net/http"
++	"strings"
++	"sync"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/alibaba/opensandbox/e2b-shim/pkg/adapter"
++	"github.com/alibaba/opensandbox/e2b-shim/pkg/native"
++	"github.com/alibaba/opensandbox/e2b-shim/pkg/rules"
++)
++
++// streamTransport answers GET /stream with a body that stays open until its
++// request is canceled, plus linger. Other requests get 204.
++type streamTransport struct{ linger time.Duration }
++
++func (s streamTransport) RoundTrip(r *http.Request) (*http.Response, error) {
++	resp := &http.Response{StatusCode: http.StatusNoContent, Header: http.Header{}, Body: http.NoBody, Request: r}
++	if r.URL.Path == "/stream" {
++		resp.StatusCode, resp.Body = http.StatusOK, &streamBody{ctx: r.Context(), linger: s.linger}
++	}
++	return resp, nil
++}
++
++type streamBody struct {
++	ctx    context.Context
++	linger time.Duration
++}
++
++func (b *streamBody) Read([]byte) (int, error) {
++	<-b.ctx.Done()
++	time.Sleep(b.linger)
++	return 0, b.ctx.Err()
++}
++func (b *streamBody) Close() error { return nil }
++
++// startStream returns a channel that receives how long the stream stayed open.
++func startStream(t *testing.T, h *Handler, id string) <-chan time.Duration {
++	t.Helper()
++	r, started, done := newRequest(t, h, http.MethodGet, "/stream", id, nil), time.Now(), make(chan time.Duration, 1)
++	go func() {
++		serve(h, r)
++		done <- time.Since(started)
++	}()
++	synctest.Wait()
++	return done
++}
++
++func requireOpen(t *testing.T, stream <-chan time.Duration) {
++	t.Helper()
++	synctest.Wait()
++	select {
++	case d := <-stream:
++		t.Fatalf("stream ended after %v", d)
++	default:
++	}
++}
++
++func status(t *testing.T, h *Handler, id string) int {
++	t.Helper()
++	return serve(h, newRequest(t, h, http.MethodGet, "/files", id, nil)).Code
++}
++
++func bubble(t *testing.T, run func(t *testing.T, h *Handler, b *fakeBackend)) {
++	t.Helper()
++	synctest.Test(t, func(t *testing.T) {
++		h, b := newFixture(t, "http://envd.test")
++		h.transport = streamTransport{}
++		run(t, h, b)
++		time.Sleep(staleness) // Idle watches must end, or synctest reports a deadlock.
++	})
++}
++
++func hasAdmission(h *Handler, id string) bool {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	return h.admissions[id] != nil
++}
++
++type logBuffer struct {
++	mu  sync.Mutex
++	buf bytes.Buffer
++}
++
++func (b *logBuffer) Write(p []byte) (int, error) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.buf.Write(p)
++}
++
++func (b *logBuffer) String() string {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.buf.String()
++}
++
++func (b *logBuffer) Len() int {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.buf.Len()
++}
++
++func TestActiveStreamFollowsNativeState(t *testing.T) {
++	update := func(change func(*native.Sandbox)) func(*fakeBackend) {
++		return func(b *fakeBackend) {
++			sbx := b.sandboxes[sandboxID]
++			change(&sbx)
++			b.sandboxes[sandboxID] = sbx
++		}
++	}
++	state := func(s native.State) func(*fakeBackend) {
++		return update(func(sbx *native.Sandbox) { sbx.Status.State = s })
++	}
++	for _, tt := range []struct {
++		name   string
++		change func(*fakeBackend)
++		want   time.Duration // Zero means that the stream continues.
++		status int           // Of a later request.
++		reason *denial
++	}{
++		{"deleted", func(b *fakeBackend) { delete(b.sandboxes, sandboxID) }, staleness / 2, 502, errNotFound},
++		{"terminated", state(native.StateTerminated), staleness / 2, 502, errNotFound},
++		{"stopping after expiration", update(func(s *native.Sandbox) {
++			s.Status.State = native.StateStopping
++			s.ExpiresAt = new(time.Now().Add(-time.Second))
++		}), staleness / 2, 502, errNotFound},
++		{"paused", state(native.StatePaused), staleness / 2, 503, errNotReady},
++		{"route changed", func(b *fakeBackend) { b.endpoints[sandboxID] = native.Endpoint{URL: "http://moved.test"} }, staleness / 2, 204, errRouteChanged},
++		{"route header changed", func(b *fakeBackend) { b.endpoints[sandboxID].Headers["OpenSandbox-Ingress-To"] = "moved" }, staleness / 2, 204, errRouteChanged},
++		{"revision changed", update(func(s *native.Sandbox) {
++			s.Metadata = maps.Clone(s.Metadata)
++			s.Metadata[rules.MetaKeyRevision] = "other.rev-1"
++		}), staleness / 2, 204, errRouteChanged},
++		{"replaced", update(func(s *native.Sandbox) { s.CreatedAt = s.CreatedAt.Add(time.Second) }), staleness / 2, 204, errRouteChanged},
++		{"backend failure", func(b *fakeBackend) { b.err = errors.New("unavailable") }, staleness, 503, errUnavailable},
++		{"backend hangs", func(b *fakeBackend) { b.hook = func(ctx context.Context, _ string) { <-ctx.Done() } }, staleness, 503, errUnavailable},
++		{"short backend failure", func(b *fakeBackend) {
++			b.err = errors.New("unavailable")
++			time.AfterFunc(staleness/2+time.Millisecond, func() { b.set(func(b *fakeBackend) { b.err = nil }) })
++		}, 0, 204, nil},
++		{"expiration moved before the next read", update(func(s *native.Sandbox) { s.ExpiresAt = new(time.Now().Add(staleness / 4)) }), staleness / 2, 502, errNotFound},
++		{"expired", update(func(s *native.Sandbox) { s.ExpiresAt = new(time.Now().Add(5 * staleness / 4)) }), 5 * staleness / 4, 502, errNotFound},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++				var logs logBuffer
++				h.logger = slog.New(slog.NewTextHandler(&logs, nil))
++				stream := startStream(t, h, sandboxID)
++				b.set(tt.change)
++				time.Sleep(10 * staleness)
++				synctest.Wait()
++				if tt.want == 0 {
++					requireOpen(t, stream)
++				} else if got := <-stream; got != tt.want {
++					t.Errorf("stream ended after %v, want %v", got, tt.want)
++				}
++				if tt.reason != nil && !strings.Contains(logs.String(), tt.reason.message) || tt.reason == nil && logs.Len() != 0 {
++					t.Errorf("logs = %s", logs.String())
++				}
++				if got := status(t, h, sandboxID); got != tt.status {
++					t.Errorf("new request = %d, want %d", got, tt.status)
++				}
++				if err := h.Close(t.Context(), sandboxID); err != nil {
++					t.Error(err)
++				}
++			})
++		})
++	}
++}
++
++func TestSlowReadAndNearExpiration(t *testing.T) {
++	for _, tt := range []struct {
++		name  string
++		open  bool          // Admit through Open instead of the first request.
++		read  time.Duration // Duration of the first native read.
++		left  time.Duration // Remaining sandbox lifetime. Zero keeps the default.
++		fails bool          // Later reads fail.
++		want  time.Duration // End of the stream after the first read started. Zero means that it continues.
++	}{
++		{"request, slow read", false, staleness/2 + 100*time.Millisecond, 0, false, 0},
++		{"request, very slow read", false, staleness - time.Millisecond, 0, false, 0},
++		{"request, slow read, then failures", false, 3 * staleness / 4, 0, true, staleness},
++		{"request, near expiration", false, 0, staleness / 8, false, staleness / 8},
++		{"open, slow read", true, 3 * staleness / 4, 0, false, 0},
++		{"open, then failures", true, 3 * staleness / 8, 0, true, staleness},
++		{"open, near expiration", true, 0, staleness / 8, false, staleness / 8},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++				var first sync.Once
++				started := time.Now()
++				b.set(func(b *fakeBackend) {
++					if sbx := b.sandboxes[sandboxID]; tt.left > 0 {
++						sbx.ExpiresAt = new(started.Add(tt.left))
++						b.sandboxes[sandboxID] = sbx
++					}
++					b.hook = func(context.Context, string) {
++						first.Do(func() {
++							time.Sleep(tt.read)
++							if tt.fails {
++								b.set(func(b *fakeBackend) { b.err = errors.New("unavailable") })
++							}
++						})
++					}
++				})
++				if tt.open {
++					if err := h.Open(t.Context(), record(sandboxID)); err != nil {
++						t.Fatal(err)
++					}
++				}
++				offset := time.Since(started)
++				stream := startStream(t, h, sandboxID)
++				time.Sleep(10 * staleness)
++				if tt.want == 0 {
++					requireOpen(t, stream)
++				} else if got := offset + <-stream; got != tt.want {
++					t.Errorf("stream ended after %v, want %v", got, tt.want)
++				}
++				if err := h.Close(t.Context(), sandboxID); err != nil {
++					t.Error(err)
++				}
++			})
++		})
++	}
++}
++
++// The last read before access ends must still have time to succeed, and the
++// router must not flood the native API while it waits for that.
++func TestRereadsUntilAccessEnds(t *testing.T) {
++	expireIn := func(b *fakeBackend, d time.Duration) {
++		sbx := b.sandboxes[sandboxID]
++		sbx.ExpiresAt = new(time.Now().Add(d))
++		b.sandboxes[sandboxID] = sbx
++	}
++	const left = staleness / 8
++	for _, tt := range []struct {
++		name   string
++		left   time.Duration // Remaining sandbox lifetime. Zero keeps the default.
++		fails  bool          // Reads after the first one fail.
++		after  time.Duration // When change happens.
++		change func(*fakeBackend)
++		want   time.Duration // Zero means that the stream continues.
++		reads  int           // Native reads until the stream ends.
++	}{
++		{"recovery after a retry", 0, true, 3*staleness/4 + time.Millisecond, func(b *fakeBackend) { b.err = nil }, 0, 0},
++		{"late recovery", 0, true, staleness - 50*time.Millisecond, func(b *fakeBackend) { b.err = nil }, 0, 0},
++		{"no recovery", 0, true, 0, nil, staleness, 7},
++		{"renewed", left, false, left / 4, func(b *fakeBackend) { expireIn(b, time.Hour) }, 0, 0},
++		{"renewed late", left, false, left - 50*time.Millisecond, func(b *fakeBackend) { expireIn(b, time.Hour) }, 0, 0},
++		{"not renewed", left, false, 0, nil, left, 4},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++				if tt.left > 0 {
++					b.set(func(b *fakeBackend) { expireIn(b, tt.left) })
++				}
++				stream := startStream(t, h, sandboxID)
++				if tt.fails {
++					b.set(func(b *fakeBackend) { b.err = errors.New("unavailable") })
++				}
++				if tt.change != nil {
++					time.AfterFunc(tt.after, func() { b.set(tt.change) })
++				}
++				time.Sleep(10 * staleness)
++				if tt.want == 0 {
++					requireOpen(t, stream)
++				} else if got := <-stream; got != tt.want || b.readCount() != tt.reads {
++					t.Errorf("stream ended after %v and %d reads, want %v and %d", got, b.readCount(), tt.want, tt.reads)
++				}
++				if err := h.Close(t.Context(), sandboxID); err != nil {
++					t.Error(err)
++				}
++			})
++		})
++	}
++}
++
++func TestSandboxExpiresDuringRead(t *testing.T) {
++	bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++		b.set(func(b *fakeBackend) {
++			for id, sbx := range b.sandboxes {
++				sbx.ExpiresAt = new(time.Now().Add(staleness / 4))
++				b.sandboxes[id] = sbx
++			}
++			b.hook = func(context.Context, string) { time.Sleep(staleness / 2) }
++		})
++		requested := make(chan int, 1)
++		go func() { requested <- status(t, h, "sbx-2") }()
++		if err := h.Open(t.Context(), record(sandboxID)); err == nil {
++			t.Error("Open succeeded after the sandbox expired")
++		}
++		if got := <-requested; got != 502 {
++			t.Errorf("status = %d", got)
++		}
++	})
++}
++
++func TestOneWatchServesAllRequestsAndStopsWhenIdle(t *testing.T) {
++	bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++		release := make(chan struct{})
++		b.hook = func(context.Context, string) { <-release }
++		var streams []<-chan time.Duration
++		for range 5 {
++			streams = append(streams, startStream(t, h, sandboxID))
++		}
++		if n := b.readCount(); n != 1 {
++			t.Fatalf("first requests caused %d native reads", n)
++		}
++		close(release)
++		time.Sleep(10*staleness + time.Millisecond)
++		if n := b.readCount(); n != 21 {
++			t.Fatalf("5 streams caused %d native reads in %v", n, 10*staleness)
++		}
++		if err := h.Close(t.Context(), sandboxID); err != nil {
++			t.Fatal(err)
++		}
++		for _, stream := range streams {
++			<-stream
++		}
++
++		b.set(func(b *fakeBackend) { b.reads = 0 })
++		if got := status(t, h, "sbx-2"); got != 204 {
++			t.Fatalf("status = %d", got)
++		}
++		time.Sleep(10 * staleness)
++		if n := b.readCount(); n != 1 || hasAdmission(h, "sbx-2") {
++			t.Fatalf("idle sandbox caused %d native reads", n)
++		}
++	})
++}
++
++func TestCloseDeniesAccessUntilOpen(t *testing.T) {
++	bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++		if h.retention != time.Hour {
++			t.Fatalf("retention = %v, want timeout_max_seconds", h.retention)
++		}
++		h.retention = 10 * staleness
++		// No Open: the sandbox was admitted by an earlier process.
++		if got := status(t, h, sandboxID); got != 204 {
++			t.Fatalf("status before Close = %d", got)
++		}
++		stream := startStream(t, h, sandboxID)
++		other := startStream(t, h, "sbx-2")
++		if err := h.Open(t.Context(), record(sandboxID)); err == nil {
++			t.Fatal("Open succeeded with an active request")
++		}
++		requireOpen(t, stream)
++		for range 2 {
++			if err := h.Close(t.Context(), sandboxID); err != nil {
++				t.Fatal(err)
++			}
++		}
++		if got := <-stream; got != 0 {
++			t.Errorf("stream ended after %v", got)
++		}
++		requireOpen(t, other)
++
++		// The native sandbox still runs, for example because its deletion failed.
++		time.Sleep(h.retention - time.Second)
++		if got := status(t, h, sandboxID); got != 502 {
++			t.Fatalf("status after Close = %d", got)
++		}
++		if err := h.Open(t.Context(), record(sandboxID)); err != nil {
++			t.Fatal(err)
++		}
++		if got := status(t, h, sandboxID); got != 204 {
++			t.Fatalf("status after Open = %d", got)
++		}
++		if err := h.Close(t.Context(), "sbx-2"); err != nil {
++			t.Fatal(err)
++		}
++		time.Sleep(h.retention + time.Second)
++		// Native still reports sbx-2 running, so its Close denial must stay.
++		if hasAdmission(h, sandboxID) || !hasAdmission(h, "sbx-2") {
++			t.Fatal("reopened idle admission was kept or closed live admission was dropped")
++		}
++		if got := status(t, h, "sbx-2"); got != 502 {
++			t.Fatalf("status after retention while running = %d", got)
++		}
++		b.set(func(b *fakeBackend) { delete(b.sandboxes, "sbx-2") })
++		time.Sleep(h.retention + time.Second)
++		if hasAdmission(h, "sbx-2") {
++			t.Fatal("confirmed deleted admission was kept")
++		}
++	})
++}
++
++func TestCloseWaitsForActiveRequests(t *testing.T) {
++	bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++		// The native pause ends the admission after 1 s and the request after 8 s.
++		h.transport = streamTransport{linger: 7 * time.Second}
++		stream, started := startStream(t, h, sandboxID), time.Now()
++		b.set(func(b *fakeBackend) {
++			sbx := b.sandboxes[sandboxID]
++			sbx.Status.State = native.StatePaused
++			b.sandboxes[sandboxID] = sbx
++		})
++		time.Sleep(staleness)
++		if got := status(t, h, sandboxID); got != 503 {
++			t.Fatalf("status after pause = %d", got)
++		}
++		if err := h.Close(t.Context(), sandboxID); !errors.Is(err, context.DeadlineExceeded) || time.Since(started) != staleness+closeTimeout {
++			t.Fatalf("Close = %v after %v", err, time.Since(started))
++		}
++		if got := status(t, h, sandboxID); got != 502 {
++			t.Fatalf("status after Close = %d", got)
++		}
++		if err := h.Open(t.Context(), record(sandboxID)); err == nil {
++			t.Fatal("Open succeeded before the request ended")
++		}
++		if err := h.Close(t.Context(), sandboxID); err != nil || time.Since(started) != 8*time.Second {
++			t.Fatalf("second Close = %v after %v", err, time.Since(started))
++		}
++		<-stream
++	})
++}
++
++func TestOpenRequiresAMatchingInitializedSandbox(t *testing.T) {
++	for name, change := range map[string]func(*adapter.AdmissionRecord){
++		"not initialized":  func(r *adapter.AdmissionRecord) { r.Initialized = false },
++		"no sandbox":       func(r *adapter.AdmissionRecord) { r.SandboxID = "" },
++		"unknown revision": func(r *adapter.AdmissionRecord) { r.TemplateRevision = "base.rev-2" },
++		"wrong version":    func(r *adapter.AdmissionRecord) { r.EnvdVersion = "0.7.9" },
++		"other revision":   func(r *adapter.AdmissionRecord) { r.TemplateRevision = "other.rev-1" },
++	} {
++		t.Run(name, func(t *testing.T) {
++			bubble(t, func(t *testing.T, h *Handler, _ *fakeBackend) {
++				rec := record(sandboxID)
++				change(&rec)
++				if err := h.Open(t.Context(), rec); err == nil {
++					t.Fatal("Open succeeded")
++				}
++			})
++		})
++	}
++}
++
++// holdReads delays the native replies for sandboxID until the returned channels
++// are closed, in order.
++func holdReads(t *testing.T, b *fakeBackend, n int) []chan struct{} {
++	gates := make([]chan struct{}, n)
++	for i := range gates {
++		gates[i] = make(chan struct{})
++		t.Cleanup(func() {
++			select {
++			case <-gates[i]:
++			default:
++				close(gates[i])
++			}
++		})
++	}
++	next := 0
++	b.set(func(b *fakeBackend) {
++		b.hook = func(_ context.Context, id string) {
++			b.mu.Lock()
++			i := next
++			if id == sandboxID {
++				next++
++			}
++			b.mu.Unlock()
++			if id == sandboxID && i < n {
++				<-gates[i]
++			}
++		}
++	})
++	return gates
++}
++
++// A change to one sandbox must not cancel a native read for another. See #3661.
++func TestOtherSandboxDoesNotInterruptPendingRead(t *testing.T) {
++	others := map[string]func(t *testing.T, h *Handler, b *fakeBackend){
++		"open": func(t *testing.T, h *Handler, _ *fakeBackend) {
++			if err := h.Open(t.Context(), record("sbx-2")); err != nil {
++				t.Error(err)
++			}
++		},
++		"close": func(t *testing.T, h *Handler, _ *fakeBackend) {
++			if err := h.Close(t.Context(), "sbx-2"); err != nil {
++				t.Error(err)
++			}
++		},
++		"native deletion": func(t *testing.T, h *Handler, b *fakeBackend) {
++			b.set(func(b *fakeBackend) { delete(b.sandboxes, "sbx-2") })
++			if got := status(t, h, "sbx-2"); got != 502 {
++				t.Errorf("status = %d", got)
++			}
++		},
++	}
++	pending := map[string]func(t *testing.T, h *Handler) bool{
++		"open":    func(t *testing.T, h *Handler) bool { return h.Open(t.Context(), record(sandboxID)) == nil },
++		"request": func(t *testing.T, h *Handler) bool { return status(t, h, sandboxID) == 204 },
++	}
++	for otherName, other := range others {
++		for name, run := range pending {
++			t.Run(otherName+" during "+name, func(t *testing.T) {
++				bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++					gate := holdReads(t, b, 1)[0]
++					result := make(chan bool, 1)
++					go func() { result <- run(t, h) }()
++					synctest.Wait()
++					other(t, h, b)
++					close(gate)
++					if !<-result {
++						t.Fatal("pending read was interrupted")
++					}
++				})
++			})
++		}
++	}
++}
++
++func TestOutdatedReadCannotRestoreAccess(t *testing.T) {
++	for _, closed := range []bool{true, false} {
++		t.Run(map[bool]string{true: "close and reopen", false: "newer open"}[closed], func(t *testing.T) {
++			bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++				gates := holdReads(t, b, 2)
++				open := func() <-chan error {
++					done := make(chan error, 1)
++					go func() { done <- h.Open(t.Context(), record(sandboxID)) }()
++					synctest.Wait()
++					return done
++				}
++				older := open()
++				if closed {
++					if err := h.Close(t.Context(), sandboxID); err != nil {
++						t.Fatal(err)
++					}
++				}
++				newer := open()
++				close(gates[0])
++				if err := <-older; err == nil {
++					t.Error("superseded Open succeeded")
++				}
++				if got := status(t, h, sandboxID); got != 503 {
++					t.Errorf("status during newer Open = %d", got)
++				}
++				close(gates[1])
++				if err := <-newer; err != nil {
++					t.Fatal(err)
++				}
++				if got := status(t, h, sandboxID); got != 204 {
++					t.Errorf("status after newer Open = %d", got)
++				}
++			})
++		})
++	}
++}
++
++func TestPendingOperationsStop(t *testing.T) {
++	bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++		gates := holdReads(t, b, 3)
++		opened, requested := make(chan error, 1), make(chan int, 1)
++		go func() { opened <- h.Open(t.Context(), record(sandboxID)) }()
++		synctest.Wait()
++		if err := h.Close(t.Context(), sandboxID); err != nil {
++			t.Fatal(err)
++		}
++		close(gates[0])
++		if err := <-opened; err == nil || status(t, h, sandboxID) != 502 {
++			t.Fatalf("Open after Close = %v", err)
++		}
++
++		// A request that waits for a native read ends when access is closed.
++		h, b = newFixture(t, "http://envd.test")
++		h.transport = streamTransport{}
++		gates = holdReads(t, b, 2)
++		go func() { requested <- status(t, h, sandboxID) }()
++		synctest.Wait()
++		if err := h.Close(t.Context(), sandboxID); err != nil {
++			t.Fatal(err)
++		}
++		if got := <-requested; got != 502 {
++			t.Fatalf("status = %d", got)
++		}
++		close(gates[0])
++		time.Sleep(staleness)
++		if n := b.readCount(); n != 1 {
++			t.Fatalf("%d native reads after access was closed", n-1)
++		}
++
++		// A client that leaves does not hold the sandbox open.
++		h, b = newFixture(t, "http://envd.test")
++		gates = holdReads(t, b, 1)
++		ctx, cancel := context.WithCancel(t.Context())
++		r := newRequest(t, h, http.MethodGet, "/files", sandboxID, nil).WithContext(ctx)
++		go func() { requested <- serve(h, r).Code }()
++		synctest.Wait()
++		cancel()
++		if got := <-requested; got != 503 {
++			t.Fatalf("status = %d", got)
++		}
++		close(gates[0])
++		time.Sleep(staleness)
++		if hasAdmission(h, sandboxID) {
++			t.Fatal("abandoned request kept the admission")
++		}
++	})
++}
++
++func TestCloseDenialSurvivesDeleteRetryAndRenewal(t *testing.T) {
++	bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++		h.retention = 30 * staleness // 60 s create limit.
++		b.set(func(b *fakeBackend) {
++			sbx := b.sandboxes[sandboxID]
++			// Native renewal can extend the lifetime past timeout_max_seconds.
++			sbx.ExpiresAt = new(time.Now().Add(3 * h.retention))
++			b.sandboxes[sandboxID] = sbx
++		})
++		if got := status(t, h, sandboxID); got != 204 {
++			t.Fatalf("initial status = %d", got)
++		}
++
++		// First Close succeeds, then the native DELETE fails so the sandbox stays live.
++		if err := h.Close(t.Context(), sandboxID); err != nil {
++			t.Fatal(err)
++		}
++		time.Sleep(h.retention - 500*time.Millisecond) // 59.5 s.
++		// Retry Close right before the first confirmation timer fires, with a 1.1 s
++		// native DELETE finishing at 60.6 s.
++		if err := h.Close(t.Context(), sandboxID); err != nil {
++			t.Fatal(err)
++		}
++		time.Sleep(680 * time.Millisecond) // 60.18 s: crosses the 60 s timer while still Running.
++		if got := status(t, h, sandboxID); got != 502 {
++			t.Fatalf("status during delete retry = %d, want 502", got)
++		}
++
++		// Transitional Stopping, Failed, ownership loss, and backend errors must
++		// also keep the denial so post-Close probes continue to receive 502 rather
++		// than 204 or 503.
++		for _, step := range []func(*fakeBackend){
++			func(b *fakeBackend) {
++				sbx := b.sandboxes[sandboxID]
++				sbx.Status.State = native.StateStopping
++				b.sandboxes[sandboxID] = sbx
++			},
++			func(b *fakeBackend) {
++				sbx := b.sandboxes[sandboxID]
++				sbx.Status.State = native.StateFailed
++				b.sandboxes[sandboxID] = sbx
++			},
++			func(b *fakeBackend) {
++				sbx := b.sandboxes[sandboxID]
++				sbx.Status.State = native.StateRunning
++				sbx.Metadata = nil
++				b.sandboxes[sandboxID] = sbx
++			},
++			func(b *fakeBackend) { b.err = errors.New("backend unavailable") },
++		} {
++			b.set(step)
++			time.Sleep(h.retention)
++			if !hasAdmission(h, sandboxID) || status(t, h, sandboxID) != 502 {
++				t.Fatal("non-terminal or failed confirmation dropped the Close denial")
++			}
++		}
++
++		b.set(func(b *fakeBackend) {
++			b.err = nil
++			sbx := b.sandboxes[sandboxID]
++			sbx.Status.State = native.StateTerminated
++			b.sandboxes[sandboxID] = sbx
++		})
++		time.Sleep(h.retention + time.Second)
++		if hasAdmission(h, sandboxID) {
++			t.Fatal("confirmed terminated admission was kept")
++		}
++		if got := status(t, h, sandboxID); got != 502 {
++			t.Fatalf("status after tombstone reclamation = %d, want 502", got)
++		}
++	})
++}
++
++func TestCloseConfirmationWaitsForDrain(t *testing.T) {
++	bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++		h.retention = staleness // 2 s, shorter than the 7 s lingering stream.
++		h.transport = streamTransport{linger: 7 * time.Second}
++		stream := startStream(t, h, sandboxID)
++		b.set(func(b *fakeBackend) { delete(b.sandboxes, sandboxID) })
++
++		// Close times out at 5 s while the stream is still draining until 7 s.
++		if err := h.Close(t.Context(), sandboxID); !errors.Is(err, context.DeadlineExceeded) {
++			t.Fatalf("first Close = %v, want DeadlineExceeded", err)
++		}
++		if !hasAdmission(h, sandboxID) {
++			t.Fatal("admission was dropped while an active stream was still draining")
++		}
++		if err := h.Open(t.Context(), record(sandboxID)); err == nil {
++			t.Fatal("Open succeeded while an active stream was still draining")
++		}
++		<-stream // Drains at 7 s, arming the 2 s confirmation timer.
++		if !hasAdmission(h, sandboxID) {
++			t.Fatal("admission was dropped before post-drain confirmation")
++		}
++		time.Sleep(h.retention + time.Millisecond)
++		if hasAdmission(h, sandboxID) {
++			t.Fatal("confirmed deleted admission was kept after drain")
++		}
++	})
++}
++
++func TestEarlierExpirationCapsLookupAdmissionAndRetries(t *testing.T) {
++	t.Run("stalled endpoint lookup", func(t *testing.T) {
++		bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++			started := time.Now()
++			stream := startStream(t, h, sandboxID)
++			b.set(func(b *fakeBackend) {
++				sbx := b.sandboxes[sandboxID]
++				sbx.ExpiresAt = new(started.Add(5 * staleness / 8)) // 1.25 s.
++				b.sandboxes[sandboxID] = sbx
++				b.hook = func(ctx context.Context, _ string) { <-ctx.Done() }
++			})
++			time.Sleep(3*staleness/4 + 50*time.Millisecond) // 1.55 s.
++			if got := status(t, h, sandboxID); got != 502 {
++				t.Fatalf("GET at 1.55s = %d, want 502", got)
++			}
++			if got := <-stream; got != 5*staleness/8 {
++				t.Fatalf("stream ended after %v, want %v", got, 5*staleness/8)
++			}
++		})
++	})
++
++	t.Run("failed endpoint lookup then failed refreshes", func(t *testing.T) {
++		bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++			var logs logBuffer
++			h.logger = slog.New(slog.NewTextHandler(&logs, nil))
++			started := time.Now()
++			stream := startStream(t, h, sandboxID)
++			b.set(func(b *fakeBackend) {
++				sbx := b.sandboxes[sandboxID]
++				sbx.ExpiresAt = new(started.Add(5 * staleness / 8)) // 1.25 s.
++				b.sandboxes[sandboxID] = sbx
++				b.endpointErr = errors.New("endpoint unavailable")
++			})
++			// Subsequent GetSandbox retries also fail across the 1.25 s deadline;
++			// the shortened deadline from the 1 s read must still govern revocation.
++			time.AfterFunc(staleness/2+20*time.Millisecond, func() {
++				b.set(func(b *fakeBackend) { b.err = errors.New("control plane unavailable") })
++			})
++			time.AfterFunc(3*staleness/4, func() {
++				b.set(func(b *fakeBackend) { b.err = nil })
++			})
++			time.Sleep(3*staleness/4 + 50*time.Millisecond) // 1.55 s: endpointErr still set.
++			if got := status(t, h, sandboxID); got != 502 {
++				t.Fatalf("GET at 1.55s = %d, want 502", got)
++			}
++			if got := <-stream; got != 5*staleness/8 {
++				t.Fatalf("stream ended after %v, want %v", got, 5*staleness/8)
++			}
++			synctest.Wait()
++			if !strings.Contains(logs.String(), errNotFound.message) {
++				t.Fatalf("logs = %s, want %q", logs.String(), errNotFound.message)
++			}
++		})
++	})
++
++	t.Run("already expired before endpoint lookup", func(t *testing.T) {
++		bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++			started := time.Now()
++			stream := startStream(t, h, sandboxID)
++			before := b.endpointReadCount()
++			b.set(func(b *fakeBackend) {
++				sbx := b.sandboxes[sandboxID]
++				sbx.ExpiresAt = new(started.Add(staleness/2 - time.Millisecond))
++				b.sandboxes[sandboxID] = sbx
++				b.hook = func(ctx context.Context, _ string) { <-ctx.Done() }
++			})
++			time.Sleep(staleness)
++			if got := <-stream; got != staleness/2 {
++				t.Fatalf("stream ended after %v, want %v", got, staleness/2)
++			}
++			if got := b.endpointReadCount() - before; got != 0 {
++				t.Fatalf("endpoint reads after expiry = %d, want 0", got)
++			}
++		})
++	})
++
++	t.Run("uncooperative endpoint lookup delays neither denial nor revocation", func(t *testing.T) {
++		bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++			started := time.Now()
++			stream := startStream(t, h, sandboxID)
++			b.set(func(b *fakeBackend) {
++				sbx := b.sandboxes[sandboxID]
++				sbx.ExpiresAt = new(started.Add(5 * staleness / 8)) // 1.25 s.
++				b.sandboxes[sandboxID] = sbx
++				// Simulate a backend transport that takes until 2.6 s to unwind.
++				b.hook = func(context.Context, string) { time.Sleep(4 * staleness / 5) }
++			})
++			time.Sleep(3*staleness/4 + 50*time.Millisecond) // 1.55 s: lookup still in flight.
++			if got := status(t, h, sandboxID); got != 502 {
++				t.Fatalf("GET at 1.55s while lookup in flight = %d, want 502", got)
++			}
++			if got := <-stream; got != 5*staleness/8 {
++				t.Fatalf("stream ended after %v, want %v", got, 5*staleness/8)
++			}
++			time.Sleep(staleness) // Let the lookup return.
++		})
++	})
++
++	t.Run("late successful lookup cannot extend an expired observation", func(t *testing.T) {
++		// The reread starts at staleness/2. A lookup that takes as long again
++		// returns exactly at expiry, in either order with the timer, so repeat it.
++		for i := range 40 {
++			lookup := staleness / 2
++			if i == 0 {
++				lookup = 2 * staleness
++			}
++			bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++				b.set(func(b *fakeBackend) { b.lateSuccess = true })
++				stream := startStream(t, h, sandboxID)
++				b.set(func(b *fakeBackend) {
++					b.hook = func(context.Context, string) { time.Sleep(lookup) }
++				})
++				time.Sleep(staleness)
++				synctest.Wait()
++				select {
++				case got := <-stream:
++					if got != staleness {
++						t.Errorf("stream ended after %v, want %v", got, staleness)
++					}
++				default:
++					t.Error("stream outlived the expired observation")
++					_ = h.Close(t.Context(), sandboxID)
++					<-stream
++				}
++				time.Sleep(2 * staleness) // Let the lookup return.
++			})
++		}
++	})
++}
++
++// confirmBackend delays reads of every sandbox except sandboxID and records how
++// many reads run at once.
++type confirmBackend struct {
++	*fakeBackend
++	delay time.Duration
++
++	mu                   sync.Mutex
++	calls, running, peak int
++}
++
++func (b *confirmBackend) GetSandbox(ctx context.Context, id string) (*native.Sandbox, error) {
++	b.mu.Lock()
++	b.calls++
++	b.running++
++	b.peak = max(b.peak, b.running)
++	b.mu.Unlock()
++	if id != sandboxID {
++		select {
++		case <-ctx.Done():
++		case <-time.After(b.delay):
++		}
++	}
++	b.mu.Lock()
++	b.running--
++	b.mu.Unlock()
++	return b.fakeBackend.GetSandbox(ctx, id)
++}
++
++func (b *confirmBackend) stats() (calls, peak int) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.calls, b.peak
++}
++
++func TestCloseConfirmationsAreBounded(t *testing.T) {
++	bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++		const closed = 10 * maxCloseConfirms
++		slow := &confirmBackend{fakeBackend: b, delay: time.Second}
++		h.native, h.retention = slow, 30*staleness
++		// The last sandbox is still live and is reopened while its confirmation is queued.
++		for i := range closed {
++			if err := h.Close(t.Context(), fmt.Sprintf("gone-%d", i)); err != nil {
++				t.Fatal(err)
++			}
++		}
++		time.Sleep(time.Millisecond)
++		if err := h.Close(t.Context(), sandboxID); err != nil {
++			t.Fatal(err)
++		}
++
++		time.Sleep(h.retention + 500*time.Millisecond) // The first batch is in flight.
++		if calls, peak := slow.stats(); calls != maxCloseConfirms || peak != maxCloseConfirms {
++			t.Fatalf("calls = %d, peak = %d, want %d for both", calls, peak, maxCloseConfirms)
++		}
++		// Queued records keep denying access without a native read.
++		if got := status(t, h, fmt.Sprintf("gone-%d", closed-1)); got != 502 {
++			t.Fatalf("status while queued = %d, want 502", got)
++		}
++		if err := h.Open(t.Context(), record(sandboxID)); err != nil {
++			t.Fatal(err)
++		}
++		if got := status(t, h, sandboxID); got != 204 {
++			t.Fatalf("status after reopening = %d, want 204", got)
++		}
++
++		time.Sleep(closed / maxCloseConfirms * time.Second)
++		for i := range closed {
++			if hasAdmission(h, fmt.Sprintf("gone-%d", i)) {
++				t.Fatalf("confirmed deleted admission %d was kept", i)
++			}
++		}
++		// The reopened sandbox was read only by Open, not by its queued confirmation.
++		if calls, peak := slow.stats(); calls != closed+1 || peak > maxCloseConfirms+1 {
++			t.Fatalf("calls = %d, peak = %d, want %d and at most %d", calls, peak, closed+1, maxCloseConfirms+1)
++		}
++		if len(h.confirms) != 0 {
++			t.Fatalf("confirmation slots in use = %d, want 0", len(h.confirms))
++		}
++	})
++}
++
++type blockingLogHandler struct {
++	slog.Handler
++	once    sync.Once
++	entered chan struct{}
++	release chan struct{}
++}
++
++func (h *blockingLogHandler) Handle(ctx context.Context, r slog.Record) error {
++	h.once.Do(func() { close(h.entered) })
++	<-h.release
++	return h.Handler.Handle(ctx, r)
++}
++
++func TestRevocationDoesNotWaitForLogger(t *testing.T) {
++	bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
++		var logs logBuffer
++		entered, release := make(chan struct{}), make(chan struct{})
++		var releaseOnce sync.Once
++		unblock := func() { releaseOnce.Do(func() { close(release) }) }
++		defer unblock()
++
++		h.logger = slog.New(&blockingLogHandler{
++			Handler: slog.NewTextHandler(&logs, nil),
++			entered: entered,
++			release: release,
++		})
++		streamA := startStream(t, h, sandboxID)
++		streamB := startStream(t, h, "sbx-2")
++		defer func() {
++			_ = h.Close(t.Context(), "sbx-2")
++			<-streamB
++		}()
++		b.set(func(b *fakeBackend) { delete(b.sandboxes, sandboxID) })
++
++		time.Sleep(staleness / 2)
++		<-entered       // watch observed deletion and entered the blocked logger.
++		synctest.Wait() // Let streamA observe context cancellation without advancing time.
++
++		select {
++		case got := <-streamA:
++			if got != staleness/2 {
++				t.Fatalf("stream A ended after %v, want %v", got, staleness/2)
++			}
++		default:
++			t.Fatal("stream A remained open while logger was blocked")
++		}
++
++		// Close on unrelated sbx-2 with a 200 ms deadline must not block on h.mu.
++		closeDone := make(chan error, 1)
++		go func() {
++			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
++			defer cancel()
++			closeDone <- h.Close(ctx, "sbx-2")
++		}()
++		select {
++		case err := <-closeDone:
++			if err != nil {
++				t.Fatalf("Close(sbx-2) = %v", err)
++			}
++		case <-time.After(time.Second):
++			t.Fatal("Close(sbx-2) was blocked by slow logger on sbx-1")
++		}
++		if got := status(t, h, "sbx-2"); got != 502 {
++			t.Fatalf("status(sbx-2) = %d, want 502", got)
++		}
++
++		time.Sleep(6 * time.Second)
++		unblock()
++		synctest.Wait()
++		if out := logs.String(); !strings.Contains(out, "sandbox_id=sbx-1") ||
++			!strings.Contains(out, errNotFound.message) || !strings.Contains(out, "active_requests=1") {
++			t.Fatalf("logs = %s", out)
++		}
++	})
++}
+diff --git a/components/e2b-shim/pkg/router/router.go b/components/e2b-shim/pkg/router/router.go
+new file mode 100644
+index 000000000..609b460e9
+--- /dev/null
++++ b/components/e2b-shim/pkg/router/router.go
+@@ -0,0 +1,381 @@
++// Copyright 2026 The OpenSandbox Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// Package router authenticates E2B data-plane requests, confirms the sandbox
++// with the native lifecycle API and forwards the requests to envd unchanged.
++package router
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"log"
++	"log/slog"
++	"maps"
++	"net"
++	"net/http"
++	"net/http/httputil"
++	"net/url"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/alibaba/opensandbox/e2b-shim/pkg/adapter"
++	"github.com/alibaba/opensandbox/e2b-shim/pkg/config"
++	"github.com/alibaba/opensandbox/e2b-shim/pkg/native"
++	"github.com/alibaba/opensandbox/e2b-shim/pkg/rules"
++)
++
++const (
++	sandboxIDHeader   = "E2b-Sandbox-Id"
++	sandboxPortHeader = "E2b-Sandbox-Port"
++	accessTokenHeader = "X-Access-Token" // #nosec G101 -- HTTP header name, not a credential
++	connectTimeout    = 10 * time.Second
++)
++
++// denial is a response produced by the router instead of envd.
++type denial struct {
++	status  int
++	message string
++}
++
++func (d *denial) Error() string { return d.message }
++
++// The pinned SDK's is_running reports false for any 502. Command and file
++// calls treat a 502 as not running only when its message contains "was not
++// found"; other 502s surface as unreachable. Use errNotFound only when
++// absence, termination or expiration is confirmed.
++var (
++	errBadRequest     = &denial{http.StatusBadRequest, "The sandbox request is invalid"}
++	errUnauthorized   = &denial{http.StatusUnauthorized, "The sandbox access token is missing or invalid"}
++	errForbidden      = &denial{http.StatusForbidden, "The sandbox port or operation is not available"}
++	errNotFound       = &denial{http.StatusBadGateway, "The sandbox was not found"}
++	errNotReady       = &denial{http.StatusServiceUnavailable, "The sandbox is not ready"}
++	errUnavailable    = &denial{http.StatusServiceUnavailable, "The sandbox state could not be confirmed"}
++	errRouteChanged   = &denial{http.StatusServiceUnavailable, "The sandbox route changed"}
++	errEnvdConnection = &denial{http.StatusBadGateway, "The connection to the sandbox failed"}
++)
++
++// Backend is the part of native.Lifecycle that the router reads. Calls must
++// return soon after ctx is done. Access still ends on time if they do not, but
++// stuck calls can keep closed admissions in memory.
++type Backend interface {
++	GetSandbox(ctx context.Context, sandboxID string) (*native.Sandbox, error)
++	GetEndpoint(ctx context.Context, sandboxID string, port int) (*native.Endpoint, error)
++}
++
++// Options configures the router. Config and Native are required.
++type Options struct {
++	Config *config.Config
++	Native Backend
++	Logger *slog.Logger
++}
++
++// Handler forwards E2B data-plane requests. It also implements
++// adapter.AdmissionController. Close can only confirm requests handled by the
++// same Handler, so the adapter must use this instance. Construct one with New.
++type Handler struct {
++	native                        Backend
++	tokens                        *rules.TokenDeriver
++	catalog                       *rules.TemplateCatalog
++	adapterID, keyVersion, domain string
++	logger                        *slog.Logger
++	transport                     http.RoundTripper
++	retention                     time.Duration
++	confirms                      chan struct{} // Holds one slot per confirmation read.
++
++	mu         sync.Mutex
++	admissions map[string]*admission
++}
++
++var _ adapter.AdmissionController = (*Handler)(nil)
++
++// New validates opts and builds a Handler.
++func New(opts Options) (*Handler, error) {
++	if opts.Config == nil || opts.Native == nil {
++		return nil, errors.New("router: config and native are required")
++	}
++	// Validate normalizes paths in place. Keep the caller's configuration intact.
++	cfg := *opts.Config
++	if err := cfg.Validate(); err != nil {
++		return nil, err
++	}
++	tokens, err := rules.NewTokenDeriver(cfg.HMACKey, cfg.HMACKeyVersion, cfg.AdapterID)
++	if err != nil {
++		return nil, err
++	}
++	catalog, err := rules.NewTemplateCatalog(cfg.Templates, rules.TimeoutPolicy{
++		DefaultSeconds: cfg.TimeoutDefaultSeconds, MinSeconds: cfg.TimeoutMinSeconds, MaxSeconds: cfg.TimeoutMaxSeconds,
++	})
++	if err != nil {
++		return nil, err
++	}
++	logger := opts.Logger
++	if logger == nil {
++		logger = slog.New(slog.DiscardHandler)
++	}
++	return &Handler{
++		native: opts.Native, tokens: tokens, catalog: catalog,
++		adapterID: cfg.AdapterID, keyVersion: cfg.HMACKeyVersion,
++		domain: strings.ToLower(strings.TrimSuffix(cfg.Domain, ".")), logger: logger,
++		// Without connection reuse, net/http never resends a request. This transport
++		// also uses HTTP/1.1 only, ignores proxy variables and keeps bodies as sent.
++		transport: &http.Transport{
++			DialContext:         (&net.Dialer{Timeout: connectTimeout}).DialContext,
++			TLSHandshakeTimeout: connectTimeout,
++			DisableKeepAlives:   true,
++			DisableCompression:  true,
++		},
++		retention:  time.Duration(cfg.TimeoutMaxSeconds) * time.Second,
++		confirms:   make(chan struct{}, maxCloseConfirms),
++		admissions: make(map[string]*admission),
++	}, nil
++}
++
++func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	id, err := h.authorize(r)
++	if err != nil {
++		writeError(w, err)
++		return
++	}
++	a, target, err := h.acquire(r.Context(), id)
++	if err != nil {
++		writeError(w, err)
++		return
++	}
++	defer h.release(id, a)
++	h.forward(w, r, id, a, target)
++}
++
++// authorize returns the selected sandbox once the token is verified for it. It
++// makes no native request.
++func (h *Handler) authorize(r *http.Request) (string, error) {
++	id, port, err := h.selectors(r)
++	if err != nil {
++		return "", err
++	}
++	if port != strconv.Itoa(adapter.EnvdPort) {
++		return "", errForbidden
++	}
++	token := r.Header.Values(accessTokenHeader)
++	if len(token) != 1 {
++		return "", errUnauthorized
++	}
++	if ok, err := h.tokens.Verify(id, token[0]); err != nil || !ok {
++		return "", errUnauthorized
++	}
++	return id, checkPath(r)
++}
++
++// selectors reads the sandbox ID and port from the host name, the E2B headers or
++// both. When both are present they must agree.
++func (h *Handler) selectors(r *http.Request) (id, port string, err error) {
++	ids, ports := r.Header.Values(sandboxIDHeader), r.Header.Values(sandboxPortHeader)
++	if len(ids) > 1 || len(ids) != len(ports) {
++		return "", "", errBadRequest
++	}
++	if len(ids) == 1 {
++		id, port = ids[0], ports[0]
++	}
++	host, _, splitErr := net.SplitHostPort(r.Host)
++	if splitErr != nil {
++		host = r.Host
++	}
++	host = strings.ToLower(strings.TrimSuffix(host, "."))
++	if label, ok := strings.CutSuffix(host, "."+h.domain); ok && h.domain != "" {
++		hostPort, hostID, found := strings.Cut(label, "-")
++		if !found || hostID == "" || strings.Contains(label, ".") ||
++			len(ids) == 1 && (port != hostPort || !strings.EqualFold(id, hostID)) {
++			return "", "", errBadRequest
++		}
++		if len(ids) == 0 {
++			id, port = hostID, hostPort
++		}
++	}
++	if id == "" {
++		return "", "", errBadRequest
++	}
++	return id, port, nil
++}
++
++// checkPath keeps envd's management operations private. Other envd methods pass
++// even when the shim does not advertise them.
++func checkPath(r *http.Request) error {
++	if r.Method == http.MethodConnect {
++		return errBadRequest
++	}
++	first := ""
++	for segment := range strings.SplitSeq(strings.ReplaceAll(r.URL.Path, `\`, "/"), "/") {
++		// The native route can be a path prefix that a dot segment would leave.
++		if segment == "." || segment == ".." {
++			return errBadRequest
++		}
++		if first == "" {
++			first = segment
++		}
++	}
++	switch first {
++	case "init", "upgrade", "freeze", "unfreeze", "collapse", "fsfreeze", "fsthaw":
++		return errForbidden
++	}
++	return nil
++}
++
++// forward proxies one request and stops it in both directions when a ends.
++func (h *Handler) forward(w http.ResponseWriter, r *http.Request, id string, a *admission, target *route) {
++	ctx, cancel := context.WithCancel(r.Context())
++	defer cancel()
++	interrupted := make(chan struct{})
++	stop := context.AfterFunc(a.ctx, func() {
++		defer close(interrupted)
++		cancel()
++		// Canceling the context does not unblock reads from or writes to the client.
++		control := http.NewResponseController(w)
++		_ = control.SetReadDeadline(time.Now())
++		_ = control.SetWriteDeadline(time.Now())
++	})
++	defer func() {
++		if !stop() {
++			<-interrupted // w must not be used after the handler returns.
++		}
++	}()
++
++	proxy := &httputil.ReverseProxy{
++		Transport:     h.transport,
++		FlushInterval: -1,
++		ErrorLog:      log.New(io.Discard, "", 0),
++		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
++			if ctx.Err() == nil {
++				// Do not log the error itself: it can contain response content.
++				h.logger.Warn("sandbox connection failed", slog.String("sandbox_id", id))
++			}
++			writeError(w, errEnvdConnection)
++		},
++		Rewrite: func(p *httputil.ProxyRequest) {
++			p.Out.URL.RawQuery = p.In.URL.RawQuery // Keep parameters that Go cannot parse.
++			p.SetURL(target.url)
++			for name := range p.Out.Header {
++				if isNativeHeader(name) {
++					delete(p.Out.Header, name)
++				}
++			}
++			p.Out.Header.Del("X-API-KEY") // It belongs to the control plane.
++			// An upgraded connection would carry requests that the router never checks.
++			p.Out.Header.Del("Connection")
++			p.Out.Header.Del("Upgrade")
++			for name, value := range target.headers {
++				p.Out.Header.Set(name, value)
++			}
++		},
++	}
++	proxy.ServeHTTP(w, r.WithContext(ctx))
++}
++
++// isNativeHeader reports whether a header can carry native routing or credentials.
++func isNativeHeader(name string) bool {
++	name = strings.ToLower(name)
++	return strings.HasPrefix(name, "opensandbox-") || strings.HasPrefix(name, "open-sandbox-") ||
++		strings.HasPrefix(name, "x-fast-sandbox-")
++}
++
++// route is one native observation of a running sandbox.
++type route struct {
++	url       *url.URL
++	headers   map[string]string
++	revision  string
++	createdAt time.Time
++	deadline  time.Time // The sandbox's native expiration.
++	expires   time.Time // The observation must not be used from this time on.
++	reread    time.Time // When to start the next observation.
++}
++
++func (r *route) same(other *route) bool {
++	return r.url.String() == other.url.String() && maps.Equal(r.headers, other.headers) &&
++		r.revision == other.revision && r.createdAt.Equal(other.createdAt)
++}
++
++// expiryReason returns why access ends when r expires: the sandbox expired, or
++// its state was not confirmed again in time.
++func (r *route) expiryReason() error {
++	if r.expires.Before(r.deadline) {
++		return errUnavailable
++	}
++	return errNotFound
++}
++
++// observe reads the state, expiration and route of a sandbox. It returns
++// errUnavailable when the result is unknown and another denial when native state
++// rules the sandbox out. When a is non-nil, an earlier native expiration caps a
++// before waiting for the endpoint lookup.
++func (h *Handler) observe(ctx context.Context, id string, a *admission, limit time.Time) (*route, error) {
++	ctx, cancel := context.WithDeadline(ctx, limit)
++	defer cancel()
++	started := time.Now()
++	sbx, err := h.native.GetSandbox(ctx, id)
++	if native.IsNotFound(err) {
++		return nil, errNotFound
++	}
++	if err != nil || sbx == nil || sbx.ID != id {
++		return nil, errUnavailable
++	}
++	own := rules.DecodeSandboxOwnership(sbx.Metadata, h.adapterID, h.keyVersion, h.catalog)
++	if !own.Owned || sbx.Status.State == native.StateTerminated {
++		return nil, errNotFound
++	}
++	if sbx.ExpiresAt != nil && !time.Now().Before(*sbx.ExpiresAt) {
++		return nil, errNotFound
++	}
++	if sbx.Status.State != native.StateRunning || sbx.ExpiresAt == nil {
++		return nil, errNotReady
++	}
++	h.capExpiration(id, a, *sbx.ExpiresAt)
++	if sbx.ExpiresAt.Before(limit) {
++		var cancelEndpoint context.CancelFunc
++		ctx, cancelEndpoint = context.WithDeadline(ctx, *sbx.ExpiresAt)
++		defer cancelEndpoint()
++	}
++	endpoint, err := h.native.GetEndpoint(ctx, id, adapter.EnvdPort)
++	if !time.Now().Before(*sbx.ExpiresAt) { // It can expire during the read.
++		return nil, errNotFound
++	}
++	if err != nil || endpoint == nil {
++		return nil, errUnavailable
++	}
++	target, err := url.Parse(endpoint.URL)
++	if err != nil || target.Host == "" {
++		return nil, errUnavailable
++	}
++	next := &route{
++		url: target, headers: maps.Clone(endpoint.Headers), revision: own.Revision,
++		createdAt: sbx.CreatedAt, deadline: *sbx.ExpiresAt, expires: started.Add(staleness),
++	}
++	if next.deadline.Before(next.expires) {
++		next.expires = next.deadline
++	}
++	next.reread = nextRead(started, next.expires)
++	return next, nil
++}
++
++func writeError(w http.ResponseWriter, err error) {
++	d := errUnavailable
++	errors.As(err, &d)
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(d.status)
++	_ = json.NewEncoder(w).Encode(struct {
++		Code    int    `json:"code"`
++		Message string `json:"message"`
++	}{d.status, d.message})
++}
+diff --git a/components/e2b-shim/pkg/router/router_test.go b/components/e2b-shim/pkg/router/router_test.go
+new file mode 100644
+index 000000000..661eae9e5
+--- /dev/null
++++ b/components/e2b-shim/pkg/router/router_test.go
+@@ -0,0 +1,400 @@
++// Copyright 2026 The OpenSandbox Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package router
++
++import (
++	"context"
++	"errors"
++	"io"
++	"maps"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/alibaba/opensandbox/e2b-shim/pkg/adapter"
++	"github.com/alibaba/opensandbox/e2b-shim/pkg/config"
++	"github.com/alibaba/opensandbox/e2b-shim/pkg/native"
++	"github.com/alibaba/opensandbox/e2b-shim/pkg/rules"
++)
++
++const sandboxID = "sbx-1"
++
++// fakeBackend holds native observations in memory. hook runs after a result is
++// captured, so it can delay a response that is already in flight.
++type fakeBackend struct {
++	mu            sync.Mutex
++	sandboxes     map[string]native.Sandbox
++	endpoints     map[string]native.Endpoint
++	err           error
++	endpointErr   error
++	reads         int
++	endpointReads int
++	hook          func(ctx context.Context, id string)
++	lateSuccess   bool // GetEndpoint succeeds even after ctx is done.
++}
++
++func (b *fakeBackend) GetSandbox(ctx context.Context, id string) (*native.Sandbox, error) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if ctx.Err() != nil {
++		return nil, ctx.Err()
++	}
++	b.reads++
++	sbx, ok := b.sandboxes[id]
++	if b.err != nil {
++		return nil, b.err
++	}
++	if !ok {
++		return nil, &native.CallError{Outcome: native.OutcomeDefiniteFailure, HTTPStatus: http.StatusNotFound}
++	}
++	sbx.Metadata = maps.Clone(sbx.Metadata)
++	return &sbx, nil
++}
++
++func (b *fakeBackend) GetEndpoint(ctx context.Context, id string, _ int) (*native.Endpoint, error) {
++	b.mu.Lock()
++	ep, ok := b.endpoints[id]
++	epErr, hook, lateSuccess := b.endpointErr, b.hook, b.lateSuccess
++	b.endpointReads++
++	b.mu.Unlock()
++	if hook != nil {
++		hook(ctx, id)
++	}
++	if ctx.Err() != nil && !lateSuccess {
++		return nil, ctx.Err()
++	}
++	if epErr != nil {
++		return nil, epErr
++	}
++	if !ok {
++		return &native.Endpoint{}, nil
++	}
++	return &ep, nil
++}
++
++func (b *fakeBackend) set(change func(*fakeBackend)) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	change(b)
++}
++
++func (b *fakeBackend) readCount() int {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.reads
++}
++
++func (b *fakeBackend) endpointReadCount() int {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.endpointReads
++}
++
++func testConfig(t *testing.T, override map[string]string) *config.Config {
++	t.Helper()
++	env := map[string]string{
++		"E2B_SHIM_NATIVE_API_URL": "http://127.0.0.1:1/v1", "E2B_SHIM_ADAPTER_ID": "e7-test", "E2B_SHIM_DOMAIN": "e2b.test",
++		"E2B_SHIM_HMAC_KEY_VERSION": "v1", "E2B_SHIM_TIMEOUT_MAX_SECONDS": "3600",
++		"E2B_SHIM_ADAPTER_API_KEY": "test-adapter-key", "E2B_SHIM_NATIVE_API_KEY": "test-native-key", "E2B_SHIM_HMAC_KEY": "test-hmac-key",
++		"E2B_SHIM_TEMPLATES": `[{"template_id":"base","native_template_id":"native-base","revision":"base.rev-1","expected_envd_version":"0.8.0","default_user":"user"},
++			{"template_id":"other","native_template_id":"native-other","revision":"other.rev-1","expected_envd_version":"0.8.0","default_user":"user"}]`,
++	}
++	maps.Copy(env, override)
++	cfg, err := config.Load(config.Source{LookupEnv: func(k string) (string, bool) { v, ok := env[k]; return v, ok }})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return cfg
++}
++
++// newFixture returns a router and running sandboxes sbx-1 and sbx-2 whose
++// endpoint is upstream.
++func newFixture(t *testing.T, upstream string) (*Handler, *fakeBackend) {
++	t.Helper()
++	meta, err := rules.EncodeSandboxMetadata(rules.MetadataEncodeInput{AdapterID: "e7-test", Revision: "base.rev-1", HMACKeyVersion: "v1"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	b := &fakeBackend{sandboxes: map[string]native.Sandbox{}, endpoints: map[string]native.Endpoint{}}
++	for _, id := range []string{sandboxID, "sbx-2"} {
++		expires := time.Now().Add(time.Hour)
++		b.sandboxes[id] = native.Sandbox{ID: id, Status: native.SandboxStatus{State: native.StateRunning}, Metadata: meta, ExpiresAt: &expires, CreatedAt: time.Now()}
++		b.endpoints[id] = native.Endpoint{URL: upstream, Headers: map[string]string{"OpenSandbox-Ingress-To": "signed-" + id}}
++	}
++	h, err := New(Options{Config: testConfig(t, nil), Native: b})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return h, b
++}
++
++func newRequest(t *testing.T, h *Handler, method, target, id string, body io.Reader) *http.Request {
++	t.Helper()
++	token, err := h.tokens.Derive(id)
++	if err != nil {
++		t.Fatal(err)
++	}
++	r := httptest.NewRequest(method, target, body)
++	r.Host = "49983-" + id + ".e2b.test"
++	r.Header.Set("E2b-Sandbox-Id", id)
++	r.Header.Set("E2b-Sandbox-Port", "49983")
++	r.Header.Set("X-Access-Token", token)
++	return r
++}
++
++func serve(h *Handler, r *http.Request) *httptest.ResponseRecorder {
++	w := httptest.NewRecorder()
++	h.ServeHTTP(w, r)
++	return w
++}
++
++func requireStatus(t *testing.T, got *httptest.ResponseRecorder, want int) {
++	t.Helper()
++	if got.Code != want {
++		t.Fatalf("status = %d, want %d: %s", got.Code, want, got.Body)
++	}
++}
++
++func TestAuthorize(t *testing.T) {
++	for _, tt := range []struct {
++		name   string
++		target string
++		change func(h *Handler, r *http.Request)
++		want   int
++	}{
++		{"host and headers", "/files", func(*Handler, *http.Request) {}, 204},
++		{"host only", "/files", func(_ *Handler, r *http.Request) { r.Header.Del("E2b-Sandbox-Id"); r.Header.Del("E2b-Sandbox-Port") }, 204},
++		{"headers only", "/files", func(_ *Handler, r *http.Request) { r.Host = "127.0.0.1:8080" }, 204},
++		{"host case, port and root dot", "/files", func(_ *Handler, r *http.Request) { r.Host = "49983-SBX-1.E2B.test.:443" }, 204},
++		{"untested envd method", "/process.Process/Unknown", func(*Handler, *http.Request) {}, 204},
++		{"no selector", "/files", func(_ *Handler, r *http.Request) {
++			r.Host = "example.test"
++			r.Header.Del("E2b-Sandbox-Id")
++			r.Header.Del("E2b-Sandbox-Port")
++		}, 400},
++		{"header without port", "/files", func(_ *Handler, r *http.Request) { r.Header.Del("E2b-Sandbox-Port") }, 400},
++		{"repeated header", "/files", func(_ *Handler, r *http.Request) {
++			r.Header.Add("E2b-Sandbox-Id", "sbx-2")
++			r.Header.Add("E2b-Sandbox-Port", "49983")
++		}, 400},
++		{"host names another sandbox", "/files", func(_ *Handler, r *http.Request) { r.Host = "49983-sbx-2.e2b.test" }, 400},
++		{"host names another port", "/files", func(_ *Handler, r *http.Request) { r.Host = "8080-sbx-1.e2b.test" }, 400},
++		{"nested host label", "/files", func(_ *Handler, r *http.Request) { r.Host = "49983-sbx-1.extra.e2b.test" }, 400},
++		{"another port", "/files", func(_ *Handler, r *http.Request) { r.Host = "x"; r.Header.Set("E2b-Sandbox-Port", "8080") }, 403},
++		{"missing token", "/files", func(_ *Handler, r *http.Request) { r.Header.Del("X-Access-Token") }, 401},
++		{"wrong token", "/files", func(_ *Handler, r *http.Request) { r.Header.Set("X-Access-Token", strings.Repeat("0", 64)) }, 401},
++		{"repeated token", "/files", func(_ *Handler, r *http.Request) {
++			r.Header.Add("X-Access-Token", r.Header.Get("X-Access-Token"))
++		}, 401},
++		{"token of another sandbox", "/files", func(h *Handler, r *http.Request) {
++			token, _ := h.tokens.Derive("sbx-2")
++			r.Header.Set("X-Access-Token", token)
++		}, 401},
++		{"signed URL without token", "/files?path=/a&signature=v1_x", func(_ *Handler, r *http.Request) { r.Header.Del("X-Access-Token") }, 401},
++		{"init", "/init", func(*Handler, *http.Request) {}, 403},
++		{"init with extra slashes", "//init/", func(*Handler, *http.Request) {}, 403},
++		{"escaped init", "/%69nit", func(*Handler, *http.Request) {}, 403},
++		{"upgrade", "/upgrade", func(*Handler, *http.Request) {}, 403},
++		{"freeze", "/freeze", func(*Handler, *http.Request) {}, 403},
++		{"unfreeze", "/unfreeze", func(*Handler, *http.Request) {}, 403},
++		{"collapse", "/collapse", func(*Handler, *http.Request) {}, 403},
++		{"fsfreeze", "/fsfreeze", func(*Handler, *http.Request) {}, 403},
++		{"fsthaw", "/fsthaw", func(*Handler, *http.Request) {}, 403},
++		{"dot segment", "/files/../../other", func(*Handler, *http.Request) {}, 400},
++		{"escaped dot segment", "/files/%2e%2e%2f%2e%2e/other", func(*Handler, *http.Request) {}, 400},
++		{"backslash dot segment", "/files%5c..%5cinit", func(*Handler, *http.Request) {}, 400},
++		{"connect method", "/files", func(_ *Handler, r *http.Request) { r.Method = http.MethodConnect }, 400},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			var hits atomic.Int32
++			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++				hits.Add(1)
++				w.WriteHeader(204)
++			}))
++			defer upstream.Close()
++			h, b := newFixture(t, upstream.URL)
++			r := newRequest(t, h, http.MethodPost, tt.target, sandboxID, nil)
++			tt.change(h, r)
++			requireStatus(t, serve(h, r), tt.want)
++			if admitted := tt.want == 204; admitted != (hits.Load() == 1) || admitted != (b.readCount() == 1) {
++				t.Fatalf("upstream hits = %d, native reads = %d", hits.Load(), b.readCount())
++			}
++		})
++	}
++}
++
++func TestNativeStateDecidesAdmission(t *testing.T) {
++	past := time.Now().Add(-time.Second)
++	for _, tt := range []struct {
++		name    string
++		change  func(*fakeBackend, *native.Sandbox)
++		want    int
++		message string
++	}{
++		{"absent", func(b *fakeBackend, s *native.Sandbox) {
++			b.err = &native.CallError{Outcome: native.OutcomeDefiniteFailure, HTTPStatus: http.StatusNotFound}
++		}, 502, "was not found"},
++		{"terminated", func(_ *fakeBackend, s *native.Sandbox) { s.Status.State = native.StateTerminated }, 502, "was not found"},
++		{"expired", func(_ *fakeBackend, s *native.Sandbox) { s.ExpiresAt = &past }, 502, "was not found"},
++		{"expired and stopping", func(_ *fakeBackend, s *native.Sandbox) {
++			s.Status.State = native.StateStopping
++			s.ExpiresAt = &past
++		}, 502, "was not found"},
++		{"expired and paused", func(_ *fakeBackend, s *native.Sandbox) {
++			s.Status.State = native.StatePaused
++			s.ExpiresAt = &past
++		}, 502, "was not found"},
++		{"not created by this adapter", func(_ *fakeBackend, s *native.Sandbox) { s.Metadata = nil }, 502, "was not found"},
++		{"stopping", func(_ *fakeBackend, s *native.Sandbox) { s.Status.State = native.StateStopping }, 503, "not ready"},
++		{"stopping without expiration", func(_ *fakeBackend, s *native.Sandbox) {
++			s.Status.State = native.StateStopping
++			s.ExpiresAt = nil
++		}, 503, "not ready"},
++		{"paused", func(_ *fakeBackend, s *native.Sandbox) { s.Status.State = native.StatePaused }, 503, "not ready"},
++		{"failed", func(_ *fakeBackend, s *native.Sandbox) { s.Status.State = native.StateFailed }, 503, "not ready"},
++		{"no expiration", func(_ *fakeBackend, s *native.Sandbox) { s.ExpiresAt = nil }, 503, "not ready"},
++		{"another ID", func(_ *fakeBackend, s *native.Sandbox) { s.ID = "sbx-2" }, 503, "could not be confirmed"},
++		{"backend failure", func(b *fakeBackend, _ *native.Sandbox) { b.err = errors.New("unavailable") }, 503, "could not be confirmed"},
++		{"no endpoint", func(b *fakeBackend, _ *native.Sandbox) { b.endpoints = nil }, 503, "could not be confirmed"},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			h, b := newFixture(t, "http://127.0.0.1:1")
++			b.set(func(b *fakeBackend) {
++				sbx := b.sandboxes[sandboxID]
++				tt.change(b, &sbx)
++				b.sandboxes[sandboxID] = sbx
++			})
++			w := serve(h, newRequest(t, h, http.MethodGet, "/health", sandboxID, nil))
++			requireStatus(t, w, tt.want)
++			if !strings.Contains(w.Body.String(), tt.message) {
++				t.Fatalf("body = %s", w.Body)
++			}
++			if strings.HasPrefix(tt.name, "expired") && b.endpointReadCount() != 0 {
++				t.Fatalf("endpoint reads for %s = %d, want 0", tt.name, b.endpointReadCount())
++			}
++			if err := h.Open(t.Context(), record(sandboxID)); err == nil {
++				t.Fatal("Open succeeded")
++			}
++			requireStatus(t, serve(h, newRequest(t, h, http.MethodGet, "/health", sandboxID, nil)), 502)
++		})
++	}
++}
++
++func TestForwardingPreservesRequestsAndResponses(t *testing.T) {
++	var got *http.Request
++	var body []byte
++	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		got = r
++		body, _ = io.ReadAll(r.Body)
++		w.Header().Set("Trailer", "Grpc-Status")
++		w.Header().Set("X-Envd-Version", "0.8.0")
++		w.Header().Set("Content-Encoding", "gzip")
++		w.WriteHeader(http.StatusTeapot)
++		_, _ = w.Write([]byte{0x1f, 0x8b, 0, 0xff})
++		w.Header().Set("Grpc-Status", "0")
++	}))
++	defer upstream.Close()
++	h, _ := newFixture(t, upstream.URL+"/route/signed%2Fvalue?scope=a")
++	front := httptest.NewServer(h)
++	defer front.Close()
++
++	r := newRequest(t, h, http.MethodPost, "/files/a%2Fb%20c", sandboxID, nil)
++	req, err := http.NewRequest(r.Method, front.URL+"/files/a%2Fb%20c?path=/a;b&x=%zz", strings.NewReader("bin\x00\xffary"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	req.Host, req.Header = r.Host, r.Header
++	for name, value := range map[string]string{
++		"Authorization": "Basic dXNlcjo=", "Connect-Protocol-Version": "1", "X-API-KEY": "test-adapter-key",
++		"OpenSandbox-Ingress-To": "spoofed", "Open-Sandbox-Api-Key": "spoofed", "OpenSandbox-Secure-Access": "spoofed",
++		"X-Fast-Sandbox-Route-Credential": "spoofed", "X-Forwarded-Host": "spoofed", "Connection": "Upgrade", "Upgrade": "h2c",
++	} {
++		req.Header.Set(name, value)
++	}
++	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
++	resp, err := client.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() { _ = resp.Body.Close() }()
++	reply, err := io.ReadAll(resp.Body)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	if want := "/route/signed%2Fvalue/files/a%2Fb%20c?scope=a&path=/a;b&x=%zz"; got.RequestURI != want || got.Method != http.MethodPost {
++		t.Errorf("upstream request = %s %s, want POST %s", got.Method, got.RequestURI, want)
++	}
++	if string(body) != "bin\x00\xffary" || "http://"+got.Host != upstream.URL {
++		t.Errorf("upstream body = %q, host = %q", body, got.Host)
++	}
++	for name, want := range map[string]string{
++		"Authorization": "Basic dXNlcjo=", "Connect-Protocol-Version": "1", "X-Access-Token": r.Header.Get("X-Access-Token"),
++		"OpenSandbox-Ingress-To": "signed-sbx-1", "Open-Sandbox-Api-Key": "", "OpenSandbox-Secure-Access": "",
++		"X-Fast-Sandbox-Route-Credential": "", "X-API-KEY": "", "X-Forwarded-Host": "", "X-Forwarded-For": "", "Upgrade": "", "Accept-Encoding": "",
++	} {
++		if values := got.Header.Values(name); strings.Join(values, ",") != want {
++			t.Errorf("upstream %s = %q, want %q", name, values, want)
++		}
++	}
++	if resp.StatusCode != http.StatusTeapot || string(reply) != "\x1f\x8b\x00\xff" ||
++		resp.Header.Get("X-Envd-Version") != "0.8.0" || resp.Header.Get("Content-Encoding") != "gzip" || resp.Trailer.Get("Grpc-Status") != "0" {
++		t.Errorf("response = %d %q, headers = %v, trailers = %v", resp.StatusCode, reply, resp.Header, resp.Trailer)
++	}
++}
++
++func TestRequestIsNeverReplayed(t *testing.T) {
++	for _, method := range []string{http.MethodGet, http.MethodPost} {
++		t.Run(method, func(t *testing.T) {
++			var hits atomic.Int32
++			upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
++				if hits.Add(1) > 1 {
++					panic(http.ErrAbortHandler) // The request arrived, but its response is lost.
++				}
++			}))
++			defer upstream.Close()
++			h, _ := newFixture(t, upstream.URL)
++			requireStatus(t, serve(h, newRequest(t, h, method, "/files", sandboxID, nil)), 200)
++			r := newRequest(t, h, method, "/files", sandboxID, nil)
++			r.Header.Set("Idempotency-Key", "key")
++			w := serve(h, r)
++			requireStatus(t, w, 502)
++			if hits.Load() != 2 || strings.Contains(w.Body.String(), "was not found") {
++				t.Fatalf("hits = %d, body = %s", hits.Load(), w.Body)
++			}
++		})
++	}
++}
++
++func TestNewRejectsIncompleteOptions(t *testing.T) {
++	cfg := testConfig(t, nil)
++	invalid := *cfg
++	invalid.HMACKeyVersion = ""
++	for name, opts := range map[string]Options{
++		"no config": {Native: &fakeBackend{}}, "no native": {Config: cfg}, "invalid config": {Config: &invalid, Native: &fakeBackend{}},
++	} {
++		if _, err := New(opts); err == nil {
++			t.Errorf("%s: New succeeded", name)
++		}
++	}
++}
++
++func record(id string) adapter.AdmissionRecord {
++	return adapter.AdmissionRecord{SandboxID: id, TemplateRevision: "base.rev-1", EnvdVersion: "0.8.0", Initialized: true}
++}
+diff --git a/components/e2b-shim/pkg/router/stream_test.go b/components/e2b-shim/pkg/router/stream_test.go
+new file mode 100644
+index 000000000..aac81c53e
+--- /dev/null
++++ b/components/e2b-shim/pkg/router/stream_test.go
+@@ -0,0 +1,243 @@
++// Copyright 2026 The OpenSandbox Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package router
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/alibaba/opensandbox/e2b-shim/internal/fakeenvd"
++	"github.com/alibaba/opensandbox/e2b-shim/internal/fakenative"
++	"github.com/alibaba/opensandbox/e2b-shim/pkg/adapter"
++	"github.com/alibaba/opensandbox/e2b-shim/pkg/envdinit"
++	"github.com/alibaba/opensandbox/e2b-shim/pkg/native"
++)
++
++const waitLimit = 5 * time.Second
++
++func await(t *testing.T, what string, done <-chan struct{}) {
++	t.Helper()
++	select {
++	case <-done:
++	case <-time.After(waitLimit):
++		t.Fatalf("timed out waiting for %s", what)
++	}
++}
++
++// waitStalled waits until a peer that never reads has blocked the writer.
++func waitStalled(t *testing.T, written *atomic.Int64) {
++	t.Helper()
++	for deadline, last := time.Now().Add(waitLimit), int64(-1); ; {
++		time.Sleep(100 * time.Millisecond)
++		now := written.Load()
++		if now > 0 && now == last {
++			return
++		}
++		if last = now; time.Now().After(deadline) {
++			t.Fatal("writer never blocked")
++		}
++	}
++}
++
++// TestCloseInterruptsConnections uses real connections, because a canceled
++// request context alone does not unblock reads from or writes to a client.
++func TestCloseInterruptsConnections(t *testing.T) {
++	for _, h2c := range []bool{false, true} {
++		for _, kind := range []string{"download", "client does not read", "upload"} {
++			t.Run(map[bool]string{false: "HTTP1 ", true: "h2c "}[h2c]+kind, func(t *testing.T) {
++				started, ended := make(chan struct{}), make(chan struct{})
++				var written atomic.Int64
++				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++					defer close(ended)
++					if r.ProtoMajor != 1 {
++						t.Errorf("upstream protocol = %s", r.Proto)
++					}
++					switch kind {
++					case "download":
++						_, _ = io.WriteString(w, "ready")
++						_ = http.NewResponseController(w).Flush()
++						close(started)
++						<-r.Context().Done()
++					case "client does not read":
++						close(started)
++						for chunk := make([]byte, 64<<10); ; {
++							n, err := w.Write(chunk)
++							if err != nil {
++								return
++							}
++							written.Add(int64(n))
++						}
++					case "upload":
++						_, _ = io.ReadFull(r.Body, make([]byte, len("ready")))
++						close(started)
++						_, _ = io.Copy(io.Discard, r.Body)
++					}
++				}))
++				defer upstream.Close()
++				h, _ := newFixture(t, upstream.URL)
++				front := httptest.NewUnstartedServer(h)
++				front.Config.Protocols = new(http.Protocols)
++				front.Config.Protocols.SetHTTP1(!h2c)
++				front.Config.Protocols.SetUnencryptedHTTP2(h2c)
++				front.Start()
++				defer front.Close()
++
++				proceed := make(chan struct{})
++				var body io.Reader
++				if kind == "upload" {
++					reader, writer := io.Pipe()
++					go func() {
++						_, _ = io.WriteString(writer, "ready")
++						<-proceed // net/http waits for the body before it reports a lost connection.
++						_ = writer.Close()
++					}()
++					body = reader
++				}
++				r := newRequest(t, h, http.MethodPost, front.URL+"/stream", sandboxID, body)
++				r.RequestURI = ""
++				client := &http.Client{Transport: &http.Transport{Protocols: front.Config.Protocols}}
++				result := make(chan error, 1)
++				go func() {
++					resp, err := client.Do(r)
++					if err == nil {
++						defer func() { _ = resp.Body.Close() }()
++						if kind == "client does not read" {
++							<-proceed
++						}
++						_, err = io.Copy(io.Discard, resp.Body)
++					}
++					result <- err
++				}()
++				await(t, "stream start", started)
++				if kind == "client does not read" {
++					waitStalled(t, &written)
++				}
++
++				if err := h.Close(t.Context(), sandboxID); err != nil {
++					t.Fatal(err)
++				}
++				await(t, "upstream to end", ended)
++				close(proceed)
++				select {
++				case err := <-result:
++					if err == nil {
++						t.Fatal("interrupted stream looked complete to the client")
++					}
++				case <-time.After(waitLimit):
++					t.Fatal("client was not interrupted")
++				}
++			})
++		}
++	}
++}
++
++// deleteGuard fails a native deletion that is sent while requests are active.
++type deleteGuard struct {
++	native.Lifecycle
++	router *Handler
++}
++
++func (g *deleteGuard) DeleteSandbox(ctx context.Context, id string) error {
++	g.router.mu.Lock()
++	a := g.router.admissions[id]
++	active := a == nil || a.denied == nil || a.active != 0
++	g.router.mu.Unlock()
++	if active {
++		return errors.New("native deletion before access was revoked")
++	}
++	return g.Lifecycle.DeleteSandbox(ctx, id)
++}
++
++// TestLifecycleWithAdapter runs the merged adapter, native client and envd
++// initializer with the router against local servers.
++func TestLifecycleWithAdapter(t *testing.T) {
++	backend := fakenative.New(fakenative.Config{
++		APIKey: "test-native-key", BasePath: "/v1",
++		DefaultTemplates: []fakenative.TemplateSpec{{ID: "native-base", Ready: true, InitialState: native.StateRunning}},
++	})
++	nativeServer := httptest.NewServer(backend.Handler())
++	defer nativeServer.Close()
++	streaming := make(chan struct{})
++	envd := http.NewServeMux()
++	envd.Handle("/", fakeenvd.New(fakeenvd.Config{}))
++	envd.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
++		_ = http.NewResponseController(w).Flush()
++		close(streaming)
++		<-r.Context().Done()
++	})
++	envdServer := httptest.NewServer(envd)
++	defer envdServer.Close()
++	backend.SetEndpoint(sandboxID, adapter.EnvdPort, native.Endpoint{URL: strings.TrimPrefix(envdServer.URL, "http://")})
++
++	cfg := testConfig(t, map[string]string{"E2B_SHIM_NATIVE_API_URL": nativeServer.URL + "/v1"})
++	client, err := native.NewClient(native.ClientConfig{BaseURL: cfg.NativeAPIURL, APIKey: cfg.NativeAPIKey})
++	if err != nil {
++		t.Fatal(err)
++	}
++	h, err := New(Options{Config: cfg, Native: client})
++	if err != nil {
++		t.Fatal(err)
++	}
++	control, err := adapter.New(adapter.Options{
++		Config: cfg, Native: &deleteGuard{client, h}, Initializer: envdinit.New(nil), Admission: h,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	call := func(method, path, body string) *httptest.ResponseRecorder {
++		r := httptest.NewRequest(method, cfg.CompatPrefix+path, strings.NewReader(body))
++		r.Header.Set("X-API-KEY", "test-adapter-key")
++		w := httptest.NewRecorder()
++		control.ServeHTTP(w, r)
++		return w
++	}
++	data := func(target string) *http.Request {
++		return newRequest(t, h, http.MethodGet, target, sandboxID, nil)
++	}
++
++	requireStatus(t, serve(h, data("/metrics")), 502) // Not created yet.
++	w := call(http.MethodPost, "/v2/sandboxes", `{"templateID":"base"}`)
++	requireStatus(t, w, 201)
++	var created struct{ SandboxID, EnvdAccessToken string }
++	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
++		t.Fatal(err)
++	}
++	if created.SandboxID != sandboxID || created.EnvdAccessToken != data("/").Header.Get("X-Access-Token") {
++		t.Fatalf("created = %+v", created)
++	}
++	requireStatus(t, serve(h, data("/metrics")), 200)
++
++	done := make(chan struct{})
++	r := data("/stream")
++	go func() {
++		defer close(done)
++		serve(h, r)
++	}()
++	await(t, "stream start", streaming)
++	requireStatus(t, call(http.MethodDelete, "/sandboxes/"+sandboxID, ""), 204)
++	await(t, "stream end", done)
++	requireStatus(t, serve(h, data("/metrics")), 502)
++	if stats := backend.Stats(); stats.Create != 1 || stats.Delete != 1 || stats.ActiveSandboxes != 0 {
++		t.Fatalf("native = %+v", stats)
++	}
++}
