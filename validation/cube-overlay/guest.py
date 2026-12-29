@@ -154,6 +154,9 @@ def wait_guest(proc, need, limit):
 
 
 def start(tag, boot):
+    assert os.geteuid() != 0
+    assert os.stat("/dev/kvm").st_gid == os.getegid()
+    os.close(os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC))
     cmd = [
         str(VMM),
         "--log-stderr",

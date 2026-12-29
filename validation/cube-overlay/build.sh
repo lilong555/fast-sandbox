@@ -3,10 +3,7 @@ set -euo pipefail
 d="$GITHUB_WORKSPACE/checks/validation/cube-overlay"
 test "$RUNNER_ENVIRONMENT" = github-hosted
 test -c /dev/kvm
-if ! test -w /dev/kvm; then
-    sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-fi
-test -r /dev/kvm && test -w /dev/kvm
+test "$(stat -c %G /dev/kvm)" = kvm
 cd "$GITHUB_WORKSPACE/source/hypervisor"
 cargo build --locked -q -p cube-hypervisor --bin cube-hypervisor
 test -x target/debug/cube-hypervisor

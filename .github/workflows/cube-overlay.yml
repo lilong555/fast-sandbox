@@ -2,7 +2,7 @@ name: Check CubeSandbox XFS memory restore on bbd2552f (kvm)
 'on':
   push:
     branches:
-    - validation/cube-kvm-bbd2552f-a
+    - validation/cube-kvm-bbd2552f-b
 permissions:
   contents: read
 jobs:
@@ -65,7 +65,7 @@ jobs:
 
         d="$GITHUB_WORKSPACE/checks/validation/cube-overlay"
 
-        bash "$d/volume.sh" python3 -u "$d/guest.py"
+        bash "$d/volume.sh" bash "$d/kvm.sh"
 
         git -C source diff --exit-code HEAD
 
