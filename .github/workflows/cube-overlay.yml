@@ -2,7 +2,7 @@ name: Check CubeSandbox XFS memory restore on bbd2552f (limits)
 'on':
   push:
     branches:
-    - validation/cube-limits-bbd2552f-a
+    - validation/cube-limits-bbd2552f-b
 permissions:
   contents: read
 jobs:

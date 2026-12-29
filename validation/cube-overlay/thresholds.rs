@@ -119,7 +119,12 @@ mod xfs_limits {
         assert_eq!(page, 4096);
         let buf = vec![0xb5u8; CHUNK];
         {
-            let mut base = File::create(&template).unwrap();
+            let mut base = OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&template)
+                .unwrap();
             for _ in 0..(SIZE / CHUNK as u64) {
                 base.write_all(&buf).unwrap();
             }
