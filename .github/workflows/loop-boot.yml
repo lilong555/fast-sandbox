@@ -1,0 +1,27 @@
+name: Two guest reboots with the generated XFS unit inside an offline KVM guest
+'on':
+  push:
+    branches:
+    - validation/loop-boot-c1a41a9c-a
+permissions:
+  contents: read
+jobs:
+  boot:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/loop-lifecycle
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        repository: opensandbox-group/OpenSandbox
+        path: server
+        ref: c1a41a9cee75e47d230f739c751a33b0f6704de3
+        sparse-checkout: scripts/fast-sandbox-state-root-setup.sh
+        sparse-checkout-cone-mode: false
+    - name: Boot on the root filesystem and with a dedicated /var volume, restarting twice in each layout
+      run: bash validation/loop-lifecycle/boot-kvm.sh
