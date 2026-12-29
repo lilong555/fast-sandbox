@@ -1,0 +1,30 @@
+diff --git a/crates/network/lib/engine/dns/forwarder.rs b/crates/network/lib/engine/dns/forwarder.rs
+index 8453aca35d23179dab3fe4c637e935bc07b03666..df4f1cc28d826b2ecc43bc342a1c10809f750ddb 100644
+--- a/crates/network/lib/engine/dns/forwarder.rs
++++ b/crates/network/lib/engine/dns/forwarder.rs
+@@ -316,7 +316,7 @@ impl DnsForwarder {
+             response = complete;
+         }
+         if response.metadata.truncation {
+-            return false;
++            return BindingRevalidation::Failed;
+         }
+ 
+         let Some((addresses, ttl)) =
+diff --git a/crates/network/lib/engine/secrets/handler.rs b/crates/network/lib/engine/secrets/handler.rs
+index f633f5637547355b423acb5489c468d999b86f52..016e5a02c5fcde5835365098254e00f337c6aacd 100644
+--- a/crates/network/lib/engine/secrets/handler.rs
++++ b/crates/network/lib/engine/secrets/handler.rs
+@@ -668,7 +668,11 @@ impl SecretsHandler {
+             .strip_prefix('[')
+             .and_then(|host| host.strip_suffix(']'))
+             .unwrap_or(sni);
+-        let identity = SecretHostIdentity { guest_ip, shared };
++        let identity = SecretHostIdentity {
++            guest_ip,
++            shared,
++            tls_sni: true,
++        };
+         let has_binding = |patterns: &[HostPattern]| {
+             patterns
+                 .iter()

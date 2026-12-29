@@ -1,0 +1,27 @@
+{
+  "tag": {
+    "sha": "0d33a45a4f2aaea690da2aeef0d5b8a81317dbd0",
+    "tree": "afe45c42b716051e2c2a5b54dfb7b60cb6b612a3"
+  },
+  "base": "2eb80f4043f273e0c46b5a0fe3fea5a5d2dc14d1",
+  "base_tree": "b1ee5e0e074407f28cd560296bad3005ba426336",
+  "pr": "9a1b8e208eeeaa4af01527e6faaa487799b95449",
+  "peer": "d5f46580f5553dd3a541c6da4402a5a3e0d5ca25",
+  "parent": "181904cde7ac3a9565adb33e9b909470b4c773b2",
+  "solo": "82cdb766a0911ce0e92a2aec91770375fd9684bc",
+  "peer_only": "8bf067f3cdfb02212a29c61528743a42b851f2d7",
+  "joint": "cce9c08a7efaa79751efc5f943d99523c4791406",
+  "paired": "284cb9567752d75f616de6bbbefdf42d9cac527f",
+  "original_sha256": "94ec12cabaf7426e420ca648791eb827e0d532218ca4060bb90d808d40a0e3a5",
+  "join_sha256": "fab33fd8525c3bf0a1674f06028786ba326a1b2b920e8f50a0a1181c17ee0dfb",
+  "bun": {
+    "assets": [
+      {
+        "browser_download_url": "https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-x64.zip",
+        "digest": "sha256:a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e",
+        "name": "bun-linux-x64.zip"
+      }
+    ],
+    "tag_name": "bun-v1.5.0"
+  }
+}
