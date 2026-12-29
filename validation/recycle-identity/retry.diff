@@ -1,0 +1,85 @@
+diff --git a/kubernetes/internal/controller/recycle/restart/restart_default.go b/kubernetes/internal/controller/recycle/restart/restart_default.go
+index 625c6c542..97c4e7f3e 100644
+--- a/kubernetes/internal/controller/recycle/restart/restart_default.go
++++ b/kubernetes/internal/controller/recycle/restart/restart_default.go
+@@ -197,10 +197,23 @@ func (h *defaultRestartHandler) TryRestart(ctx context.Context, pool *sandboxv1a
+ 	cfg := parseConfig(ctx, annotations)
+ 
+ 	// If no annotation exists yet, or the existing record belongs to a different sandbox,
+-	// initialize a new restart record and issue the first restart attempt.
++	// initialize a new restart record. When replacing a record left by a previous sandbox
++	// on a reused pod while that restart is still pending, carry its retry bookkeeping
++	// over: otherwise the fresh record has no lastRetryTime (so retryInterval is skipped
++	// and `kill 1` is re-issued immediately on every sandbox-ID change) and the retry
++	// budget restarts from zero. A completed previous restart (its recorded containers
++	// already restarted) starts the new sandbox with a fresh budget and no interval delay.
+ 	info, err := h.loadInfo(pod)
+ 	if err != nil || info.ID != opts.ID {
++		var previous *restartInfo
++		if err == nil {
++			previous = info
++		}
+ 		info = h.initInfo(cfg, pod, opts)
++		if previous != nil && h.evalState(pod, previous) != StateSucceeded {
++			info.LastRetryTime = previous.LastRetryTime
++			info.RetryCount = previous.RetryCount
++		}
+ 		if err := h.persistInfo(ctx, pod, info); err != nil {
+ 			return nil, fmt.Errorf("failed to initialize restart record: %w", err)
+ 		}
+diff --git a/kubernetes/internal/controller/recycle/restart/restart_default_test.go b/kubernetes/internal/controller/recycle/restart/restart_default_test.go
+index 529f0df1f..a6e0c1f3c 100644
+--- a/kubernetes/internal/controller/recycle/restart/restart_default_test.go
++++ b/kubernetes/internal/controller/recycle/restart/restart_default_test.go
+@@ -404,6 +404,51 @@ func TestTryRestart(t *testing.T) {
+ 			wantState: StateRestarting,
+ 			wantExecd: 1,
+ 		},
++		{
++			// A pod reused by a new sandbox keeps the previous attempt's timestamp, so
++			// the new sandbox cannot bypass retryInterval with an immediate `kill 1`.
++			name: "StaleRecord_DifferentID_HonorsRetryInterval",
++			pod: podWithRecord(
++				newRunningPod("pod1", "docker://old"),
++				&restartInfo{ID: "other-sbx", StartTime: "2026-01-01T00:00:00Z",
++					Containers:    map[string]string{"c0": "docker://old"},
++					RetryCount:    1,
++					LastRetryTime: time.Now().Format(time.RFC3339)},
++			),
++			wantState: StateRestarting,
++			wantExecd: 0,
++		},
++		{
++			// A pod reused by a new sandbox inherits the retry budget: once it is
++			// exhausted the handler reports failure so the recycler deletes the pod
++			// instead of restarting the same containers forever.
++			name: "StaleRecord_DifferentID_PreservesRetryBudget",
++			pod: podWithRecord(
++				newRunningPod("pod1", "docker://old"),
++				&restartInfo{ID: "other-sbx", StartTime: "2026-01-01T00:00:00Z",
++					Containers:    map[string]string{"c0": "docker://old"},
++					RetryCount:    int(DefaultMaxRetries),
++					LastRetryTime: time.Now().Add(-2 * DefaultRetryInterval).Format(time.RFC3339)},
++			),
++			wantState: StateFailed,
++			wantExecd: 0,
++		},
++		{
++			// A previous restart that already completed (container ID changed) must not
++			// charge its retry count or timestamp to the next sandbox: otherwise healthy
++			// pods would eventually fail once the accumulated count reaches maxRetries,
++			// and a release within the old interval would be delayed.
++			name: "StaleRecord_DifferentID_CompletedRestartStartsFresh",
++			pod: podWithRecord(
++				newRunningPod("pod1", "docker://new"),
++				&restartInfo{ID: "other-sbx", StartTime: "2026-01-01T00:00:00Z",
++					Containers:    map[string]string{"c0": "docker://old"},
++					RetryCount:    int(DefaultMaxRetries),
++					LastRetryTime: time.Now().Format(time.RFC3339)},
++			),
++			wantState: StateRestarting,
++			wantExecd: 1,
++		},
+ 		{
+ 			// Retry interval has elapsed after a previous failed attempt: handler execs again.
+ 			name: "RetryIntervalElapsed_Retries",
