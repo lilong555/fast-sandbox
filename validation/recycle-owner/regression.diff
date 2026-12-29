@@ -1,0 +1,53 @@
+diff --git a/kubernetes/internal/controller/pool_restart_recycle_test.go b/kubernetes/internal/controller/pool_restart_recycle_test.go
+index 516ccc166..c55b4b70d 100644
+--- a/kubernetes/internal/controller/pool_restart_recycle_test.go
++++ b/kubernetes/internal/controller/pool_restart_recycle_test.go
+@@ -288,3 +288,48 @@ func TestPoolRestartRecycleTerminalPhasePodFallsBackToDelete(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestRestartRecycleDistinguishesRecreatedBatchSandbox(t *testing.T) {
++	ctx := context.Background()
++	pool := recycleGuardTestPool(sandboxv1alpha1.RecycleTypeRestart)
++	pod := recycleGuardTestPod(t, pool, "worker")
++	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
++		Name: "app", ContainerID: "containerd://one",
++		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
++	}}
++	var attempts atomic.Int32
++	exec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
++		if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/exec") {
++			attempts.Add(1)
++		}
++		http.Error(w, "stub", http.StatusNotImplemented)
++	}))
++	t.Cleanup(exec.Close)
++
++	// Each owner releases the same Pod and can finish only after its own restart.
++	for i, next := range []string{"containerd://two", "containerd://three"} {
++		now := metav1.Now()
++		sbx := terminatingPoolSandbox("work", pool.Name, &now)
++		sbx.UID = []types.UID{"first", "second"}[i]
++		setSandboxAllocation(sbx, sandboxAllocation{PoolRef: pool.Name, Pods: []string{pod.Name}})
++		r := newRecycleGuardTestReconciler(pool, sbx, pod)
++		r.RestConfig = &rest.Config{Host: exec.URL}
++
++		release := func() recycleOutcome {
++			t.Helper()
++			out, err := r.doRecycle(ctx, pool, []*corev1.Pod{pod}, map[string][]string{sbx.Name: {pod.Name}}, nil)
++			require.NoError(t, err)
++			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pod), pod))
++			return out
++		}
++		result := release()
++		require.True(t, result.inProgress, "new BatchSandbox UID %q needs a restart", sbx.UID)
++		require.True(t, release().inProgress)
++		require.EqualValues(t, i+1, attempts.Load(), "a pending restart must not issue a duplicate exec")
++
++		pod.Status.ContainerStatuses[0].ContainerID = next
++		require.NoError(t, r.Status().Update(ctx, pod))
++		require.Equal(t, []string{pod.Name}, release().succeeded[sbx.Name])
++		require.EqualValues(t, i+1, attempts.Load())
++	}
++}
