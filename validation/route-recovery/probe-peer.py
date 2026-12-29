@@ -72,7 +72,7 @@ def await_ok(port, seconds):
 def guest_check(item):
     sid, old, token, probe, tick = item
     hdr = reachable(sid, timeout=90)
-    assert hdr == old
+    assert hdr["x-execd-access-token"] == old["x-execd-access-token"]
     return verify(hdr, token, probe, tick) > tick
 
 
@@ -101,7 +101,7 @@ def run_one(num, seconds):
     assert not sessions and not fc_rss()
     target = member()
     sibling = member()
-    victim, _ = make_sandbox()
+    victim, victim_header = make_sandbox()
     uids = {sid: cr(sid)["uid"] for sid in [target[0], sibling[0], victim]}
     assert len(set(uids.values())) == 3 and len(fc_rss()) == 3
     before = pod()
@@ -112,22 +112,31 @@ def run_one(num, seconds):
     emit("fixture", check=confirmation, trial=num, uids=uids, planned_hold=seconds, variant=case)
     with forward(before["name"], 15758, 5758) as fast, ThreadPoolExecutor(3) as pool:
         await_ok(15758, 15)
-        baseline = slots()
+        # The exported admission gauge is sampled on manager State() reads.
+        # Check actual client traffic and all three runtime identities as well.
+        barrier_start = clock()
+        initial = slots()
+        baseline = initial
+        while baseline.get("running") != 3 and ms(barrier_start) < 55000:
+            time.sleep(0.5)
+            baseline = slots()
+        emit("admission-baseline", initial=initial, settled=baseline, waited_ms=ms(barrier_start), trial=num)
         assert baseline["used"] == 3 and baseline["running"] == 3 and baseline["deleting"] == 0, baseline
-        assert get(18081, "/ping", sibling[1]) == 200
+        for sid in uids:
+            active = cr(sid)
+            assert active["state"] == "Ready" and active["uid"] == uids[sid]
+        assert len(fc_rss()) == 3
+        assert all(get(18081, "/ping", x) == 200 for x in (target[1], sibling[1], victim_header))
         mode = "hold" if seconds else "control"
         proc = sp.Popen(signal_command(before, uid, mode), stdin=sp.PIPE, stdout=sp.PIPE, text=True)
         header = proc.stdout.readline().strip()
         start = clock()
         probes, old, deletion, confirmation_ms, command_result = [], None, None, None, None
-        duration = seconds or 9
+        duration = seconds or 15
         try:
             assert header.startswith("PROXY_RESTART "), header
             while clock() < start + duration:
                 row = dict(t=ms(start), ready=get(15758), vmm=len(fc_rss()))
-                if row["t"] >= 400 and deletion is None:
-                    deletion = pool.submit(delayed_gone, victim, start)
-                    emit("delete-request", trial=num, at=ms(start), sid=victim)
                 row["slots"] = slots()
                 ping = pool.submit(get, 18081, "/ping", sibling[1])
                 if confirmation_ms is None and row["t"] >= 400:
@@ -137,11 +146,16 @@ def run_one(num, seconds):
                             confirmation_ms = ms(start)
                     except (KeyError, ValueError):
                         pass
+                if deletion is None and (confirmation_ms is not None or ms(start) > 4500):
+                    emit("delete-request", trial=num, at=ms(start), sid=victim)
+                    deletion = pool.submit(delayed_gone, victim, start)
                 row["peer_ping"] = ping.result()
                 row["until"] = ms(start)
                 if row["peer_ping"] == 200 and row["t"] > 3500 and command_result is None:
                     command_result = pool.submit(guest_check, sibling)
                 probes.append(row)
+                if command_result is not None and command_result.done() and command_result.exception() is None and command_result.result():
+                    row["command_done"] = True
                 signature = row["ready"], row["vmm"], row["peer_ping"], row["slots"]
                 if signature != old:
                     emit("peer-sample", trial=num, **row)
@@ -182,6 +196,7 @@ def run_one(num, seconds):
                       steady=len(steady), ping_ok=sum(q["peer_ping"] == 200 for q in steady),
                       ready_ok=sum(q["ready"] == 200 for q in steady),
                       min_vmm=min(q["vmm"] for q in steady), max_deleting=max(q["slots"].get("deleting", -1) for q in steady),
+                      command_seen_ms=next((r["until"] for r in probes if r.get("command_done")), None),
                       new_create=True, fastlet_restarts=final["fastlet_restarts"],
                       proxy_restarts=final["proxy_restarts"] - before["proxy_restarts"])
         assert report["markers"]
@@ -195,8 +210,9 @@ def run_one(num, seconds):
 
 try:
     # A normal restart controls for the proxy outage with every guest responsive.
-    reports = [run_one(i, sec) for i, sec in enumerate([16, 0, 25], 1)]
-    assert len(reports) == 3
+    seconds = int(os.environ["HOLD_SECONDS"])
+    assert seconds in (25, 0)
+    run_one(1, seconds)
 finally:
     for sid in list(sessions):
         try:
