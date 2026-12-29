@@ -4,7 +4,8 @@ cd "$GITHUB_WORKSPACE/sglang"
 uv venv --python 3.12 "$RUNNER_TEMP/cpu"
 source "$RUNNER_TEMP/cpu/bin/activate"
 torch=$(grep -oE '"torch==[0-9.]+"' python/pyproject.toml | head -1 | tr -d '"')
-uv pip install --index-url https://download.pytorch.org/whl/cpu "$torch"
+vision=$(grep -oE '"torchvision==[0-9.]+"' python/pyproject.toml | head -1 | tr -d '"')
+uv pip install --index https://download.pytorch.org/whl/cpu "$torch" "$vision"
 uv pip install "transformers==5.19.0" "msgspec==0.23.0" "pillow<13" "openai==2.8.0" "meteorjson>=3.13,<4" \
     aiohttp attrs blake3 datasets fastapi filelock gguf grpcio httpx ijson jsonlines numpy packaging \
     prometheus-client protobuf psutil pybase64 pydantic python-multipart pyyaml pyzmq regex requests \
@@ -12,7 +13,7 @@ uv pip install "transformers==5.19.0" "msgspec==0.23.0" "pillow<13" "openai==2.8
     "triton==3.8.0" "sgl-eval==0.1.3" "ruff==0.15.1"
 uv pip install "openai-harmony==0.0.4" "partial-json-parser" "interegular" "llguidance>=1.7.6,<2.0.0" \
     ninja uvicorn colorama cloudpickle "anthropic>=0.20.0" aiofiles rich fire ormsgpack dill prometheus-client \
-    "sgl-deepseek-recipe==0.2.3" py-spy nest-asyncio tensorboard
+    "sgl-deepseek-recipe==0.2.3" py-spy nest-asyncio tensorboard "timm==1.0.25" "mistral-common>=1.11.5" "easydict" "soundfile==0.13.1" "blobfile==3.0.0"
 export PYTHONPATH="$PWD/python"
 export PYTHONDONTWRITEBYTECODE=1
 export OMP_NUM_THREADS=1

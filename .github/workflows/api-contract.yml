@@ -2,7 +2,7 @@ name: Registered CPU checks on regenerated deployment metadata
 'on':
   push:
     branches:
-    - validation/api-cpu-60d23a1e-a
+    - validation/api-cpu-60d23a1e-b
 permissions:
   contents: read
 jobs:
