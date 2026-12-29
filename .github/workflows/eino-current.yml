@@ -1,0 +1,31 @@
+name: CubeSandbox Eino integration on current deployment documentation
+'on':
+  push:
+    branches:
+    - validation/eino-docs-2a0659c3-a
+permissions:
+  contents: read
+jobs:
+  documentation:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: TencentCloud/CubeSandbox
+        ref: 2a0659c391158865a26e843a6107ee9a3aa9a8de
+        persist-credentials: false
+        fetch-depth: 100
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Verify the exact Eino commit and bilingual site on master
+      run: "set -euo pipefail\ntest \"$(git rev-parse HEAD)\" = 2a0659c391158865a26e843a6107ee9a3aa9a8de\ngit fetch --no-tags --depth=70 https://github.com/TencentCloud/CubeSandbox.git\
+        \ 6731fa22bafca6124e671881687ca29104e6181a\ntest \"$(git rev-parse FETCH_HEAD)\" = 6731fa22bafca6124e671881687ca29104e6181a\ntest \"$(git\
+        \ rev-list --count HEAD..FETCH_HEAD)\" = 1\ngit diff --binary HEAD...FETCH_HEAD | git apply --index -\ngit diff --cached --check\ntest\
+        \ \"$(git write-tree)\" = 1fd0780ebfe2799a41e07dd79bc9b43883c3d69b\ngit write-tree\ngit diff --cached --stat\ncd docs\nnpm ci --no-fund\
+        \ --no-audit\nnpm run docs:test\nnpm run docs:build\ncd ..\nbash docs/scripts/check-crawler-discovery.sh\ncd docs/.vitepress/dist\nfor\
+        \ prefix in guide zh/guide; do\n  test -s \"$prefix/integrations/eino.html\"\n  grep -Fq 'Eino' \"$prefix/integrations/eino.html\"\n \
+        \ grep -Eq 'href=\"([^\"]*/)?eino([.]html)?\"' \"$prefix/integrations/index.html\"\n  grep -Fq \"/$prefix/integrations/eino\" sitemap.xml\n\
+        \  grep -Fq \"/$prefix/integrations/eino.md\" llms.txt\n  echo \"EINO $prefix links, HTML and crawler indexes passed\"\ndone\n"
