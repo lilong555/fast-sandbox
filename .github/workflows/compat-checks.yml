@@ -1,0 +1,117 @@
+name: Generated API pre-commit and model server type checks
+'on':
+  push:
+    branches:
+    - validation/api-and-server-style-a
+permissions:
+  contents: read
+jobs:
+  api:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        sparse-checkout: validation/sglang-contract
+        persist-credentials: false
+    - uses: actions/checkout@v6
+      with:
+        repository: sgl-project/sglang
+        ref: 60d23a1ef6c6791cfe9a70d26666fe45c3f03a03
+        path: sglang
+        persist-credentials: false
+        fetch-depth: 2
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: Verify the generator output from run 52586453098
+      run: 'set -euo pipefail
+
+        mkdir -p "$RUNNER_TEMP/results"
+
+        cd validation/sglang-contract
+
+        sha256sum -c generated.sha256
+
+        cp generated.diff final.tree "$RUNNER_TEMP/results/"'
+    - name: Reconstruct the current PR against the pinned main commit
+      run: 'set -euo pipefail
+
+        bash validation/sglang-contract/prepare.sh consume'
+    - name: Run repository checks for the four affected paths
+      run: 'set -euo pipefail
+
+        cd sglang
+
+        python -m pip install -q pre-commit pyyaml tomli
+
+        export CARGO_BUILD_JOBS=3
+
+        export CARGO_NET_RETRY=4
+
+        export CARGO_PROFILE_DEV_DEBUG=0
+
+        tree=$(cat "$RUNNER_TEMP/results/final.tree")
+
+        test "$(git write-tree)" = "$tree"
+
+        base=$(git rev-parse HEAD)
+
+        test "$base" = 60d23a1ef6c6791cfe9a70d26666fe45c3f03a03
+
+        test "$RUNNER_ENVIRONMENT" = github-hosted
+
+        test "$GITHUB_REPOSITORY" = lilong555/fast-sandbox
+
+        temporary=$(git -c user.name="Validation" -c user.email="validation@localhost" commit-tree "$tree" -m "Local API check" -p
+        "$base")
+
+        git switch --quiet --detach "$temporary"
+
+        test "$(git rev-parse HEAD^)" = "$base"
+
+        test "$(git rev-parse ''HEAD^{tree}'')" = "$tree"
+
+        git diff --check HEAD^ HEAD
+
+        git diff --stat HEAD^ HEAD
+
+        git diff --name-only HEAD^ HEAD | cmp - "$RUNNER_TEMP/changed.txt"
+
+        echo "BASE_COMPARISON $base $tree"
+
+        mapfile -t touched < "$RUNNER_TEMP/changed.txt"
+
+        df -h /
+
+        pre-commit run --show-diff-on-failure --files "${touched[@]}"
+
+        git diff --exit-code HEAD
+
+        test "$(git write-tree)" = "$(cat "$RUNNER_TEMP/results/final.tree")"'
+  server:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        sparse-checkout: validation/server-rollback
+        persist-credentials: false
+    - uses: actions/checkout@v6
+      with:
+        repository: ggml-org/llama.cpp
+        ref: 333ab2e26dcde7a169f85dade54aa1de3845265d
+        path: server
+        persist-credentials: false
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.11'
+    - uses: editorconfig-checker/action-editorconfig-checker@840e866d93b8e032123c23bac69dece044d4d84c
+      with:
+        version: v3.0.3
+    - name: Install YAML reader
+      run: python -m pip install -q pyyaml
+    - name: Check model names, EditorConfig and Python typing
+      run: bash validation/server-rollback/mixed.sh style

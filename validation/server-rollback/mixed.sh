@@ -63,9 +63,11 @@ for job in source["jobs"].values():
             subprocess.run(["bash", "-eu", "-c", st["run"]], check=True)
 PY
     editorconfig-checker
-    uv venv --python 3.11 "$RUNNER_TEMP/styler"
+    python -m venv "$RUNNER_TEMP/styler"
     source "$RUNNER_TEMP/styler/bin/activate"
-    uv pip install --torch-backend=cpu -r requirements/requirements-all.txt ty==0.0.100
+    printf '%s\n' 'torch==2.11.0+cpu' > "$RUNNER_TEMP/torch.txt"
+    python -m pip install -q --upgrade pip
+    python -m pip install -q -r requirements/requirements-all.txt -c "$RUNNER_TEMP/torch.txt" ty==0.0.100
     ty check --exit-zero-on-warning --output-format=github
     git diff --exit-code
     ;;
