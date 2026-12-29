@@ -1,0 +1,25 @@
+{
+  "merge": "7c2d8ca176e6295a712af9646ecdceacad6169df",
+  "master": "25e57b433f1f505440f711c16f2e1c8971c4a794",
+  "pr": "bbd2552fc42fe3948e67b249e9c4e2a88b149299",
+  "tree": "ae96ccc5d6233c99ac4eed0f9d1d25c3b5c1e2eb",
+  "hypervisor": "6bb36bb4b3a46bdfd30264180a8a75c29a52e680",
+  "kernel": {
+    "digest": "sha256:9a9ad5af6adc37e6d52e6a9bc003ea1079615bfb7267384b1d044e94e69c32c4",
+    "name": "vmlinux",
+    "size": 54545000,
+    "url": "https://github.com/lisongqian/CubeSandbox/releases/download/vmlinux/vmlinux"
+  },
+  "files": {
+    "hypervisor/vmm/src/lib.rs": "88c1689ad85780fb890f2500a974110ed315b00d",
+    "hypervisor/vmm/src/memory_manager.rs": "88946901228c14fc3bad224e33e0af8509374559",
+    "hypervisor/vmm/src/reflink_overlay.rs": "2e09459e666de53d90478d6d5056794a04438254",
+    "hypervisor/vmm/src/seccomp_filters.rs": "0580bb32288efdcb491e0afec056e4b1b7e6878f"
+  },
+  "merged_files": {
+    "hypervisor/vmm/src/lib.rs": "0e942a6541548096e3afd2b4e09ee4d997cc2efb",
+    "hypervisor/vmm/src/memory_manager.rs": "c442f3c407db160fd5a346174ae66045302683ec",
+    "hypervisor/vmm/src/reflink_overlay.rs": "2e09459e666de53d90478d6d5056794a04438254",
+    "hypervisor/vmm/src/seccomp_filters.rs": "64b7fd08296407350af2f43923ac32168bbe7fd9"
+  }
+}

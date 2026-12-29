@@ -1,0 +1,73 @@
+name: Check CubeSandbox XFS memory restore on bbd2552f (limits)
+'on':
+  push:
+    branches:
+    - validation/cube-limits-bbd2552f-a
+permissions:
+  contents: read
+jobs:
+  limits:
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        path: checks
+        sparse-checkout: validation/cube-overlay
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        repository: TencentCloud/CubeSandbox
+        ref: 7c2d8ca176e6295a712af9646ecdceacad6169df
+        path: source
+        sparse-checkout: hypervisor
+    - name: Pin the merge tree, host, storage and Rust toolchain
+      run: 'set -euo pipefail
+
+        cd source
+
+        test "$(git rev-parse HEAD)" = 7c2d8ca176e6295a712af9646ecdceacad6169df
+
+        test "$(git rev-parse HEAD^{tree})" = ae96ccc5d6233c99ac4eed0f9d1d25c3b5c1e2eb
+
+        test "$(git rev-parse HEAD:hypervisor)" = 6bb36bb4b3a46bdfd30264180a8a75c29a52e680
+
+        git rev-parse HEAD HEAD^{tree} HEAD:hypervisor
+
+        uname -a
+
+        df -h "$RUNNER_TEMP"
+
+        test -c /dev/kvm && ls -l /dev/kvm
+
+        sudo apt-get update -qq
+
+        sudo apt-get install -y -qq --no-install-recommends xfsprogs libseccomp-dev libcap-ng-dev libssl-dev pkg-config libelf-dev libcap-dev cpio
+
+        rustup toolchain install 1.77.2 --profile minimal --no-self-update
+
+        rustc -Vv
+
+        cargo -V
+
+        '
+    - name: Verify 2 GiB clone boundaries and unmodified template on XFS
+      run: 'set -euo pipefail
+
+        d="$GITHUB_WORKSPACE/checks/validation/cube-overlay"
+
+        bash "$d/volume.sh" bash "$d/limits.sh"
+
+        git -C source diff --exit-code HEAD
+
+        '
+    env:
+      RUSTUP_TOOLCHAIN: 1.77.2
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: '4'
+    runs-on: ubuntu-24.04
+    if: github.repository == 'lilong555/fast-sandbox'
+    timeout-minutes: 25
