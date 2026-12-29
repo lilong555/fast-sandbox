@@ -160,7 +160,7 @@ def adapter_trial():
         assert first["tokens"] == second["tokens"] == reference
     text = log("adapter-recover")
     assert text.count("injecting batch allocation failure:") == 1
-    assert "processing pre-alora tokens" in text
+    assert "ROLLBACK_PRE active=0.000 saved=1.000 start=7" in text
     assert "ROLLBACK_ADAPTER active=1.000 saved=-1.000" in text
     print("ALORA_TEST", json.dumps(dict(variant=name, matches=24, base_differences=sum(a!=b for a,b in zip(no_lora, reference)),
                                         scale=1, prompt_tokens_before_retry=0, first=first["timings"]["prompt_n"],

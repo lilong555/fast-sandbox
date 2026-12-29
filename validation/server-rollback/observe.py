@@ -27,6 +27,9 @@ insert("            if (batch.view.size() == 0) {\n", """
                     batch.trace_recovery = true;
                 }
                 batch.trace_sample("exception");
+                if (slot.lora.size() == 1) {
+                    SRV_WRN("ROLLBACK_PRE active=%.3f saved=%.3f start=%d\\n", slot.lora[0].scale, batch.alora_scale, (int) slot.alora_invocation_start);
+                }
 """)
 insert("                batch.slot_batched = slot_batched == &slot ? nullptr : slot_batched;\n", """
                 batch.trace_sample("rollback");
