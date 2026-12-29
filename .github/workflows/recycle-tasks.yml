@@ -1,0 +1,296 @@
+name: Verify local task completion, cleanup and subsequent jobs on Restart pools
+'on':
+  push:
+    branches:
+    - validation/recycle-tasks-7d68bd5c-a
+permissions:
+  contents: read
+jobs:
+  base:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/recycle-tasks
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/recycle-tasks "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 7d68bd5cb5f031f645d4b037f1772a132fcafc46
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build manager and task executor
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 7d68bd5cb5f031f645d4b037f1772a132fcafc46
+
+        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/manager" ./cmd/controller
+
+        mkdir -p "$RUNNER_TEMP/exec"
+
+        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/exec/task-executor" ./cmd/task-executor
+
+        cp "$RUNNER_TEMP/manager" "$RUNNER_TEMP/exec/"
+
+        docker build -t local/executor:probe "$RUNNER_TEMP/exec" -f - <<''DOCKER''
+
+        FROM busybox:1.37.0
+
+        COPY manager /usr/local/bin/manager
+
+        COPY task-executor /usr/local/bin/task-executor
+
+        DOCKER'
+    - name: Start a single-node cluster
+      run: 'curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+
+        echo ''517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind'' | sha256sum -c -
+
+        chmod +x /tmp/kind
+
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+
+        kubectl create -f kubernetes/config/crd/bases/
+
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+
+        /tmp/kind load docker-image local/executor:probe
+
+        kubectl create -f kubernetes/config/rbac/role.yaml
+
+        kubectl create serviceaccount pool-controller
+
+        kubectl create clusterrolebinding pool-controller --clusterrole=manager-role --serviceaccount=default:pool-controller
+
+        kubectl run pool-manager --image=local/executor:probe --restart=Never --image-pull-policy=Never --env=POD_NAMESPACE=default --overrides=''{"spec":{"serviceAccountName":"pool-controller"}}''
+        --command -- /usr/local/bin/manager --health-probe-bind-address=:18333
+
+        kubectl wait pod/pool-manager --for=condition=Ready --timeout=80s
+
+        kubectl logs pool-manager | tail -4
+
+        '
+    - name: Run four job generations with the real task executor
+      run: python3 -u "$RUNNER_TEMP/checks/scenario.py"
+      env:
+        VARIANT: base
+    - name: Diagnostics
+      if: failure()
+      run: 'kubectl get pods,batchsandboxes,pools -o wide || true
+
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -20 || true
+
+        kubectl logs pool-manager | grep -Eiv ''password|secret|token|bearer|keydata|credential'' | tail -32 | cut -c1-360 || true
+
+        kubectl describe pod pool-manager | tail -16 || true'
+    - if: always()
+      name: Remove disposable cluster
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
+  retry:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/recycle-tasks
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/recycle-tasks "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 7d68bd5cb5f031f645d4b037f1772a132fcafc46
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build manager and task executor
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 7d68bd5cb5f031f645d4b037f1772a132fcafc46
+
+        git apply --index "$RUNNER_TEMP/checks/retry.diff"
+
+        git diff --cached --check
+
+        test "$(git write-tree)" = 60d53a841aee6d72aa82124f888cafbbf75d94e2
+
+        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/manager" ./cmd/controller
+
+        mkdir -p "$RUNNER_TEMP/exec"
+
+        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/exec/task-executor" ./cmd/task-executor
+
+        cp "$RUNNER_TEMP/manager" "$RUNNER_TEMP/exec/"
+
+        docker build -t local/executor:probe "$RUNNER_TEMP/exec" -f - <<''DOCKER''
+
+        FROM busybox:1.37.0
+
+        COPY manager /usr/local/bin/manager
+
+        COPY task-executor /usr/local/bin/task-executor
+
+        DOCKER'
+    - name: Start a single-node cluster
+      run: 'curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+
+        echo ''517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind'' | sha256sum -c -
+
+        chmod +x /tmp/kind
+
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+
+        kubectl create -f kubernetes/config/crd/bases/
+
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+
+        /tmp/kind load docker-image local/executor:probe
+
+        kubectl create -f kubernetes/config/rbac/role.yaml
+
+        kubectl create serviceaccount pool-controller
+
+        kubectl create clusterrolebinding pool-controller --clusterrole=manager-role --serviceaccount=default:pool-controller
+
+        kubectl run pool-manager --image=local/executor:probe --restart=Never --image-pull-policy=Never --env=POD_NAMESPACE=default --overrides=''{"spec":{"serviceAccountName":"pool-controller"}}''
+        --command -- /usr/local/bin/manager --health-probe-bind-address=:18333
+
+        kubectl wait pod/pool-manager --for=condition=Ready --timeout=80s
+
+        kubectl logs pool-manager | tail -4
+
+        '
+    - name: Run four job generations with the real task executor
+      run: python3 -u "$RUNNER_TEMP/checks/scenario.py"
+      env:
+        VARIANT: retry
+    - name: Diagnostics
+      if: failure()
+      run: 'kubectl get pods,batchsandboxes,pools -o wide || true
+
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -20 || true
+
+        kubectl logs pool-manager | grep -Eiv ''password|secret|token|bearer|keydata|credential'' | tail -32 | cut -c1-360 || true
+
+        kubectl describe pod pool-manager | tail -16 || true'
+    - if: always()
+      name: Remove disposable cluster
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
+  both:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/recycle-tasks
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/recycle-tasks "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 7d68bd5cb5f031f645d4b037f1772a132fcafc46
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build manager and task executor
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 7d68bd5cb5f031f645d4b037f1772a132fcafc46
+
+        git apply --index "$RUNNER_TEMP/checks/id.diff"
+
+        git diff --cached --check
+
+        test "$(git write-tree)" = 726fa61fc2768268c3283684b22171db8b315074
+
+        git apply --index "$RUNNER_TEMP/checks/retry.diff"
+
+        git diff --cached --check
+
+        test "$(git write-tree)" = 8cee1da8876ff0406f4071a28e73edec22fceaa8
+
+        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/manager" ./cmd/controller
+
+        mkdir -p "$RUNNER_TEMP/exec"
+
+        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/exec/task-executor" ./cmd/task-executor
+
+        cp "$RUNNER_TEMP/manager" "$RUNNER_TEMP/exec/"
+
+        docker build -t local/executor:probe "$RUNNER_TEMP/exec" -f - <<''DOCKER''
+
+        FROM busybox:1.37.0
+
+        COPY manager /usr/local/bin/manager
+
+        COPY task-executor /usr/local/bin/task-executor
+
+        DOCKER'
+    - name: Start a single-node cluster
+      run: 'curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+
+        echo ''517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind'' | sha256sum -c -
+
+        chmod +x /tmp/kind
+
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+
+        kubectl create -f kubernetes/config/crd/bases/
+
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+
+        /tmp/kind load docker-image local/executor:probe
+
+        kubectl create -f kubernetes/config/rbac/role.yaml
+
+        kubectl create serviceaccount pool-controller
+
+        kubectl create clusterrolebinding pool-controller --clusterrole=manager-role --serviceaccount=default:pool-controller
+
+        kubectl run pool-manager --image=local/executor:probe --restart=Never --image-pull-policy=Never --env=POD_NAMESPACE=default --overrides=''{"spec":{"serviceAccountName":"pool-controller"}}''
+        --command -- /usr/local/bin/manager --health-probe-bind-address=:18333
+
+        kubectl wait pod/pool-manager --for=condition=Ready --timeout=80s
+
+        kubectl logs pool-manager | tail -4
+
+        '
+    - name: Run four job generations with the real task executor
+      run: python3 -u "$RUNNER_TEMP/checks/scenario.py"
+      env:
+        VARIANT: both
+    - name: Diagnostics
+      if: failure()
+      run: 'kubectl get pods,batchsandboxes,pools -o wide || true
+
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -20 || true
+
+        kubectl logs pool-manager | grep -Eiv ''password|secret|token|bearer|keydata|credential'' | tail -32 | cut -c1-360 || true
+
+        kubectl describe pod pool-manager | tail -16 || true'
+    - if: always()
+      name: Remove disposable cluster
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi

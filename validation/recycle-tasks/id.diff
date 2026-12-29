@@ -1,0 +1,128 @@
+diff --git a/kubernetes/internal/controller/pool_controller.go b/kubernetes/internal/controller/pool_controller.go
+index 149399866..bb50ce593 100644
+--- a/kubernetes/internal/controller/pool_controller.go
++++ b/kubernetes/internal/controller/pool_controller.go
+@@ -885,14 +885,25 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
+ 		return outcome, fmt.Errorf("uncached API reader is not configured")
+ 	}
+ 
+-	eligible := make(map[string][]string, len(toRecycle))
++	var tasks []recycleTask
++	enqueue := func(sandboxName string, uid types.UID, podNames []string) {
++		// A completed restart remains on the Pod after handback. Only qualify
++		// a live owner's name, never an orphan from an earlier sandbox.
++		id := sandboxName
++		if uid != "" {
++			id += "/" + string(uid)
++		}
++		for _, podName := range podNames {
++			tasks = append(tasks, recycleTask{sandboxName: sandboxName, podName: podName, recycleID: id})
++		}
++	}
+ 	var errs []error
+ 	for sandboxName, podNames := range toRecycle {
+ 		key := client.ObjectKey{Namespace: pool.Namespace, Name: sandboxName}
+ 		latestSandbox := &sandboxv1alpha1.BatchSandbox{}
+ 		err := r.APIReader.Get(ctx, key, latestSandbox)
+ 		if errors.IsNotFound(err) {
+-			eligible[sandboxName] = podNames
++			enqueue(sandboxName, "", podNames)
+ 			continue
+ 		}
+ 		if err != nil {
+@@ -906,34 +917,29 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
+ 			continue
+ 		}
+ 
+-		eligiblePods := make([]string, 0, len(podNames))
+ 		if len(orphans) > 0 {
+ 			if outcome.orphans == nil {
+ 				outcome.orphans = make(map[string]sets.Set[string])
+ 			}
+ 			outcome.orphans[sandboxName] = sets.New(orphans...)
+-			eligiblePods = append(eligiblePods, orphans...)
++			enqueue(sandboxName, "", orphans)
+ 		}
+ 
+-		var allowed []string
+-		if len(owned) > 0 {
+-			allowed, err = podsAllowedForRecycle(latestSandbox, owned)
+-			if err != nil {
+-				errs = append(errs, fmt.Errorf("read alloc-release for sandbox %s before recycling: %w", key, err))
+-			} else {
+-				outcome.deferred = outcome.deferred || len(allowed) < len(owned)
+-				eligiblePods = append(eligiblePods, allowed...)
+-			}
++		if len(owned) == 0 {
++			continue
+ 		}
+-		if len(eligiblePods) == 0 {
++		allowed, err := podsAllowedForRecycle(latestSandbox, owned)
++		if err != nil {
++			errs = append(errs, fmt.Errorf("read alloc-release for sandbox %s before recycling: %w", key, err))
+ 			continue
+ 		}
+-		eligible[sandboxName] = eligiblePods
++		outcome.deferred = outcome.deferred || len(allowed) < len(owned)
+ 		if len(allowed) > 0 {
+ 			outcome.sandboxes = append(outcome.sandboxes, latestSandbox)
++			enqueue(sandboxName, latestSandbox.UID, allowed)
+ 		}
+ 	}
+-	if len(eligible) == 0 {
++	if len(tasks) == 0 {
+ 		return outcome, gerrors.Join(errs...)
+ 	}
+ 
+@@ -942,7 +948,7 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
+ 		return outcome, gerrors.Join(append(errs, fmt.Errorf("failed to get recycle handler for pool %s: %w", pool.Name, err))...)
+ 	}
+ 
+-	results := r.runRecycleTasks(ctx, pool, pods, eligible, handler, completedPods)
++	results := r.runRecycleTasks(ctx, pool, pods, tasks, handler, completedPods)
+ 	outcome.succeeded, outcome.toDelete, err = collectRecycleResults(ctx, results)
+ 	outcome.inProgress = hasInProgressRecycle(results)
+ 	return outcome, gerrors.Join(append(errs, err)...)
+@@ -1003,26 +1009,20 @@ type recycleResult struct {
+ 	err         error
+ }
+ 
++type recycleTask struct {
++	sandboxName string
++	podName     string
++	recycleID   string
++}
++
+ // runRecycleTasks executes TryRecycle concurrently for each (sandbox, pod) pair and
+ // returns one result per task.
+-func (r *PoolReconciler) runRecycleTasks(ctx context.Context, pool *sandboxv1alpha1.Pool, pods []*corev1.Pod, toRecycle map[string][]string, handler recycle.Handler, completedPods sets.Set[string]) []recycleResult {
++func (r *PoolReconciler) runRecycleTasks(ctx context.Context, pool *sandboxv1alpha1.Pool, pods []*corev1.Pod, tasks []recycleTask, handler recycle.Handler, completedPods sets.Set[string]) []recycleResult {
+ 	podByName := make(map[string]*corev1.Pod, len(pods))
+ 	for _, p := range pods {
+ 		podByName[p.Name] = p
+ 	}
+ 
+-	// Flatten the map into an ordered slice so goroutines can write by index.
+-	type task struct {
+-		sandboxName string
+-		podName     string
+-	}
+-	var tasks []task
+-	for sandboxName, podNames := range toRecycle {
+-		for _, podName := range podNames {
+-			tasks = append(tasks, task{sandboxName: sandboxName, podName: podName})
+-		}
+-	}
+-
+ 	// Results are written by index so each goroutine writes to a unique slot without synchronization.
+ 	results := make([]recycleResult, len(tasks))
+ 	sem := make(chan struct{}, recyclePodConcurrency)
+@@ -1056,7 +1056,7 @@ func (r *PoolReconciler) runRecycleTasks(ctx context.Context, pool *sandboxv1alp
+ 					pod = nil
+ 				}
+ 			}
+-			status, err := handler.TryRecycle(ctx, pool, pod, &recycle.Spec{ID: localTask.sandboxName})
++			status, err := handler.TryRecycle(ctx, pool, pod, &recycle.Spec{ID: localTask.recycleID})
+ 			results[localIdx] = recycleResult{sandboxName: localTask.sandboxName, podName: localTask.podName, status: status, err: err}
+ 		}()
+ 	}
