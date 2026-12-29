@@ -1,0 +1,126 @@
+name: Generated API stability and deployment metadata on Rust and Python
+'on':
+  push:
+    branches:
+    - validation/api-integer-60d23a1e-a
+permissions:
+  contents: read
+jobs:
+  contract:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        sparse-checkout: validation/sglang-contract
+        persist-credentials: false
+    - uses: actions/checkout@v6
+      with:
+        repository: sgl-project/sglang
+        ref: 60d23a1ef6c6791cfe9a70d26666fe45c3f03a03
+        path: sglang
+        persist-credentials: false
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: Reconstruct the current PR against the pinned main commit
+      run: 'set -euo pipefail
+
+        bash validation/sglang-contract/prepare.sh new'
+    - name: Regenerate twice, test the two crates and compare Rust and Python endpoint data
+      run: 'set -euo pipefail
+
+        bash validation/sglang-contract/contract.sh'
+    - uses: actions/upload-artifact@v6
+      with:
+        name: compiled-api
+        path: ${{ runner.temp }}/results/
+        retention-days: 5
+        if-no-files-found: warn
+      if: always() && !cancelled()
+  cpu:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        sparse-checkout: validation/sglang-contract
+        persist-credentials: false
+    - uses: actions/checkout@v6
+      with:
+        repository: sgl-project/sglang
+        ref: 60d23a1ef6c6791cfe9a70d26666fe45c3f03a03
+        path: sglang
+        persist-credentials: false
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - uses: actions/download-artifact@v5
+      with:
+        name: compiled-api
+        path: ${{ runner.temp }}/results
+    - name: Reconstruct the current PR against the pinned main commit
+      run: 'set -euo pipefail
+
+        bash validation/sglang-contract/prepare.sh consume'
+    - uses: astral-sh/setup-uv@v7
+      with:
+        enable-cache: false
+    - name: Run registered JSON, integer bounds and cross-language parity tests on CPU
+      run: 'set -euo pipefail
+
+        bash validation/sglang-contract/cpu.sh'
+    needs:
+    - contract
+  style:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        sparse-checkout: validation/sglang-contract
+        persist-credentials: false
+    - uses: actions/checkout@v6
+      with:
+        repository: sgl-project/sglang
+        ref: 60d23a1ef6c6791cfe9a70d26666fe45c3f03a03
+        path: sglang
+        persist-credentials: false
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - uses: actions/download-artifact@v5
+      with:
+        name: compiled-api
+        path: ${{ runner.temp }}/results
+    - name: Reconstruct the current PR against the pinned main commit
+      run: 'set -euo pipefail
+
+        bash validation/sglang-contract/prepare.sh consume'
+    - name: Run repository checks for the four affected paths
+      run: 'set -euo pipefail
+
+        cd sglang
+
+        python -m pip install -q pre-commit pyyaml tomli
+
+        export CARGO_BUILD_JOBS=3
+
+        export CARGO_NET_RETRY=4
+
+        export CARGO_PROFILE_DEV_DEBUG=0
+
+        mapfile -t touched < "$RUNNER_TEMP/changed.txt"
+
+        df -h /
+
+        pre-commit run --show-diff-on-failure --files "${touched[@]}"
+
+        git diff --exit-code
+
+        test "$(git write-tree)" = "$(cat "$RUNNER_TEMP/results/final.tree")"'
+    needs:
+    - contract
