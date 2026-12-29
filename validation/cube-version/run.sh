@@ -10,6 +10,10 @@ export CUBE_CLI=$(command -v cubecli || sudo find /usr/local/services -name cube
 test -x "$MASTER_CLI"
 test -x "$CUBE_CLI"
 echo "Release $CUBE_RELEASE"
+(cd "$RUNNER_TEMP/guest" && sha256sum -c envd.sha256)
+chmod 0755 "$RUNNER_TEMP/guest/envd"
+test "$("$RUNNER_TEMP/guest/envd" --version)" = 0.5.7
+cat "$RUNNER_TEMP/guest/envd.sha256"
 uname -rm
 sudo sha256sum "$MASTER_CLI" "$CUBE_CLI"
 sudo "$MASTER_CLI" template create-from-image --help | grep -E 'enable-inject-envd|envd-path|cpu |memory '

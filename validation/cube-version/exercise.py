@@ -114,7 +114,7 @@ def build(i):
         try:
             submitted = command("create-from-image","--image",image,"--alias",name,
                  "--writable-layer-size","1G","--cpu","1000","--memory","1024",
-                 "--enable-inject-envd","--expose-port","49983","--cmd","/bin/sh","--cmd=-c",
+                 "--enable-inject-envd","--envd-path",str(Path(os.environ["RUNNER_TEMP"])/"guest/envd"),"--expose-port","49983","--cmd","/bin/sh","--cmd=-c",
                  "--arg","exec sleep infinity","--json")
             break
         except RuntimeError as ex:
@@ -150,6 +150,7 @@ def guest(i,tid):
         reported=sandbox.get_info(request_timeout=10).envd_version
         srv=sandbox.commands.run("envd --version 2>&1",user="root",timeout=8,request_timeout=12)
         actual=re.search(r"\d+\.\d+\.\d+",srv.stdout)[0]
+        assert actual == "0.5.7",actual
         state=sandbox.commands.run('id -un; if id -u user >/dev/null 2>&1; then echo user-present; else echo user-absent; fi',
                                   user="root",timeout=8,request_timeout=12)
         assert state.stdout.splitlines()==["root","user-absent"],state.stdout[:100]
@@ -174,7 +175,7 @@ def guest(i,tid):
         control=dict(command="root",file=hashlib.sha256(binary).hexdigest())
         row=dict(trial=i,sandbox=sid,template=tid,reported=reported,actual=actual,implicit=implicit,explicit=root)
         emit("client",**row)
-        assert control==root
+        assert control==root,(control,root)
         if actual==reported:
             assert implicit==root
         results.append(row)

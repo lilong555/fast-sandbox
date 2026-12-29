@@ -2,10 +2,71 @@ name: Cube AppSnapshot version discovery and restored guest access
 'on':
   push:
     branches:
-    - validation/cube-appsnapshot-3022-a
+    - validation/cube-version-inject-a
 permissions:
   contents: read
 jobs:
+  build:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        repository: TencentCloud/CubeSandbox
+        ref: 2e20c5e33cfc72febb80987eec03efe5af328c34
+        sparse-checkout: cube-envd
+    - name: Build the locked static daemon and verify its actual compatibility version
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD:cube-envd)" = ddf15e211881f34154daf92aec92755af240b993
+
+        sudo apt-get -qq -o Acquire::Retries=3 update
+
+        sudo apt-get -qq install -y musl-tools
+
+        cd cube-envd
+
+        rustup target add x86_64-unknown-linux-musl
+
+        export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+
+        export CC_x86_64_unknown_linux_musl=musl-gcc
+
+        export CARGO_BUILD_JOBS=3
+
+        export CARGO_NET_RETRY=4
+
+        cargo build --locked --release --target x86_64-unknown-linux-musl
+
+        bin=target/x86_64-unknown-linux-musl/release/cube-envd
+
+        file "$bin"
+
+        stat -c%s "$bin"
+
+        test "$(stat -c%s "$bin")" -lt 16777216
+
+        test "$("$bin" --version)" = 0.5.7
+
+        test "$("$bin" -commit)" = "$(git rev-parse HEAD)"
+
+        mkdir -p "$RUNNER_TEMP/guest"
+
+        cp "$bin" "$RUNNER_TEMP/guest/envd"
+
+        cd "$RUNNER_TEMP/guest"
+
+        sha256sum envd |tee envd.sha256
+
+        echo "DAEMON 0.5.7 tree=ddf15e211881f34154daf92aec92755af240b993"'
+    - uses: actions/upload-artifact@v6
+      with:
+        name: guest-envd-musl
+        path: ${{ runner.temp }}/guest/
+        retention-days: 3
+        if-no-files-found: error
   snapshot:
     if: github.repository == 'lilong555/fast-sandbox'
     runs-on: ubuntu-24.04
@@ -18,7 +79,7 @@ jobs:
         - v0.9.1
     env:
       CUBE_RELEASE: ${{ matrix.tag }}
-      TRIALS: '8'
+      TRIALS: '10'
     defaults:
       run:
         working-directory: validation/cube-version
@@ -31,6 +92,10 @@ jobs:
     - uses: astral-sh/setup-uv@v7
       with:
         enable-cache: false
+    - uses: actions/download-artifact@v5
+      with:
+        name: guest-envd-musl
+        path: ${{ runner.temp }}/guest
     - name: Verify and deploy the release to a single KVM worker with XFS
       run: bash install.sh
     - name: Build fresh injected templates, check E2B and confirm deletion
@@ -45,3 +110,5 @@ jobs:
         path: ${{ runner.temp }}/record
         retention-days: 5
         if-no-files-found: warn
+    needs:
+    - build
