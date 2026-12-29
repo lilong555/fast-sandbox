@@ -1,0 +1,210 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 660e586..2ff5edf 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -43,6 +43,11 @@ releases can be verified with `git log <prev-tag>..<tag> --oneline`.
+   execution — a documented follow-up, not shipped wiring; an additive
+   `Orchestrator.Sandbox()` getter supports host-side wiring.
+ 
++### Fixed — OpenSandbox command cancellation
++
++- Canceling a foreground command now requests an interrupt for its execution
++  ID when available. The workspace remains open for subsequent commands.
++
+ ### Fixed — OpenSandbox command results and file uploads
+ 
+ - OpenSandbox workspaces now read unprefixed JSON command events from execd
+diff --git a/docs/opensandbox.md b/docs/opensandbox.md
+index ae86467..11d7d03 100644
+--- a/docs/opensandbox.md
++++ b/docs/opensandbox.md
+@@ -55,6 +55,11 @@ file paths resolve against it, and commands receive the same directory as
+ `cwd`. Absolute paths remain absolute; this is not a filesystem jail.
+ `CommandTimeout` defaults to 60 seconds and is sent to execd in milliseconds.
+ The local command deadline includes endpoint discovery and response draining.
++If the caller cancels or its deadline expires after execd reports a command ID
++and before the terminal event, the workspace asks the same endpoint to
++interrupt that command. It waits up to two seconds for this best-effort
++request and returns the caller's context error. The command can continue
++until its own timeout if the ID is missing or the interrupt fails.
+ 
+ The lifecycle API receives `OPEN-SANDBOX-API-KEY`. Each operation discovers port
+ 44772 and forwards the returned endpoint headers to execd, without copying the
+diff --git a/pkg/agentscope/workspace/opensandbox.go b/pkg/agentscope/workspace/opensandbox.go
+index 0134b3f..72e2a08 100644
+--- a/pkg/agentscope/workspace/opensandbox.go
++++ b/pkg/agentscope/workspace/opensandbox.go
+@@ -6,6 +6,7 @@ import (
+ 	"encoding/json"
+ 	"fmt"
+ 	"io"
++	"maps"
+ 	"mime/multipart"
+ 	"net/http"
+ 	"net/textproto"
+@@ -158,13 +159,14 @@ func (w *OpenSandboxWorkspace) filePath(p string) string {
+ }
+ 
+ // Execute runs a foreground command and drains the execd SSE response.
+-func (w *OpenSandboxWorkspace) Execute(ctx context.Context, command string) (*ExecResult, error) {
+-	ctx, cancel := context.WithTimeout(ctx, w.commandTimeout)
++func (w *OpenSandboxWorkspace) Execute(caller context.Context, command string) (*ExecResult, error) {
++	ctx, cancel := context.WithTimeout(caller, w.commandTimeout)
+ 	defer cancel()
+-	endpoint, headers, err := w.execEndpoint(ctx)
++	endpoint, access, err := w.execEndpoint(ctx)
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	headers := maps.Clone(access)
+ 	headers["Content-Type"] = "application/json"
+ 	headers["Accept"] = "text/event-stream"
+ 	// execd labels bare JSON frames as text/event-stream. Other providers send SSE data fields.
+@@ -175,6 +177,7 @@ func (w *OpenSandboxWorkspace) Execute(ctx context.Context, command string) (*Ex
+ 		return nil, fmt.Errorf("opensandbox: execute: %w", err)
+ 	}
+ 	result := &ExecResult{}
++	var commandID string
+ 	var stdout, stderr strings.Builder
+ 	complete := false
+ 	failed := false
+@@ -227,7 +230,11 @@ func (w *OpenSandboxWorkspace) Execute(ctx context.Context, command string) (*Ex
+ 			result.ExitCode = *code
+ 			failed = true
+ 			complete = true
+-		case "init", "status", "ping", "execution_count", "result":
++		case "init":
++			if commandID == "" {
++				commandID = node.Text
++			}
++		case "status", "ping", "execution_count", "result":
+ 		default:
+ 			return nil, fmt.Errorf("opensandbox: unknown command event type %q", node.Type)
+ 		}
+@@ -237,6 +244,13 @@ func (w *OpenSandboxWorkspace) Execute(ctx context.Context, command string) (*Ex
+ 	}
+ 	result.Stdout, result.Stderr = stdout.String(), stderr.String()
+ 	if err := ctx.Err(); err != nil {
++		// Closing the stream leaves execd running. Its own command timeout
++		// still applies when only the workspace deadline has elapsed.
++		if caller.Err() != nil && commandID != "" && !complete {
++			cleanup, stop := context.WithTimeout(context.WithoutCancel(caller), 2*time.Second)
++			defer stop()
++			_, _ = w.request(cleanup, http.MethodDelete, endpoint+"/command?id="+url.QueryEscape(commandID), nil, "", access)
++		}
+ 		return nil, err
+ 	}
+ 	if !complete {
+diff --git a/pkg/agentscope/workspace/opensandbox_test.go b/pkg/agentscope/workspace/opensandbox_test.go
+index d475fcc..8bd7b5c 100644
+--- a/pkg/agentscope/workspace/opensandbox_test.go
++++ b/pkg/agentscope/workspace/opensandbox_test.go
+@@ -11,6 +11,7 @@ import (
+ 	"net/http/httptest"
+ 	"strings"
+ 	"testing"
++	"testing/synctest"
+ 	"time"
+ 
+ 	"github.com/agentscope-ai/agentscope-go/v2/pkg/agentscope/internal/httpx"
+@@ -459,3 +460,100 @@ func TestOpenSandboxPreservesFilePathTraversal(t *testing.T) {
+ 		})
+ 	}
+ }
++
++type commandTransport func(*http.Request) (*http.Response, error)
++
++func (f commandTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
++
++func TestOpenSandboxInterruptOnCancellation(t *testing.T) {
++	first := `{"type":"init","text":"a +&/b"}` + "\n\n"
++	for _, tc := range []struct {
++		name      string
++		stream    string
++		interrupt bool
++	}{
++		{"cancel", first, true},
++		{"deadline", "data: " + first, true},
++		{"repeated init", first + "{\"type\":\"init\",\"text\":\"other\"}\n\n", true},
++		{"interrupt failed", first, true},
++		{"interrupt stalled", first, true},
++		{"no id", "{\"type\":\"init\"}\n\n", false},
++		{"completed", first + "{\"type\":\"execution_complete\",\"exit_code\":0}\n\n", false},
++		{"exited", first + "{\"type\":\"error\",\"error\":{\"ename\":\"CommandExecError\",\"exit_code\":7}}\n\n", false},
++		{"command timeout", first, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				ws, err := NewOpenSandboxWorkspace(OpenSandboxConfig{BaseURL: "https://api.test", SandboxID: "sb", APIKey: "key"})
++				if err != nil {
++					t.Fatal(err)
++				}
++				var requests []string
++				ws.client.Transport = commandTransport(func(r *http.Request) (*http.Response, error) {
++					requests = append(requests, r.Method)
++					reply := func(code int, body io.ReadCloser) (*http.Response, error) {
++						return &http.Response{StatusCode: code, Header: make(http.Header), Body: body}, nil
++					}
++					if r.Method == "GET" {
++						return reply(200, io.NopCloser(strings.NewReader(`{"endpoint":"https://exec.test/runtime","headers":{"X-Execd-Access-Token":"access"}}`)))
++					}
++					if r.URL.Host != "exec.test" || r.URL.Path != "/runtime/command" || r.Header.Get("X-Execd-Access-Token") != "access" || r.Header.Get("Open-Sandbox-API-Key") != "" {
++						t.Errorf("unexpected data plane request: %s", r.URL)
++					}
++					if r.Method == "POST" {
++						_ = r.Body.Close()
++						reader, writer := io.Pipe()
++						go func() {
++							defer writer.Close()
++							_, _ = io.WriteString(writer, tc.stream)
++							<-r.Context().Done()
++						}()
++						return reply(200, reader)
++					}
++					if r.Method != "DELETE" || len(r.URL.Query()) != 1 || r.URL.Query().Get("id") != "a +&/b" || r.Header.Get("Accept") != "" || r.Header.Get("Content-Type") != "" || r.Context().Err() != nil {
++						t.Errorf("invalid interrupt: %s %s", r.Method, r.URL)
++					}
++					switch tc.name {
++					case "interrupt failed":
++						return reply(500, io.NopCloser(strings.NewReader("server error")))
++					case "interrupt stalled":
++						<-r.Context().Done()
++						return nil, r.Context().Err()
++					}
++					return reply(200, http.NoBody)
++				})
++				ctx, cancel := context.WithCancel(context.Background())
++				if tc.name == "deadline" {
++					var stop context.CancelFunc
++					ctx, stop = context.WithTimeout(ctx, time.Second)
++					defer stop()
++				}
++				defer cancel()
++				done := make(chan error, 1)
++				go func() { _, err := ws.Execute(ctx, "wait"); done <- err }()
++				synctest.Wait()
++				want := context.Canceled
++				if tc.name == "deadline" || tc.name == "command timeout" {
++					want = context.DeadlineExceeded
++				} else {
++					cancel()
++				}
++				start := time.Now()
++				err = <-done
++				if !errors.Is(err, want) {
++					t.Fatalf("got %v, want %v", err, want)
++				}
++				if tc.name == "interrupt stalled" && time.Since(start) != 2*time.Second {
++					t.Fatalf("interrupt wait = %v, want 2s", time.Since(start))
++				}
++				methods := "GET POST"
++				if tc.interrupt {
++					methods += " DELETE"
++				}
++				if strings.Join(requests, " ") != methods {
++					t.Fatalf("requests %v, want %s", requests, methods)
++				}
++			})
++		})
++	}
++}

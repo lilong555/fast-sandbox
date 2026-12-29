@@ -1,0 +1,274 @@
+name: Verify caller cancellation, parallel commands and cleanup in a live workspace
+'on':
+  push:
+    branches:
+    - validation/command-lifetime-58f69cf4-a
+permissions:
+  contents: read
+jobs:
+  quality:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        path: checks
+        persist-credentials: false
+        sparse-checkout: validation/command-lifetime
+    - uses: actions/checkout@v6
+      with:
+        path: gowork
+        repository: agentscope-ai/agentscope-go
+        ref: 58f69cf4631c990eaf8dc2b49ae925fec8fde658
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.12
+        cache-dependency-path: gowork/go.sum
+    - name: Verify the candidate tree
+      run: 'set -euo pipefail
+
+        cd gowork
+
+        test "$(git rev-parse HEAD)" = 58f69cf4631c990eaf8dc2b49ae925fec8fde658
+
+        git apply --index ../checks/validation/command-lifetime/candidate.diff
+
+        git diff --cached --check
+
+        test "$(git write-tree)" = 14f93a79d0c3ca6c38b0ab96d6fe498b689abc8f
+
+        git write-tree
+
+        git diff --cached --stat
+
+        '
+    - name: Build and vet the module and examples
+      run: 'set -euo pipefail
+
+        cd gowork
+
+        go version
+
+        go build ./...
+
+        go build ./examples/...
+
+        go mod tidy
+
+        git diff --exit-code -- go.mod go.sum
+
+        go vet ./...
+
+        python3 - <<''PYCODE''
+
+        from pathlib import Path
+
+        block=Path(''docs/opensandbox.md'').read_text().split(''```go\n'',1)[1].split(''```'',1)[0]
+
+        Path(''../doc.go'').write_text(''package main\nimport ("os"; "context"; "github.com/agentscope-ai/agentscope-go/v2/pkg/agentscope/workspace")\nfunc
+        example(ctx context.Context) error {\n''+block+''\n}\nfunc main(){}\n'')
+
+        PYCODE
+
+        go build -o "$RUNNER_TEMP/doc" ../doc.go
+
+        git diff --exit-code'
+    - name: Full Go race suite
+      run: "set -euo pipefail\ncd gowork\ngo test -race -count=1 ./... > \"$RUNNER_TEMP/race.log\" 2>&1 || {\n  grep\
+        \ -E '^--- FAIL:|^FAIL|^WARNING: DATA RACE|^panic:|^fatal error:' \"$RUNNER_TEMP/race.log\" |head -70 || true\n\
+        \  grep -A8 -E '^--- FAIL' \"$RUNNER_TEMP/race.log\" |head -64 |cut -c1-190 || true\n  exit 1\n}\nprintf \"RACE_OK\
+        \ \"\ngrep -c '^ok' \"$RUNNER_TEMP/race.log\"\ngit diff --exit-code"
+  coverage:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        path: checks
+        persist-credentials: false
+        sparse-checkout: validation/command-lifetime
+    - uses: actions/checkout@v6
+      with:
+        path: gowork
+        repository: agentscope-ai/agentscope-go
+        ref: 58f69cf4631c990eaf8dc2b49ae925fec8fde658
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.12
+        cache-dependency-path: gowork/go.sum
+    - name: Reproduce cancellation without interrupt and collect the baseline
+      run: "set -euo pipefail\ncd gowork\ngo test -count=1 -coverprofile=\"$RUNNER_TEMP/base.out\" ./pkg/agentscope/workspace\n\
+        go tool cover -func=\"$RUNNER_TEMP/base.out\" | grep 'workspace/opensandbox.go:.*Execute'\ngit apply --index\
+        \ ../checks/validation/command-lifetime/test.diff\ntest \"$(git write-tree)\" = 784c1a3df77f6b30f7540c93f7a816d018f5e9e4\n\
+        rc=0\ngo test -count=1 -run '^TestOpenSandboxInterruptOnCancellation$' ./pkg/agentscope/workspace > \"$RUNNER_TEMP/red\"\
+        \ 2>&1 || rc=$?\ncat \"$RUNNER_TEMP/red\"\ntest \"$rc\" = 1\npython3 - \"$RUNNER_TEMP/red\" <<'PY'\nfrom pathlib\
+        \ import Path\nimport re,sys\nlines = Path(sys.argv[1]).read_text().splitlines()\nfailures = []\nfor line_no,\
+        \ line in enumerate(lines):\n    match = re.match(r' +--- FAIL: TestOpenSandboxInterruptOnCancellation/([^ ]+)\
+        \ ', line)\n    if match:\n        failures.append((match[1], lines[line_no+1].split(': ',1)[-1]))\nexpected\
+        \ = [(case,'requests [GET POST], want GET POST DELETE')\n            for case in ('cancel','deadline','repeated_init','interrupt_failed')]\n\
+        expected.append(('interrupt_stalled','interrupt wait = 0s, want 2s'))\nassert sorted(failures) == sorted(expected),\
+        \ failures\nprint('BASELINE_FAILURES', failures)\nPY\ngit apply --index -R ../checks/validation/command-lifetime/test.diff\n\
+        git diff --exit-code HEAD\n"
+    - name: Verify the candidate tree
+      run: 'set -euo pipefail
+
+        cd gowork
+
+        test "$(git rev-parse HEAD)" = 58f69cf4631c990eaf8dc2b49ae925fec8fde658
+
+        git apply --index ../checks/validation/command-lifetime/candidate.diff
+
+        git diff --cached --check
+
+        test "$(git write-tree)" = 14f93a79d0c3ca6c38b0ab96d6fe498b689abc8f
+
+        git write-tree
+
+        git diff --cached --stat
+
+        '
+    - name: Check touched package coverage and race-test cancellation
+      run: "set -euo pipefail\ncd gowork\ngo test -count=1 -coverprofile=\"$RUNNER_TEMP/fixed.out\" ./pkg/agentscope/workspace\n\
+        python3 - <<'PY'\nfrom pathlib import Path\nimport os,json\ndef count(name):\n    entries = Path(os.environ[\"\
+        RUNNER_TEMP\"],name+'.out').read_text().splitlines()[1:]\n    blocks = [(int(line.split()[-2]),int(line.split()[-1]))\
+        \ for line in entries]\n    hit = sum(n for n,k in blocks if k)\n    size = sum(n for n,k in blocks)\n    return\
+        \ [hit,size,round(100*hit/size,4)]\na,b=count(\"base\"),count(\"fixed\")\nprint('COVERAGE',json.dumps(dict(base=a,fixed=b)))\n\
+        assert b[0]*a[1]>=a[0]*b[1]\nPY\ngo tool cover -func=\"$RUNNER_TEMP/fixed.out\" | grep 'workspace/opensandbox.go:.*Execute'\n\
+        go test -race -count=40 -run '^TestOpenSandboxInterruptOnCancellation$' ./pkg/agentscope/workspace\nmake cover-check\n"
+  lint:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        path: checks
+        persist-credentials: false
+        sparse-checkout: validation/command-lifetime
+    - uses: actions/checkout@v6
+      with:
+        path: gowork
+        repository: agentscope-ai/agentscope-go
+        ref: 58f69cf4631c990eaf8dc2b49ae925fec8fde658
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.12
+        cache-dependency-path: gowork/go.sum
+    - name: Verify the candidate tree
+      run: 'set -euo pipefail
+
+        cd gowork
+
+        test "$(git rev-parse HEAD)" = 58f69cf4631c990eaf8dc2b49ae925fec8fde658
+
+        git apply --index ../checks/validation/command-lifetime/candidate.diff
+
+        git diff --cached --check
+
+        test "$(git write-tree)" = 14f93a79d0c3ca6c38b0ab96d6fe498b689abc8f
+
+        git write-tree
+
+        git diff --cached --stat
+
+        '
+    - name: Repository lint configuration
+      uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6
+      with:
+        working-directory: gowork
+        version: v2.14.0
+        args: ./...
+        skip-cache: true
+  direct:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        path: checks
+        persist-credentials: false
+        sparse-checkout: 'validation/workspace-contract
+
+          validation/command-lifetime'
+    - uses: actions/checkout@v6
+      with:
+        path: gowork
+        repository: agentscope-ai/agentscope-go
+        ref: 58f69cf4631c990eaf8dc2b49ae925fec8fde658
+        persist-credentials: false
+    - uses: actions/checkout@v6
+      with:
+        path: provider
+        repository: opensandbox-group/OpenSandbox
+        ref: a40ba038c5385603d2f5a3ad5da99eacf4638225
+        persist-credentials: false
+    - name: Check consumer and reference source revisions
+      run: 'test "$(git -C gowork rev-parse HEAD)" = 58f69cf4631c990eaf8dc2b49ae925fec8fde658
+
+        test "$(git -C provider rev-parse HEAD)" = a40ba038c5385603d2f5a3ad5da99eacf4638225
+
+        git -C gowork rev-parse HEAD
+
+        git -C provider rev-parse HEAD'
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.12
+        cache-dependency-path: gowork/go.sum
+    - name: Build both clients with the same observer and the race detector
+      run: 'set -euo pipefail
+
+        d="$PWD/checks/validation/command-lifetime"
+
+        cd gowork
+
+        go version
+
+        test -z "$(gofmt -l "$d/consumer.go")"
+
+        go build -race -o "$d/go-base" "$d/consumer.go"
+
+        git apply --index "$d/candidate.diff"
+
+        git diff --cached --check
+
+        test "$(git write-tree)" = 14f93a79d0c3ca6c38b0ab96d6fe498b689abc8f
+
+        git write-tree
+
+        go vet "$d/consumer.go"
+
+        go build -race -o "$d/go-fix" "$d/consumer.go"
+
+        git diff --exit-code'
+    - uses: astral-sh/setup-uv@v7
+      with:
+        enable-cache: false
+    - name: Install the locked reference server
+      run: 'set -euo pipefail
+
+        uv venv --python 3.12 "$RUNNER_TEMP/paired"
+
+        cd provider/server
+
+        uv sync --frozen --python 3.12 --no-dev'
+    - name: Exercise caller cancellation and a concurrent command against Docker
+      run: 'set -euo pipefail
+
+        d=checks/validation/command-lifetime
+
+        cp checks/validation/workspace-contract/{case.json,run.py} "$d/"
+
+        sed -e ''s@checks/validation/workspace-contract@checks/validation/command-lifetime@g'' -e ''s/-u run.py/-u observe.py/''
+        checks/validation/workspace-contract/verify.sh > "$d/verify.sh"
+
+        grep ''observe.py'' "$d/verify.sh"
+
+        bash "$d/verify.sh"
+
+        '
