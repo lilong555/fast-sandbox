@@ -1,0 +1,182 @@
+name: Native publishing recovery and template checks with updated guest control
+'on':
+  push:
+    branches:
+    - validation/native-pin-4c574432-a
+permissions:
+  contents: read
+jobs:
+  template:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - &id001
+      uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/native-pin
+    - &id002
+      run: cp -r validation/native-pin "$RUNNER_TEMP/"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: a40ba038c5385603d2f5a3ad5da99eacf4638225
+        persist-credentials: false
+        sparse-checkout: 'scripts/fast-sandbox-env
+
+          components/execd/configs
+
+          '
+    - name: Prepare the OpenSandbox guest
+      run: 'set -euo pipefail
+
+        test -c /dev/kvm && test -c /dev/net/tun
+
+        docker build -q -t native-size:guest --build-arg EXECD_IMAGE=opensandbox/execd@sha256:86d574d121271a306c79f3ba8ef7db1b9fc2481c3b7556fef089d7ec42eaecb7
+        -f scripts/fast-sandbox-env/Dockerfile.sandbox-test-image .
+
+        docker save -o "$RUNNER_TEMP/guest.tar" native-size:guest
+
+        '
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/fast-sandbox
+        ref: 4c574432be36a6e54ca966b3f50c1153b4fed04e
+        persist-credentials: false
+    - &id003
+      name: Check the combined file tree on both runners
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 4c574432be36a6e54ca966b3f50c1153b4fed04e
+
+        git apply --index "$RUNNER_TEMP/native-pin/combined.diff"
+
+        git diff --cached --check
+
+        git diff --cached --stat
+
+        test "$(git diff --cached --name-only | wc -l)" = 5
+
+        test "$(git write-tree)" = 0c86df969ecf63b079a452d388fa25dbe0218086
+
+        git write-tree'
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache: false
+    - name: Test and build the native builder with its pinned converter
+      id: builder
+      run: bash "$RUNNER_TEMP/native-pin/start.sh"
+    - name: Build the MinIO server and mc from pinned sources
+      working-directory: ${{ runner.temp }}
+      run: 'set -euo pipefail
+
+        mkdir -p store-src bin
+
+        curl -fsSL --retry 3 https://codeload.github.com/minio/minio/tar.gz/9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a | tar xz -C store-src --strip-components=1
+
+        export CGO_ENABLED=0 GOBIN="$RUNNER_TEMP/bin"
+
+        (cd store-src && go build -mod=readonly -o "$GOBIN/minio" .)
+
+        go install github.com/minio/mc@v0.0.0-20251106162529-77f82e18b540
+
+        file bin/{minio,mc}
+
+        sha256sum bin/{minio,mc}
+
+        '
+    - name: Publish a real template and test the layout, file membership and vCPU checks
+      run: bash "$RUNNER_TEMP/native-pin/publish.sh"
+    - name: Run native local E2E with MMIO and PCI
+      if: always() && steps.builder.outcome == 'success'
+      run: bash "$RUNNER_TEMP/native-pin/smoke.sh"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        path: ${{ runner.temp }}/measures
+        name: manifest-results
+        retention-days: 7
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - *id001
+    - *id002
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/fast-sandbox
+        ref: 4c574432be36a6e54ca966b3f50c1153b4fed04e
+        persist-credentials: false
+        fetch-depth: 1
+    - *id003
+    - name: Check KVM and TUN
+      run: "set -euo pipefail\nls -l /dev/kvm /dev/net/tun\nsudo python3 - <<'PY'\nimport fcntl, os\nwith open('/dev/kvm','rb+', buffering=0) as kvm:\n\
+        \    assert fcntl.ioctl(kvm,0xae00,0) == 12\n    os.close(fcntl.ioctl(kvm,0xae01,0))\nPY\n"
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache-dependency-path: go.sum
+    - name: Fetch and verify Firecracker and guest kernel
+      working-directory: ${{ runner.temp }}
+      run: 'sudo apt-get update -qq
+
+        sudo apt-get install -y xfsprogs e2fsprogs iproute2 iptables iputils-ping
+
+        curl -fLsS --retry 3 -o fc.tgz https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz
+
+        curl -fLsS --retry 3 -o vmlinux https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260722-38359b8055fc-0/x86_64/vmlinux-6.1.176
+
+        echo ''06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558  fc.tgz'' | sha256sum -c -
+
+        echo ''4780aa12733e82b478c161c5e14119232a555e2212f634ebb41e2090522c074e  vmlinux'' | sha256sum -c -
+
+        tar xzf fc.tgz --strip-components=1 release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64
+
+        '
+    - name: Build the guest and race-enabled test
+      run: 'mkdir -p "$RUNNER_TEMP/guest"/{proc,dev,run,sbin}
+
+        CGO_ENABLED=0 go build -o "$RUNNER_TEMP/guest/init" ./internal/runtime/firecracker/testdata/native-publishing-guest
+
+        ln -s ../init "$RUNNER_TEMP/guest/sbin/init"
+
+        truncate -s 64M "$RUNNER_TEMP/guest.ext4"
+
+        mkfs.ext4 -q -F -d "$RUNNER_TEMP/guest" "$RUNNER_TEMP/guest.ext4"
+
+        go test -c -race -tags firecracker -o "$RUNNER_TEMP/fc.test" ./internal/runtime/firecracker
+
+        '
+    - name: Run the recovery scenario three times
+      working-directory: ${{ runner.temp }}
+      run: 'set -eo pipefail
+
+        sudo mkdir /fc
+
+        truncate -s 8G state.xfs
+
+        mkfs.xfs -q -m reflink=1 state.xfs
+
+        sudo mount -o loop state.xfs /fc
+
+        trap ''sudo umount /fc'' EXIT
+
+        sudo env FC_BINARY="$PWD/firecracker-v1.17.0-x86_64" FC_KERNEL="$PWD/vmlinux" FC_STATE_ROOT=/fc FC_PUBLISHING_GUEST_ROOTFS="$PWD/guest.ext4" "$PWD/fc.test"
+        -test.run ''^TestNativePublishingRecoveryE2E$'' -test.count=3 -test.v -test.timeout=5m | tee "$RUNNER_TEMP/recovery.log"
+
+        test "$(grep -c ''^--- PASS: TestNativePublishingRecoveryE2E'' "$RUNNER_TEMP/recovery.log")" = 3
+
+        test "$(grep -c ''recovered native publishing digest='' "$RUNNER_TEMP/recovery.log")" = 3
+
+        test -z "$(sudo find /fc -name ''publishing-*'' -print -quit)"
+
+        '
+    - name: Firecracker packages
+      run: go test -tags firecracker -race -count=1 -p 1 -parallel 1 ./internal/runtime/firecracker/...
+    - name: Vet the runtime and the guest fixture
+      run: go vet -tags firecracker ./internal/runtime/firecracker/... ./internal/runtime/firecracker/testdata/native-publishing-guest
+    - name: Check guest and VM volume lifecycle
+      run: go test -race -count=1 ./internal/guestcontrol ./internal/runtime/directvm
+    if: github.repository == 'lilong555/fast-sandbox'
