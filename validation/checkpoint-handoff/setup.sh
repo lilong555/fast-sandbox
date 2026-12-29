@@ -22,7 +22,7 @@ if ! command -v mkfs.xfs; then sudo apt-get -qq -o Acquire::Retries=3 update; su
 if ! grep -qw xfs /proc/filesystems; then sudo modprobe xfs || grep -q xfs /proc/filesystems;fi
 git init -q "$OSB"
 git -C "$OSB" remote add origin https://github.com/opensandbox-group/OpenSandbox.git
-git -C "$OSB" fetch -q --no-tags --depth 1 origin 61aac3fe51c0a3a532048275e77d5b9e2321c839
+git -C "$OSB" fetch -q --no-tags --depth 1 origin c1afc67f8b2cd6dc2603aae23a106797ce6f2897
 git -C "$OSB" checkout --detach -q FETCH_HEAD
 git -C "$OSB" rev-parse HEAD |tee "$E/opensandbox"
 grep -Fx "commit: e0ff7e48eb6f3c74d634d26641acaece7da74563" "$OSB/manifests/third-party/fast-sandbox.commit"
@@ -31,9 +31,8 @@ git -C "$OSB" apply --index "$FIX"
 git -C "$OSB" diff --cached --check
 git -C "$OSB" diff --cached --stat
 git -C "$OSB" write-tree | tee "$E/tested-tree"
-test "$(cat "$E/tested-tree")" = 535abf6e530bf82a82db11221a51ee36751b82d4
+test "$(cat "$E/tested-tree")" = be779587ee304e7bf7d72deb0cbb8b4e2304b77b
 python3 -B -m unittest discover -s "$OSB/scripts/fast-sandbox-env/tests" -p test_latency_evidence.py
-git -C "$OSB" apply --check "$PWD/timing.diff"
 uv venv --python 3.12 "$W/venv"
 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_OPENSANDBOX=1.3.1 uv pip install --python "$W/venv/bin/python" "$OSB/cli" "$OSB/sdks/sandbox/python"
 "$OSB_BIN" --version
@@ -46,7 +45,6 @@ echo "execd=$EXECD" |tee "$E/execd"
 ) >"$W/env"
 docker build -q -f "$OSB/scripts/fast-sandbox-env/Dockerfile.sandbox-test-image" --build-arg "EXECD_IMAGE=$EXECD" -t "$SBX_IMAGE" "$OSB" |tee "$E/guest"
 docker save -o "$SOURCE_ARCHIVE" "$SBX_IMAGE"
-sed -i 's/^commit: .*/commit: 73595261578818bfdd81a248fa292c361d9cf0b9/' "$OSB/manifests/third-party/fast-sandbox.commit"
 python3 assemble.py
 bash -n "$START"
 bash "$START" up >"$W/start.log" 2>&1 || {
@@ -54,7 +52,7 @@ bash "$START" up >"$W/start.log" 2>&1 || {
   exit 1
 }
 git -C "$FSB_DIR" rev-parse HEAD |tee "$E/fast-sandbox"
-test "$(cat "$E/fast-sandbox")" = 73595261578818bfdd81a248fa292c361d9cf0b9
+test "$(cat "$E/fast-sandbox")" = e0ff7e48eb6f3c74d634d26641acaece7da74563
 df -h / /var/lib/fast-sandbox
 kubectl -n opensandbox-dataplane get sandboxpool -o custom-columns=NAME:.metadata.name,MAX:.spec.maxSandboxesPerPod
 kubectl -n opensandbox-dataplane get sandboxtemplate -o custom-columns=NAME:.metadata.name,STATUS:.status.phase
@@ -67,8 +65,4 @@ test "$(kubectl -n opensandbox-dataplane get pods -l app=sandbox-fastlet -o json
 kubectl get nodes
 grep -E 'warmImages Ready|p2p evidence|P2P evidence' "$W/start.log" |tee "$E/bootstrap.txt"
 grep -Eq 'P2P evidence .*peer=[1-9][0-9]+ bytes, nodes=2' "$E/bootstrap.txt"
-kubectl -n opensandbox-system get pods -o wide
-for app in fast-sandbox-controller opensandbox-server opensandbox-ingress-gateway;do
-  test "$(kubectl -n opensandbox-system get deployment "$app" -o json |jq -r '.spec.template.spec.nodeSelector["kubernetes.io/hostname"]')" = "$KIND_CLUSTER-control-plane"
-done
 touch "$W/ready"

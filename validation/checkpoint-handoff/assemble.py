@@ -64,12 +64,6 @@ template_up() {
 )
 lib = start.with_name("lib.sh")
 lib.write_text(lib.read_text().replace('SERVER_API_KEY="fast-sandbox-env"', 'SERVER_API_KEY="$NATIVE_API_KEY"'))
-for component in ('controller','server','gateway'):
-    lines=source.splitlines(True)
-    hits=[i for i,l in enumerate(lines) if '--set '+component+'.image.repository=' in l]
-    assert len(hits)==1
-    lines.insert(hits[0], '\t\t--set "'+component+'.nodeSelector.kubernetes\\.io/hostname=${KIND_CLUSTER}-control-plane" '+'\\'+'\n')
-    source=''.join(lines)
 start.write_text(source)
 
 # Reserve additional room for each Fastlet process group.
