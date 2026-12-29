@@ -1,0 +1,388 @@
+name: GEPA package, tests, DSPy contracts and documentation on the PR merge
+'on':
+  push:
+    branches:
+    - validation/gepa-package-d4ef7726-a
+permissions:
+  contents: read
+jobs:
+  fix:
+    name: Check Ruff Fix
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: gepa-ai/gepa
+        ref: 70d2f4a4fbf557bc0ace591d8e22198c2bb29666
+        persist-credentials: false
+    - name: Verify the PR merge and tested tree
+      shell: bash
+      run: 'set -euo pipefail
+
+        git rev-parse HEAD HEAD^{tree}
+
+        test "$(git rev-parse HEAD)" = 70d2f4a4fbf557bc0ace591d8e22198c2bb29666
+
+        test "$(git rev-parse HEAD^{tree})" = ad5572a9ef6fa9b7fce06632e7854bc58b4ed9e5'
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      with:
+        python-version: '3.11'
+    - name: Install uv with caching
+      uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884
+      with:
+        enable-cache: false
+    - name: Create and activate virtual environment
+      run: 'uv venv .venv --python 3.11
+
+        echo "${{ github.workspace }}/.venv/bin" >> $GITHUB_PATH
+
+        '
+    - name: Install dependencies
+      run: uv sync -p .venv --locked --extra dev
+    - name: Ruff Check
+      run: "uv run -p .venv ruff check --fix-only --diff --exit-non-zero-on-fix || (\n  echo \"\"\n  echo \"\u274C Ruff found issues that can be fixed automatically.\"\
+        \n  echo \"\U0001F4A1 To fix them locally, run:\"\n  echo \"\"\n  echo \"    pre-commit run --all-files\"\n  echo \"\"\n  echo \"Then commit and\
+        \ push the changes.\"\n  exit 1\n)\n"
+    if: github.repository == 'lilong555/fast-sandbox'
+    timeout-minutes: 24
+  typecheck:
+    name: Type Check
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: gepa-ai/gepa
+        ref: 70d2f4a4fbf557bc0ace591d8e22198c2bb29666
+        persist-credentials: false
+    - name: Verify the PR merge and tested tree
+      shell: bash
+      run: 'set -euo pipefail
+
+        git rev-parse HEAD HEAD^{tree}
+
+        test "$(git rev-parse HEAD)" = 70d2f4a4fbf557bc0ace591d8e22198c2bb29666
+
+        test "$(git rev-parse HEAD^{tree})" = ad5572a9ef6fa9b7fce06632e7854bc58b4ed9e5'
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      with:
+        python-version: '3.11'
+    - name: Install uv with caching
+      uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884
+      with:
+        enable-cache: false
+    - name: Create and activate virtual environment
+      run: 'uv venv .venv --python 3.11
+
+        echo "${{ github.workspace }}/.venv/bin" >> $GITHUB_PATH
+
+        '
+    - name: Install dependencies
+      run: uv sync -p .venv --locked --extra dev
+    - name: Run Pyright
+      run: uv run -p .venv pyright
+    if: github.repository == 'lilong555/fast-sandbox'
+    timeout-minutes: 24
+  test:
+    name: Run Tests (${{ matrix.python-version }}${{ matrix.os == 'windows-latest' && ', Windows' || '' }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+        - ubuntu-latest
+        python-version:
+        - '3.10'
+        - '3.11'
+        - '3.12'
+        - '3.13'
+        - '3.14'
+        include:
+        - os: windows-latest
+          python-version: '3.14'
+      max-parallel: 3
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: gepa-ai/gepa
+        ref: 70d2f4a4fbf557bc0ace591d8e22198c2bb29666
+        persist-credentials: false
+    - name: Verify the PR merge and tested tree
+      shell: bash
+      run: 'set -euo pipefail
+
+        git rev-parse HEAD HEAD^{tree}
+
+        test "$(git rev-parse HEAD)" = 70d2f4a4fbf557bc0ace591d8e22198c2bb29666
+
+        test "$(git rev-parse HEAD^{tree})" = ad5572a9ef6fa9b7fce06632e7854bc58b4ed9e5'
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      with:
+        python-version: ${{ matrix.python-version }}
+    - name: Install uv with caching
+      uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884
+      with:
+        enable-cache: false
+    - name: Create and activate virtual environment
+      run: 'uv venv .venv
+
+        if [ "$RUNNER_OS" = "Windows" ]; then bin_dir=Scripts; else bin_dir=bin; fi
+
+        echo "${{ github.workspace }}/.venv/$bin_dir" >> "$GITHUB_PATH"
+
+        '
+    - name: Install dependencies
+      run: 'uv sync -p .venv --locked --extra dev
+
+        uv pip list
+
+        '
+    - name: Run lint with tests
+      run: uv run -p .venv ruff check
+    - name: Run tests with pytest
+      run: uv run -p .venv pytest -vv -m "not llm_live and not extra" tests/
+    if: github.repository == 'lilong555/fast-sandbox'
+    timeout-minutes: 24
+  core_python315:
+    name: Python 3.15 Core
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: gepa-ai/gepa
+        ref: 70d2f4a4fbf557bc0ace591d8e22198c2bb29666
+        persist-credentials: false
+    - name: Verify the PR merge and tested tree
+      shell: bash
+      run: 'set -euo pipefail
+
+        git rev-parse HEAD HEAD^{tree}
+
+        test "$(git rev-parse HEAD)" = 70d2f4a4fbf557bc0ace591d8e22198c2bb29666
+
+        test "$(git rev-parse HEAD^{tree})" = ad5572a9ef6fa9b7fce06632e7854bc58b4ed9e5'
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      with:
+        python-version: '3.15'
+    - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884
+      with:
+        enable-cache: false
+    - name: Create core-only environment
+      run: 'uv venv .venv --python 3.15
+
+        uv pip install -p .venv pip pytest
+
+        '
+    - name: Install core package and dependency-free DSPy extra
+      run: uv run --no-sync -p .venv python -m pip install '.[dspy]'
+    - name: Check imports and core optimization with callable models
+      run: 'uv run --no-sync -p .venv python tests/ensure_gepa_dspy_dependency.py
+
+        uv run --no-sync -p .venv pytest -q tests/test_import.py tests/test_optimize.py tests/test_instruction_proposal.py tests/test_result.py
+
+        '
+    if: github.repository == 'lilong555/fast-sandbox'
+    timeout-minutes: 24
+  dspy_compatibility:
+    name: DSPy ${{ matrix.dspy-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dspy-version:
+        - 3.3.1
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: gepa-ai/gepa
+        ref: 70d2f4a4fbf557bc0ace591d8e22198c2bb29666
+        persist-credentials: false
+    - name: Verify the PR merge and tested tree
+      shell: bash
+      run: 'set -euo pipefail
+
+        git rev-parse HEAD HEAD^{tree}
+
+        test "$(git rev-parse HEAD)" = 70d2f4a4fbf557bc0ace591d8e22198c2bb29666
+
+        test "$(git rev-parse HEAD^{tree})" = ad5572a9ef6fa9b7fce06632e7854bc58b4ed9e5'
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      with:
+        python-version: '3.11'
+    - name: Install uv with caching
+      uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884
+      with:
+        enable-cache: false
+    - name: Create virtual environment
+      run: uv venv .venv --python 3.11
+    - name: Install GEPA test environment
+      run: uv sync -p .venv --locked --extra dev
+    - name: Install DSPy and restore the GEPA checkout
+      shell: bash
+      env:
+        DSPY_VERSION: ${{ matrix.dspy-version }}
+      run: "case \"$DSPY_VERSION\" in\n  latest) spec=\"dspy\" ;;\n  main) spec=\"dspy @ git+https://github.com/stanfordnlp/dspy.git@main\" ;;\n  *) spec=\"\
+        dspy==$DSPY_VERSION\" ;;\nesac\nuv pip install -p .venv \"$spec\"\n# DSPy pins an exact gepa release. Restore this checkout after resolving\n# DSPy's\
+        \ dependencies so future GEPA versions test runtime compatibility.\nuv pip install -p .venv --no-deps -e .\nuv pip list -p .venv | grep -iE '^(dspy|gepa)\
+        \ ' || true\n"
+    - name: Assert GEPA is loaded from this checkout
+      run: 'uv run --no-sync -p .venv python - <<''PY''
+
+        from pathlib import Path
+
+        import gepa
+
+
+        root = Path.cwd().resolve()
+
+        module = Path(gepa.__file__).resolve()
+
+        assert root in module.parents, f"Loaded {module}, expected a module under {root}"
+
+        PY
+
+        '
+    - name: Run DSPy consumer-contract tests
+      run: "uv run --no-sync -p .venv python -m pytest -vv \\\n  tests/test_dspy_compatibility.py \\\n  tests/test_dspy_full_program_adapter.py\n"
+    if: github.repository == 'lilong555/fast-sandbox'
+    timeout-minutes: 24
+  build_package:
+    name: Build Package
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+        - '3.10'
+        - '3.11'
+        - '3.12'
+        - '3.13'
+        - '3.14'
+      max-parallel: 3
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: gepa-ai/gepa
+        ref: 70d2f4a4fbf557bc0ace591d8e22198c2bb29666
+        persist-credentials: false
+    - name: Verify the PR merge and tested tree
+      shell: bash
+      run: 'set -euo pipefail
+
+        git rev-parse HEAD HEAD^{tree}
+
+        test "$(git rev-parse HEAD)" = 70d2f4a4fbf557bc0ace591d8e22198c2bb29666
+
+        test "$(git rev-parse HEAD^{tree})" = ad5572a9ef6fa9b7fce06632e7854bc58b4ed9e5'
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      with:
+        python-version: ${{ matrix.python-version }}
+    - name: Install uv with caching
+      uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884
+      with:
+        enable-cache: false
+    - name: Create and activate virtual environment
+      run: 'uv venv .venv
+
+        echo "${{ github.workspace }}/.venv/bin" >> $GITHUB_PATH
+
+        '
+    - name: Install dependencies
+      run: uv sync -p .venv --locked --extra dev
+    - name: Build
+      run: uv run -p .venv python -m build
+    - name: Install built package
+      run: uv pip install dist/*.whl -p .venv
+    - name: Test import gepa
+      run: uv run -p .venv python -c "import gepa"
+    - name: Install dependencies
+      run: 'uv run --isolated --extra dspy python tests/ensure_gepa_dspy_dependency.py
+
+        '
+    if: github.repository == 'lilong555/fast-sandbox'
+    timeout-minutes: 24
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: gepa-ai/gepa
+        ref: 70d2f4a4fbf557bc0ace591d8e22198c2bb29666
+        persist-credentials: false
+    - name: Verify the PR merge and tested tree
+      shell: bash
+      run: 'set -euo pipefail
+
+        git rev-parse HEAD HEAD^{tree}
+
+        test "$(git rev-parse HEAD)" = 70d2f4a4fbf557bc0ace591d8e22198c2bb29666
+
+        test "$(git rev-parse HEAD^{tree})" = ad5572a9ef6fa9b7fce06632e7854bc58b4ed9e5'
+    - name: Set up Python 3.11
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      with:
+        python-version: '3.11'
+    - name: Install uv with caching
+      uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884
+      with:
+        enable-cache: false
+    - name: Create virtual environment
+      run: 'uv venv .venv --python 3.11
+
+        echo "${{ github.workspace }}/.venv/bin" >> $GITHUB_PATH
+
+        '
+    - name: Install GEPA package
+      run: 'uv pip install -e ".[full]" -p .venv
+
+        '
+    - name: Install system dependencies for social cards
+      run: 'sudo apt-get update
+
+        sudo apt-get install -y libcairo2-dev libfreetype6-dev libffi-dev libjpeg-dev libpng-dev libz-dev
+
+        '
+    - name: Install documentation dependencies
+      run: 'cd docs
+
+        uv pip install -r requirements.txt -p ../.venv
+
+        '
+    - name: Validate API documentation
+      run: 'cd docs
+
+        uv run -p ../.venv python scripts/generate_api_docs.py --validate --skip-adapters
+
+        '
+    - name: Generate API documentation
+      run: 'cd docs
+
+        uv run -p ../.venv python scripts/generate_api_docs.py
+
+        '
+    - name: Install Playwright browsers
+      run: 'cd docs
+
+        uv run -p ../.venv playwright install chromium --with-deps
+
+        '
+    - name: Build documentation
+      run: 'cd docs
+
+        uv run -p ../.venv mkdocs build
+
+        '
+      env:
+        SCHOLARLY_PDF: '1'
+    - name: Generate social preview screenshots
+      run: 'cd docs
+
+        uv run -p ../.venv python scripts/generate_social_screenshots.py
+
+        '
+    name: Documentation build
+    if: github.repository == 'lilong555/fast-sandbox'
+    timeout-minutes: 24
