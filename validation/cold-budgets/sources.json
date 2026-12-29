@@ -10,5 +10,11 @@
   "envd": "0.8.0",
   "sdk": "2.62.1",
   "sdk_retries": 0,
-  "ttl_s": 120
+  "ttl_s": 240,
+  "template_disk": "8Gi",
+  "readiness_s": 165,
+  "sdk_requests_s": {
+    "readiness": 60,
+    "paired": 190
+  }
 }

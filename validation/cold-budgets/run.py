@@ -114,7 +114,7 @@ def build():
         },
         format="native",
         publish="s3://sandbox-images/publish",
-        resourceLimits={"cpu": "1", "memory": "512Mi", "disk": "4Gi"},
+        resourceLimits={"cpu": "1", "memory": "512Mi", "disk": "8Gi"},
         metadata={"osep0027-run": "cold-" + uuid.uuid4().hex[:12]},
     )
     code, obj = call("POST", "templates", args)
@@ -309,7 +309,11 @@ def start_watch(stack):
 
 def check_gone(ident):
     start = time.monotonic()
-    for _ in range(155):
+    sample_at = 0.0
+    for _ in range(900):
+        age = time.monotonic() - start
+        if age > 275:
+            break
         status = call("GET", "sandboxes/" + ident)[0]
         cr = getcr("sandboxes", ident)
         alive = sp.run(["pgrep", "-x", "firecracker"], stdout=sp.DEVNULL).returncode == 0
@@ -332,6 +336,17 @@ def check_gone(ident):
         ).splitlines()
         state = any(d.startswith("sandboxes/") for d in dirs)
         jail = any(d.startswith("jails/") and d.count("/") == 2 for d in dirs)
+        if age >= sample_at:
+            emit(
+                "pending_cleanup",
+                age_s=round(age, 3),
+                native=status,
+                cr=bool(cr),
+                firecracker=alive,
+                state_dir=state,
+                jail=jail,
+            )
+            sample_at += 10
         if status == 404 and not cr and not alive and not state and not jail:
             emit(
                 "reclaimed",
@@ -356,6 +371,8 @@ def check_gone(ident):
         jail=jail,
         uid=uid,
     )
+    if status == 200 and ident in allocations:
+        emit("teardown_fallback", status=call("DELETE", "sandboxes/" + ident)[0])
     raise RuntimeError("cleanup")
 
 
@@ -367,13 +384,13 @@ def trial():
     before = len(allocations)
     instance = None
     stage = "create"
-    extra = {"request_timeout": 130} if variant == "paired" else {}
+    extra = {"request_timeout": 190} if variant == "paired" else {}
     emit(
         "sdk_start",
         profile=variant,
         sdk_request_s=extra.get("request_timeout", 60),
-        readiness_s=30 if variant == "default" else 105,
-        lifetime_s=120,
+        readiness_s=30 if variant == "default" else 165,
+        lifetime_s=240,
     )
     try:
         instance = Sandbox.create(
@@ -384,7 +401,7 @@ def trial():
             http_version="1.1",
             retries=0,
             **extra,
-            timeout=120,
+            timeout=240,
             metadata={"osep0027-run": marker},
         )
         elapsed = time.monotonic() - started
@@ -552,7 +569,7 @@ def probe():
         out = stack.enter_context((W / "adapter.log").open("w"))
         params = [W / "timed", "--config", cfg]
         if variant != "default":
-            params += ["--ready", "105s"]
+            params += ["--ready", "165s"]
         p = sp.Popen(params, stdout=out, stderr=out)
         stack.callback(stop, p)
         wait_healthy(24981, p)
@@ -569,7 +586,7 @@ def probe():
         cold = trial()
         dart()
         emit("after_attempt", result=cold, cached=cached(), elapsed_ns=time.time_ns())
-        for _ in range(170):
+        for _ in range(245):
             if cached():
                 break
             time.sleep(1)
@@ -603,12 +620,15 @@ def probe():
             passes.append(trial())
         dart()
         emit("summary", cold=cold, warm=passes, cr_watch_alive=watcher.poll() is None)
+        assert watcher.poll() is None
         assert all(passes)
         rows = [row for row in parse_logs() if row["operation"] == "create"]
         assert len(rows) == 3 and len(set(allocations)) == 3
-        assert rows[0]["status"] == (201 if cold else 503)
+        assert rows[0]["status"] in (201, 503)
+        if cold:
+            assert rows[0]["status"] == 201
         assert all(row["status"] == 201 for row in rows[1:])
-        if not cold:
+        if rows[0]["status"] == 503:
             assert rows[0]["native_delete"] in ("accepted", "confirmed", "absent")
         print("CHECKED", json.dumps(rows), flush=True)
 

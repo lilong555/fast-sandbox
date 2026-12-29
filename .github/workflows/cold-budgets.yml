@@ -1,8 +1,8 @@
-name: Cold creation with separate E2B request, readiness and lifetime budgets
+name: Measure SDK request expiry during a cold 8Gi E2B template pull and check recovery
 'on':
   push:
     branches:
-    - validation/cold-budgets-0bb3c014-a
+    - validation/cold-template-8gi-0bb3c014-a
 permissions:
   contents: read
 jobs:
@@ -44,7 +44,6 @@ jobs:
       fail-fast: false
       matrix:
         profile:
-        - default
         - readiness
         - paired
     env:
