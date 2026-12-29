@@ -1,0 +1,74 @@
+diff --git a/extensions/controllers/sandboxclaim_controller.go b/extensions/controllers/sandboxclaim_controller.go
+index 73e65b9c..e684921c 100644
+--- a/extensions/controllers/sandboxclaim_controller.go
++++ b/extensions/controllers/sandboxclaim_controller.go
+@@ -1442,7 +1442,7 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
+ 		// Under Recreate, mirror the pool controller's isSandboxStale semantics:
+ 		// trust the O(1) templateRef + blueprint hash label match first (preserving
+ 		// webhook-mutated Sandboxes created from the current template), and fall back
+-		// to compareSandboxBlueprint only when the hash label differs. Dropping without
++		// to matchesOwnedBlueprint only when the hash label differs. Dropping without
+ 		// requeue is safe when stale because the pool controller is deleting it and will
+ 		// enqueue a fresh replacement via the Sandbox watch.
+ 		if strategy == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType {
+@@ -1452,7 +1452,7 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
+ 			}
+ 			adoptedHash := adopted.Labels[v1beta1.SandboxTemplateHashLabel]
+ 			if (adoptedHash == "" || adoptedHash != expectedBlueprintHash) &&
+-				!compareSandboxBlueprint(expectedTemplate, &adopted.Spec.SandboxBlueprint) {
++				!matchesOwnedBlueprint(expectedTemplate, adopted) {
+ 				logger.V(1).Info("Skipping stale candidate under Recreate strategy", "sandbox", adopted.Name, "warmPool", claim.Spec.WarmPoolRef.Name)
+ 				continue
+ 			}
+diff --git a/extensions/controllers/sandboxwarmpool_controller.go b/extensions/controllers/sandboxwarmpool_controller.go
+index c36bf227..b6bbced3 100644
+--- a/extensions/controllers/sandboxwarmpool_controller.go
++++ b/extensions/controllers/sandboxwarmpool_controller.go
+@@ -1646,6 +1646,11 @@ func computeSandboxBlueprintHash(template *extensionsv1beta1.SandboxTemplate) (s
+ 	if err != nil {
+ 		return "", fmt.Errorf("failed to marshal sandbox blueprint for hashing: %w", err)
+ 	}
++	// A raw label can describe a member with DNSNone even when the
++	// current Pod template leaves DNS configuration to Kubernetes.
++	if bp.PodTemplate.Spec.DNSPolicy == "" {
++		return sandboxcontrollers.NameHash("pod-default-dns:" + string(specJSON)), nil
++	}
+ 	return sandboxcontrollers.NameHash(string(specJSON)), nil
+ }
+ 
+@@ -1867,7 +1872,7 @@ func (r *SandboxWarmPoolReconciler) isSandboxStale(
+ 	// Perform a semantic comparison of the sandbox blueprint.
+ 	// We normalize the pod spec by applying the same secure defaults
+ 	// used during creation to avoid false positives from controller-injected fields.
+-	isStale := !compareSandboxBlueprint(template, &sandbox.Spec.SandboxBlueprint)
++	isStale := !matchesOwnedBlueprint(template, sandbox)
+ 
+ 	// Save the result for the next sandbox with this same hash and secure-defaults shape.
+ 	if sandboxHash != "" {
+@@ -1877,6 +1882,26 @@ func (r *SandboxWarmPoolReconciler) isSandboxStale(
+ 	return isStale
+ }
+ 
++// An older pool member can have a raw label and admission-injected fields.
++// Trust that label only when policy-dependent defaults also agree.
++func matchesOwnedBlueprint(template *extensionsv1beta1.SandboxTemplate, sb *sandboxv1beta1.Sandbox) bool {
++	if compareSandboxBlueprint(template, &sb.Spec.SandboxBlueprint) {
++		return true
++	}
++	label := sb.Labels[sandboxv1beta1.SandboxTemplateHashLabel]
++	if label == "" {
++		return false
++	}
++	raw, err := json.Marshal(template.Spec.SandboxBlueprint)
++	if err != nil || label != sandboxcontrollers.NameHash(string(raw)) {
++		return false
++	}
++	expected := template.Spec.PodTemplate.Spec.DeepCopy()
++	ApplySandboxSecureDefaults(template, expected)
++	actual := &sb.Spec.PodTemplate.Spec
++	return expected.DNSPolicy == actual.DNSPolicy && equality.Semantic.DeepEqual(expected.DNSConfig, actual.DNSConfig)
++}
++
+ // comparePodSpecs checks if the pod spec in the sandbox is semantically equal to the template,
+ // normalizing for fields that the controller populates by default.
+ func comparePodSpecs(template *extensionsv1beta1.SandboxTemplate, actualSandboxSpec *corev1.PodSpec) bool {

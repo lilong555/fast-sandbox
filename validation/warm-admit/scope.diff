@@ -1,0 +1,16 @@
+diff --git a/extensions/controllers/sandboxwarmpool_controller.go b/extensions/controllers/sandboxwarmpool_controller.go
+index c36bf227..718a5f9d 100644
+--- a/extensions/controllers/sandboxwarmpool_controller.go
++++ b/extensions/controllers/sandboxwarmpool_controller.go
+@@ -1646,6 +1646,11 @@ func computeSandboxBlueprintHash(template *extensionsv1beta1.SandboxTemplate) (s
+ 	if err != nil {
+ 		return "", fmt.Errorf("failed to marshal sandbox blueprint for hashing: %w", err)
+ 	}
++	// A raw label can describe a member with DNSNone even when the
++	// current Pod template leaves DNS configuration to Kubernetes.
++	if bp.PodTemplate.Spec.DNSPolicy == "" {
++		return sandboxcontrollers.NameHash("pod-default-dns:" + string(specJSON)), nil
++	}
+ 	return sandboxcontrollers.NameHash(string(specJSON)), nil
+ }
+ 
