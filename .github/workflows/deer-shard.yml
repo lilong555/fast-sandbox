@@ -1,0 +1,84 @@
+name: Check shared vs isolated storage while the four pytest workers run
+'on':
+  push:
+    branches:
+    - validation/deer-exports-3c0763f7-a
+permissions:
+  contents: read
+jobs:
+  backend:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: deerflow
+          POSTGRES_PASSWORD: deerflow
+          POSTGRES_DB: deerflow_test
+        ports:
+        - 5432:5432
+        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+        - 6379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 10s --health-timeout 5s --health-retries 5
+    env:
+      TEST_POSTGRES_URI: postgresql://deerflow:deerflow@localhost:5432/deerflow_test?sslmode=disable
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/deer-files
+    - name: Stage the exact PR inputs
+      run: cp -r validation/deer-files "$RUNNER_TEMP/observations"
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        ref: 3c0763f716cc57a202d405a27757f47ccc6564e4
+        repository: bytedance/deer-flow
+    - name: Use official main and unmodified worker script
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 3c0763f716cc57a202d405a27757f47ccc6564e4
+
+        git diff --exit-code HEAD
+
+        '
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: Install uv
+      uses: astral-sh/setup-uv@v7
+      with:
+        version: 0.11.1
+        enable-cache: false
+    - name: Install backend dependencies
+      working-directory: backend
+      run: uv sync --locked --group dev --extra postgres
+    - name: Measure two ordinary preview workloads alongside backend shard 2 of 4
+      working-directory: backend
+      env:
+        DEERFLOW_TEST_WORKFLOW_POSTGRES: ${{ env.TEST_POSTGRES_URI }}
+        DEDUPE_TEST_POSTGRES_URL: ${{ env.TEST_POSTGRES_URI }}
+        DEERFLOW_TEST_HELM_POSTGRES: '1'
+      run: 'set -euo pipefail
+
+        export WORKER_LOG="$RUNNER_TEMP/worker.log"
+
+        rc=0
+
+        uv run --no-sync python -u "$RUNNER_TEMP/observations/measure_ci.py" || rc=$?
+
+        grep -E ''(^[0-9]+ (passed|failed|skipped|errors?)|^::group::Worker|^::warning title=Flaky test|^::error::|^FAILED |^ERROR tests/|^E
+        +[[:alnum:].]+Error:)'' "$WORKER_LOG" |grep -Eiv ''password|authorization|api.key|bearer|secret.value''|cut -c1-190|tail -55
+        || true
+
+        git diff --exit-code HEAD
+
+        test "$rc" = 0
+
+        '
