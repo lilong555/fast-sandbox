@@ -2,7 +2,7 @@ name: WarmPool admission tolerance, policy updates and Claim identity on 4e58dad
 'on':
   push:
     branches:
-    - validation/warm-admit-4e58dad3-a
+    - validation/warm-admit-4e58dad3-b
 permissions:
   contents: read
 jobs:

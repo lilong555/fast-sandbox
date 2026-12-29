@@ -16,7 +16,11 @@ def b64(data):
 class Inject(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         size=int(self.headers.get('Content-Length','0'))
-        if self.path!="/test" or size<=0 or size>4_000_000 or self.client_address[0] != self.server.node:
+        route, _, query = self.path.partition("?")
+        node = self.client_address[0] == self.server.node
+        if not self.server.total:
+            print("Admission URI",route,"query",query.startswith("timeout="),"node",node,"size",size,flush=True)
+        if route!="/test" or size<=0 or size>4_000_000 or not node:
             self.send_error(400)
             return
         request=json.loads(self.rfile.read(size))['request']
