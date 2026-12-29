@@ -22,14 +22,15 @@ test -r /usr/share/keyrings/debian-archive-keyring.gpg
 test "$(df --output=avail -B1 "$tmp"|tail -1)" -gt 20000000000
 kvm_group="$(stat --format=%G /dev/kvm)"
 test "$kvm_group" = kvm
-sudo -u "$(id -un)" -g kvm test -w /dev/kvm
+runner=(sudo setpriv --reuid="$(id -u)" --regid="$(stat -c %g /dev/kvm)" --clear-groups)
+"${runner[@]}" test -w /dev/kvm
 for type in separate shared;do
     if test "$type" = separate;then
         truncate -s 6G base.img
         mkfs.ext4 -q -F -E lazy_itable_init=1,lazy_journal_init=1 base.img
         sudo mount -o loop base.img "$tmp/root"
         sudo debootstrap --arch=amd64 --variant=minbase --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
-           --include=systemd-sysv,udev,util-linux,linux-image-amd64,initramfs-tools,kmod,xfsprogs,coreutils,diffutils \
+           --include=systemd-sysv,udev,util-linux,mount,linux-image-amd64,initramfs-tools,kmod,xfsprogs,coreutils,diffutils \
            bookworm "$tmp/root" https://deb.debian.org/debian >build.log 2>&1 || { tail -36 build.log; exit 2; }
         sudo install -m 0755 "$source_script" root/usr/local/bin/provision.sh
         sudo install -m 0755 "$checks/guest-boot.sh" root/usr/local/bin/guest-boot.sh
@@ -78,8 +79,9 @@ UNIT
         drives=(-drive file=var.img,if=virtio,format=raw,cache=none)
     fi
     sudo umount "$tmp/root"
+    echo "QEMU $type"
     result=0
-    sudo -u "$(id -un)" -g kvm timeout 300 qemu-system-x86_64 -enable-kvm -cpu host -m 2048 -smp 2 -nodefaults -display none -serial stdio -monitor none -nic none \
+    "${runner[@]}" sudo -u "$(id -un)" -g kvm timeout 300 qemu-system-x86_64 -enable-kvm -cpu host -m 2048 -smp 2 -nodefaults -display none -serial stdio -monitor none -nic none \
        -kernel kernel -initrd initrd -append "console=ttyS0 root=/dev/vda rw rootwait panic=1 probe.filesystem=stateroot systemd.show_status=0" \
        -drive file=system.img,if=virtio,format=raw,cache=none "${drives[@]}" > "$type.serial" 2>&1 || result=$?
     tr -d '\r' < "$type.serial" > "$type.log"

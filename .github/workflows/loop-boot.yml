@@ -2,7 +2,7 @@ name: Two guest reboots with the generated XFS unit inside an offline KVM guest
 'on':
   push:
     branches:
-    - validation/loop-boot-c1a41a9c-a
+    - validation/loop-boot-c1a41a9c-b
 permissions:
   contents: read
 jobs:
