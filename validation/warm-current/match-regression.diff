@@ -1,0 +1,38 @@
+diff --git a/extensions/controllers/sandboxwarmpool_rollingupdate_test.go b/extensions/controllers/sandboxwarmpool_rollingupdate_test.go
+index 9b148447..d257cc1f 100644
+--- a/extensions/controllers/sandboxwarmpool_rollingupdate_test.go
++++ b/extensions/controllers/sandboxwarmpool_rollingupdate_test.go
+@@ -1371,9 +1371,12 @@ func TestReconcilePool_UpdatedReplicas_UpgradeFromLegacyRawHashWithMixedNetworkP
+ 		name               string
+ 		currentHasExplicit bool
+ 		reverseOrder       bool
++		pinTokenMount      bool
+ 	}{
+ 		{name: "nil-to-explicit/forward", currentHasExplicit: true, reverseOrder: false},
+ 		{name: "nil-to-explicit/reverse", currentHasExplicit: true, reverseOrder: true},
++		{name: "nil-to-explicit/pinned-forward", currentHasExplicit: true, pinTokenMount: true},
++		{name: "nil-to-explicit/pinned-reverse", currentHasExplicit: true, pinTokenMount: true, reverseOrder: true},
+ 		{name: "explicit-to-nil/forward", currentHasExplicit: false, reverseOrder: false},
+ 		{name: "explicit-to-nil/reverse", currentHasExplicit: false, reverseOrder: true},
+ 	} {
+@@ -1387,6 +1390,9 @@ func TestReconcilePool_UpdatedReplicas_UpgradeFromLegacyRawHashWithMixedNetworkP
+ 			// so toggling spec.networkPolicy between nil and {} gave both warm members
+ 			// the exact same SandboxTemplateHashLabel despite different DNS specs.
+ 			tmplImplicitDNS := createTemplate(ns)
++			if tc.pinTokenMount {
++				tmplImplicitDNS.Spec.PodTemplate.Spec.AutomountServiceAccountToken = new(false)
++			}
+ 			tmplExplicitNP := tmplImplicitDNS.DeepCopy()
+ 			tmplExplicitNP.Spec.NetworkPolicy = &extensionsv1beta1.NetworkPolicySpec{}
+ 
+@@ -1400,7 +1406,9 @@ func TestReconcilePool_UpdatedReplicas_UpgradeFromLegacyRawHashWithMixedNetworkP
+ 			}
+ 			newEffectiveHash, err := computeSandboxBlueprintHash(currentTmpl)
+ 			require.NoError(t, err)
+-			require.NotEqual(t, legacyRawHash, newEffectiveHash, "upgrade must miss the hash-equality fast path")
++			if !tc.pinTokenMount {
++				require.NotEqual(t, legacyRawHash, newEffectiveHash, "upgrade must miss the hash-equality fast path")
++			}
+ 
+ 			wp := newTestPool(poolName, currentTmpl.Name, 2)
+ 			wp.Spec.UpdateStrategy = &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{
