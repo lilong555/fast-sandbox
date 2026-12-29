@@ -1,0 +1,19 @@
+{
+  "pr": "8abee159d8477f3d66f0947335043122edcabff4",
+  "author": "lilong555",
+  "branch": "fix/deermem-unicode-separators",
+  "upstream": "3c0763f716cc57a202d405a27757f47ccc6564e4",
+  "merge": "39388a19ccf1c670fefd25efd9926dcfaa8ffa2f",
+  "merge_tree": "400932fb7ef1d793a6301ff254fa558a3b0df47f",
+  "branch_tree": "ede3f0fe39cb01aa1de8f1bb063a3a6f8ea15a98",
+  "candidate": "4337bd130689af7434095e09ab8cdac589cbfa13",
+  "backend": "bab086247c8a51990771f73fc82f52dbe1f51063",
+  "files": [
+    "backend/packages/harness/deerflow/agents/memory/AGENTS.md",
+    "backend/packages/harness/deerflow/agents/memory/backends/deermem/deermem/core/storage.py",
+    "backend/tests/test_memory_storage_markdown.py",
+    "docs/guide/memory.md"
+  ],
+  "patch": "a15508b5f595d94107d3e6bc6ff48ed766ac74f041e5837002d0a9cd87591635",
+  "drop": "55f71fe00effe5917deb72a3afb7b0d6ff55cec49c746701a37b78d39159b94e"
+}

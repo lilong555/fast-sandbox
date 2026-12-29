@@ -1,0 +1,202 @@
+name: Verify DeerMem fact round trips and current offline test shards
+'on':
+  push:
+    branches:
+    - validation/deermem-3c0763f7-a
+permissions:
+  contents: read
+jobs:
+  public-storage:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 26
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/deer-7891
+    - name: Stage the exact PR inputs
+      run: cp -r validation/deer-7891 "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        ref: 3c0763f716cc57a202d405a27757f47ccc6564e4
+        repository: bytedance/deer-flow
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: Install uv
+      uses: astral-sh/setup-uv@v7
+      with:
+        version: 0.11.1
+        enable-cache: false
+    - name: Install backend dependencies
+      working-directory: backend
+      run: uv sync --locked --group dev
+    - name: Reproduce the fresh load and reload behavior on main
+      run: 'set -euo pipefail
+
+        git apply --index "$RUNNER_TEMP/checks/test.diff"
+
+        cd backend
+
+        uv run --no-sync python "$RUNNER_TEMP/checks/storage.py"
+
+        rc=0
+
+        uv run --no-sync pytest -q --tb=no tests/test_memory_storage_markdown.py::test_fact_json_content_preserves_line_separators
+        >"$RUNNER_TEMP/before.log" 2>&1 || rc=$?
+
+        grep -E ''^FAILED|^.*[0-9]+ (failed|passed)'' "$RUNNER_TEMP/before.log" |tail -15
+
+        test "$rc" = 1
+
+        grep -q ''12 failed, 4 passed'' "$RUNNER_TEMP/before.log"
+
+        cd ..
+
+        git apply --index -R "$RUNNER_TEMP/checks/test.diff"
+
+        git diff --exit-code HEAD
+
+        '
+    - name: Verify merge tree and unchanged backend against GitHub merge ref
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 3c0763f716cc57a202d405a27757f47ccc6564e4
+
+        git apply --index "$RUNNER_TEMP/checks/source.diff"
+
+        git diff --cached --check
+
+        test "$(git write-tree)" = 4337bd130689af7434095e09ab8cdac589cbfa13
+
+        test "$(git rev-parse "$(git write-tree)":backend)" = bab086247c8a51990771f73fc82f52dbe1f51063
+
+        git write-tree
+
+        git diff --cached --stat
+
+        '
+    - name: Exercise public persistence, cache reload and guidance
+      run: 'set -euo pipefail
+
+        make check-agent-guidance
+
+        cd backend
+
+        uv run --no-sync python "$RUNNER_TEMP/checks/storage.py"
+
+        uv run --no-sync pytest -q --tb=short tests/test_memory_storage_markdown.py::test_fact_json_content_preserves_line_separators
+
+        make lint
+
+        git diff --exit-code
+
+        '
+    - name: Blocking I/O tests
+      run: 'set -euo pipefail
+
+        cd backend
+
+        make test-blocking-io >"$RUNNER_TEMP/blocking.log" 2>&1 || { tail -28 "$RUNNER_TEMP/blocking.log"; exit 1; }
+
+        tail -7 "$RUNNER_TEMP/blocking.log"
+
+        git diff --exit-code
+
+        '
+  backend:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 26
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+        - 1
+        - 2
+        - 3
+        - 4
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: deerflow
+          POSTGRES_PASSWORD: deerflow
+          POSTGRES_DB: deerflow_test
+        ports:
+        - 5432:5432
+        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+        - 6379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 10s --health-timeout 5s --health-retries 5
+    env:
+      TEST_POSTGRES_URI: postgresql://deerflow:deerflow@localhost:5432/deerflow_test?sslmode=disable
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/deer-7891
+    - name: Stage the exact PR inputs
+      run: cp -r validation/deer-7891 "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        ref: 3c0763f716cc57a202d405a27757f47ccc6564e4
+        repository: bytedance/deer-flow
+    - name: Verify merge tree and unchanged backend against GitHub merge ref
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 3c0763f716cc57a202d405a27757f47ccc6564e4
+
+        git apply --index "$RUNNER_TEMP/checks/source.diff"
+
+        git diff --cached --check
+
+        test "$(git write-tree)" = 4337bd130689af7434095e09ab8cdac589cbfa13
+
+        test "$(git rev-parse "$(git write-tree)":backend)" = bab086247c8a51990771f73fc82f52dbe1f51063
+
+        git write-tree
+
+        git diff --cached --stat
+
+        '
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: Install uv
+      uses: astral-sh/setup-uv@v7
+      with:
+        version: 0.11.1
+        enable-cache: false
+    - name: Install backend dependencies
+      working-directory: backend
+      run: uv sync --locked --group dev --extra postgres
+    - name: Run unit tests of backend (shard ${{ matrix.shard }} of ${{ strategy.job-total }})
+      working-directory: backend
+      env:
+        DEERFLOW_TEST_WORKFLOW_POSTGRES: ${{ env.TEST_POSTGRES_URI }}
+        DEDUPE_TEST_POSTGRES_URL: ${{ env.TEST_POSTGRES_URI }}
+        DEERFLOW_TEST_HELM_POSTGRES: '1'
+      run: 'set -euo pipefail
+
+        out="$RUNNER_TEMP/core.log"
+
+        rc=0
+
+        uv run --no-sync python scripts/ci_test_workers.py ${{ matrix.shard }} ${{ strategy.job-total }} >"$out" 2>&1 || rc=$?
+
+        grep -E ''(^[0-9]+ passed|^::group::Worker|^::warning title=Flaky test|^::error::Failed workers|^FAILED |^ERROR tests/|^E +[[:alnum:].]+Error:|^\S*
+        +[0-9]+ failed,)'' "$out" |grep -Eiv ''password|authorization|api.key|bearer|secret.value''|cut -c1-225|tail -65 || true
+
+        test "$rc" = 0
+
+        git diff --exit-code
+
+        '
