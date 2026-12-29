@@ -1,0 +1,497 @@
+diff --git a/docs/docs/guides/cost-tracking.md b/docs/docs/guides/cost-tracking.md
+index c32e08b..be1e4c9 100644
+--- a/docs/docs/guides/cost-tracking.md
++++ b/docs/docs/guides/cost-tracking.md
+@@ -67,6 +67,36 @@ When you pass a string model name, GEPA creates an `LM` instance internally. Whe
+ 
+ ---
+ 
++## Per-proposal usage
++
++The default reflector and `ComBEEReflectionLM` include `reflection_usage` in
++`ReflectionProposal.metadata`. It contains `cost_usd`, `tokens_in`, `tokens_out`,
++`calls`, and `estimated`, plus a `components` dictionary with the same counters
++for each updated component. ComBEE includes its map and reduce calls. Outputs
++rejected during parsing are included in usage, and completed calls reused by a
++ComBEE retry are attributed once to the resulting proposal.
++
++GEPA forwards this metadata to `on_proposal_end`, candidate metadata, and the
++`proposal_reflection_metadata` experiment table. For example, a callback can read
++`event["metadata"]["reflection_usage"]["cost_usd"]` to compare reflection spend
++across proposals. A reflection with no text updates is skipped by the engine;
++its spend remains in the LM's cumulative counters.
++
++Usage is attached to individual `LMOutput` responses, so concurrent proposals
++sharing an LM and batched proposals retain separate accounting. A missing price
++or counter is `None`; if any call has an unknown field, the corresponding proposal
++total is also `None`. `TrackingLM` marks its token estimates with `estimated=True`
++and leaves cost unknown. Custom callables can report usage explicitly:
++
++```python
++from gepa.lm import LMOutput, LMUsage
++
++output = LMOutput(
++    "```\nUpdated instruction\n```",
++    usage=LMUsage(cost_usd=0.002, tokens_in=200, tokens_out=40),
++)
++```
++
+ ## Stopping on cost budget
+ 
+ Use `max_reflection_cost` to stop optimization when the reflection LM's cumulative cost reaches a USD budget:
+diff --git a/src/gepa/lm.py b/src/gepa/lm.py
+index bc3b577..e7224c5 100644
+--- a/src/gepa/lm.py
++++ b/src/gepa/lm.py
+@@ -22,11 +22,22 @@ from __future__ import annotations
+ 
+ import logging
+ import threading
++from dataclasses import dataclass
+ from typing import Any, cast
+ 
+ logger = logging.getLogger(__name__)
+ 
+ 
++@dataclass(frozen=True)
++class LMUsage:
++    """Usage for one completion. Unreported counters and prices stay ``None``."""
++
++    cost_usd: float | None = None
++    tokens_in: int | None = None
++    tokens_out: int | None = None
++    estimated: bool = False
++
++
+ class LMOutput(str):
+     """A string completion that retains optional provider termination metadata.
+ 
+@@ -36,14 +47,16 @@ class LMOutput(str):
+     """
+ 
+     finish_reason: str | None
++    usage: LMUsage | None
+ 
+-    def __new__(cls, value: str, *, finish_reason: str | None = None):
++    def __new__(cls, value: str, *, finish_reason: str | None = None, usage: LMUsage | None = None):
+         instance = super().__new__(cls, value)
+         instance.finish_reason = finish_reason
++        instance.usage = usage
+         return instance
+ 
+     def strip(self, chars: str | None = None) -> LMOutput:
+-        return type(self)(super().strip(chars), finish_reason=self.finish_reason)
++        return type(self)(super().strip(chars), finish_reason=self.finish_reason, usage=self.usage)
+ 
+ 
+ class LM:
+@@ -112,6 +125,25 @@ class LM:
+                 "Consider increasing max_tokens for better results."
+             )
+ 
++    def _record_usage(self, response: Any) -> LMUsage:
++        import litellm
++
++        try:
++            cost = litellm.completion_cost(completion_response=response)
++        except Exception:
++            cost = None
++        usage = getattr(response, "usage", None)
++        call_usage = LMUsage(
++            cost_usd=cost,
++            tokens_in=getattr(usage, "prompt_tokens", None),
++            tokens_out=getattr(usage, "completion_tokens", None),
++        )
++        with self._cost_lock:
++            self._total_cost += call_usage.cost_usd or 0.0
++            self._total_tokens_in += call_usage.tokens_in or 0
++            self._total_tokens_out += call_usage.tokens_out or 0
++        return call_usage
++
+     def __call__(self, prompt: str | list[dict[str, Any]]) -> str:
+         import litellm
+ 
+@@ -131,24 +163,9 @@ class LM:
+         # Non-streaming calls always return ModelResponse (not CustomStreamWrapper)
+         self._check_truncation(completion.choices)  # type: ignore[union-attr]
+ 
+-        # Accumulate cost
+-        try:
+-            cost = litellm.completion_cost(completion_response=completion) or 0.0  # type: ignore[attr-defined]
+-        except Exception:
+-            cost = 0.0
+-
+-        # Accumulate token usage
+-        usage = getattr(completion, "usage", None)
+-        tokens_in = (getattr(usage, "prompt_tokens", 0) or 0) if usage is not None else 0
+-        tokens_out = (getattr(usage, "completion_tokens", 0) or 0) if usage is not None else 0
+-
+-        with self._cost_lock:
+-            self._total_cost += cost
+-            self._total_tokens_in += tokens_in
+-            self._total_tokens_out += tokens_out
+-
++        usage = self._record_usage(completion)
+         choice = completion.choices[0]  # type: ignore[union-attr]
+-        return LMOutput(choice.message.content or "", finish_reason=getattr(choice, "finish_reason", None))
++        return LMOutput(choice.message.content or "", finish_reason=getattr(choice, "finish_reason", None), usage=usage)
+ 
+     def batch_complete(
+         self, messages_list: list[list[dict[str, Any]]], max_workers: int = 10, **kwargs: Any
+@@ -177,9 +194,6 @@ class LM:
+             **merged,
+         )
+ 
+-        batch_cost = 0.0
+-        batch_tokens_in = 0
+-        batch_tokens_out = 0
+         results: list[str] = []
+         for resp in responses:
+             if isinstance(resp, Exception):
+@@ -188,21 +202,12 @@ class LM:
+             self._check_truncation(resp.choices)
+             choice = resp.choices[0]
+             results.append(
+-                LMOutput(choice.message.content or "", finish_reason=getattr(choice, "finish_reason", None)).strip()
++                LMOutput(
++                    choice.message.content or "",
++                    finish_reason=getattr(choice, "finish_reason", None),
++                    usage=self._record_usage(resp),
++                ).strip()
+             )
+-            try:
+-                batch_cost += litellm.completion_cost(completion_response=resp) or 0.0  # type: ignore[attr-defined]
+-            except Exception:
+-                pass
+-            usage = getattr(resp, "usage", None)
+-            if usage is not None:
+-                batch_tokens_in += getattr(usage, "prompt_tokens", 0) or 0
+-                batch_tokens_out += getattr(usage, "completion_tokens", 0) or 0
+-
+-        with self._cost_lock:
+-            self._total_cost += batch_cost
+-            self._total_tokens_in += batch_tokens_in
+-            self._total_tokens_out += batch_tokens_out
+ 
+         return results
+ 
+@@ -248,6 +253,19 @@ class TrackingLM:
+     def _estimate_tokens(self, text: str) -> int:
+         return max(1, len(text) // self._CHARS_PER_TOKEN)
+ 
++    def _with_usage(self, prompt: Any, result: str) -> LMOutput:
++        if isinstance(result, LMOutput) and result.usage is not None:
++            return result
++        return LMOutput(
++            result,
++            finish_reason=getattr(result, "finish_reason", None),
++            usage=LMUsage(
++                tokens_in=self._estimate_tokens(prompt if isinstance(prompt, str) else str(prompt)),
++                tokens_out=self._estimate_tokens(result),
++                estimated=True,
++            ),
++        )
++
+     def __call__(self, prompt: str | list[dict[str, Any]]) -> str:
+         if isinstance(prompt, str):
+             self._total_tokens_in += self._estimate_tokens(prompt)
+@@ -258,6 +276,7 @@ class TrackingLM:
+ 
+         if isinstance(result, str):
+             self._total_tokens_out += self._estimate_tokens(result)
++            return self._with_usage(prompt, result)
+ 
+         return result
+ 
+@@ -278,7 +297,10 @@ class TrackingLM:
+                 for result in results:
+                     if isinstance(result, str):
+                         self._total_tokens_out += self._estimate_tokens(result)
+-                return results
++                return [
++                    self._with_usage(messages, result) if isinstance(result, str) else result
++                    for messages, result in zip(messages_list, results, strict=True)
++                ]
+ 
+             return tracked_batch_complete
+         raise AttributeError(name)
+diff --git a/src/gepa/proposer/reflective_mutation/combee.py b/src/gepa/proposer/reflective_mutation/combee.py
+index 43820f3..ac3093f 100644
+--- a/src/gepa/proposer/reflective_mutation/combee.py
++++ b/src/gepa/proposer/reflective_mutation/combee.py
+@@ -50,7 +50,11 @@ from dataclasses import dataclass, field
+ from typing import Any, cast
+ 
+ from gepa.proposer.reflective_mutation.base import LanguageModel
+-from gepa.proposer.reflective_mutation.reflection_lm import ReflectionJob, ReflectionProposal
++from gepa.proposer.reflective_mutation.reflection_lm import (
++    ReflectionJob,
++    ReflectionProposal,
++    record_reflection_usage,
++)
+ from gepa.strategies.instruction_proposal import InstructionProposalSignature, parse_proposal
+ 
+ DEFAULT_AGGREGATION_PROMPT_TEMPLATE = """I provided an assistant with the following current instruction:
+@@ -367,6 +371,7 @@ class ComBEEReflectionLM:
+                 )
+                 total_lm_calls += 1
+                 component_lm_calls += 1
++                record_reflection_usage(proposal, comp, raw_output)
+                 if new_text is None:
+                     proposal.metadata[f"combee:{comp}:rejected_outputs"] = [raw_output]
+                     proposal.metadata[f"combee:{comp}:num_lm_calls"] = component_lm_calls
+@@ -408,6 +413,7 @@ class ComBEEReflectionLM:
+                 )
+                 total_lm_calls += 1
+                 component_lm_calls += 1
++                record_reflection_usage(proposal, comp, raw_output)
+                 if new_text is None:
+                     proposal.metadata.setdefault(f"combee:{comp}:rejected_outputs", []).append(raw_output)
+                     continue
+@@ -450,6 +456,7 @@ class ComBEEReflectionLM:
+             )
+             total_lm_calls += 1
+             component_lm_calls += 1
++            record_reflection_usage(proposal, comp, agg_output)
+             if final_text is None:
+                 proposal.metadata.setdefault(f"combee:{comp}:rejected_outputs", []).append(agg_output)
+                 proposal.metadata[f"combee:{comp}:num_lm_calls"] = component_lm_calls
+@@ -672,6 +679,7 @@ class ComBEEReflectionLM:
+         wave1_outputs = self._batch_complete([e[1] for e in wave1], [e[2] for e in wave1], [e[3] for e in wave1])
+         for (plan, prompt, _messages, _completion_id), raw in zip(wave1, wave1_outputs, strict=True):
+             raw = raw.strip()
++            record_reflection_usage(proposals[plan["job_idx"]], plan["comp"], raw)
+             job_call_totals[plan["job_idx"]] += 1
+             plan["num_lm_calls"] += 1
+             new_instruction = self._extract_instruction(raw)
+@@ -701,6 +709,7 @@ class ComBEEReflectionLM:
+         wave2_outputs = self._batch_complete([e[1] for e in wave2], [e[2] for e in wave2], [e[3] for e in wave2])
+         for (plan, prompt, _messages, _completion_id), raw in zip(wave2, wave2_outputs, strict=True):
+             raw = raw.strip()
++            record_reflection_usage(proposals[plan["job_idx"]], plan["comp"], raw)
+             plan["reduce_prompt"] = prompt
+             plan["reduce_output"] = raw
+             job_call_totals[plan["job_idx"]] += 1
+diff --git a/src/gepa/proposer/reflective_mutation/reflection_lm.py b/src/gepa/proposer/reflective_mutation/reflection_lm.py
+index 052f012..8f5f1d6 100644
+--- a/src/gepa/proposer/reflective_mutation/reflection_lm.py
++++ b/src/gepa/proposer/reflective_mutation/reflection_lm.py
+@@ -16,6 +16,7 @@ from collections.abc import Mapping, Sequence
+ from dataclasses import dataclass, field
+ from typing import Any, Protocol, runtime_checkable
+ 
++from gepa.lm import LMOutput, LMUsage
+ from gepa.proposer.reflective_mutation.base import LanguageModel
+ from gepa.strategies.instruction_proposal import InstructionProposalSignature, parse_proposal
+ 
+@@ -45,6 +46,25 @@ class ReflectionProposal:
+     metadata: dict[str, Any] = field(default_factory=dict)
+ 
+ 
++def record_reflection_usage(proposal: ReflectionProposal, component: str, output: str) -> None:
++    """Attribute this completion to its proposal, including rejected outputs.
++
++    Usage travels with each response so batched or concurrent proposals never
++    read deltas from the LM's shared cumulative counters. Unknown fields make
++    the corresponding total unknown, rather than silently undercounting it.
++    """
++    usage = output.usage if isinstance(output, LMOutput) and output.usage is not None else LMUsage()
++    totals = proposal.metadata.setdefault("reflection_usage", {"components": {}})
++    component_totals = totals["components"].setdefault(component, {})
++    for counters in (totals, component_totals):
++        counters["calls"] = counters.get("calls", 0) + 1
++        counters["estimated"] = counters.get("estimated", False) or usage.estimated
++        for key in ("cost_usd", "tokens_in", "tokens_out"):
++            previous = counters.get(key, 0)
++            current = getattr(usage, key)
++            counters[key] = previous + current if previous is not None and current is not None else None
++
++
+ @runtime_checkable
+ class ReflectionLM(Protocol):
+     """Proposes new component texts.
+@@ -183,6 +203,7 @@ class StatelessReflectionLM:
+ 
+         proposals = [ReflectionProposal(new_texts={}, prompts={}, raw_lm_outputs={}) for _ in jobs]
+         for (job_idx, name, prompt, _messages), raw_output in zip(rendered, raw_outputs, strict=True):
++            record_reflection_usage(proposals[job_idx], name, raw_output)
+             parsed = parse_proposal(InstructionProposalSignature, raw_output.strip())
+             if parsed.text is None:
+                 self._log(f"Component '{name}' produced an incomplete reflection output; skipping it ({parsed.error}).")
+diff --git a/tests/test_proposal_reflection_usage.py b/tests/test_proposal_reflection_usage.py
+new file mode 100644
+index 0000000..e744552
+--- /dev/null
++++ b/tests/test_proposal_reflection_usage.py
+@@ -0,0 +1,171 @@
++# Copyright (c) 2025 Lakshya A Agrawal and the GEPA contributors
++# https://github.com/gepa-ai/gepa
++
++"""Per-proposal usage stays attached to the completions that produced it."""
++
++import json
++import random
++from concurrent.futures import ThreadPoolExecutor
++from threading import Barrier
++from types import SimpleNamespace
++
++import pytest
++
++from gepa.lm import LM, LMOutput, LMUsage, TrackingLM
++from gepa.proposer.reflective_mutation.combee import ComBEEReflectionLM
++from gepa.proposer.reflective_mutation.reflection_lm import StatelessReflectionLM
++
++
++def _response(cost, tokens_in, tokens_out, text="```\nimproved\n```", finish_reason="stop"):
++    return SimpleNamespace(
++        choices=[SimpleNamespace(message=SimpleNamespace(content=text), finish_reason=finish_reason)],
++        usage=SimpleNamespace(prompt_tokens=tokens_in, completion_tokens=tokens_out),
++        cost=cost,
++    )
++
++
++def _job(seed="seed", components=("a",), records=1):
++    return (
++        dict.fromkeys(components, seed),
++        {comp: [{"Feedback": f"example {i}"} for i in range(records)] for comp in components},
++        list(components),
++    )
++
++
++@pytest.fixture
++def provider(monkeypatch):
++    monkeypatch.setattr("litellm.completion_cost", lambda completion_response: completion_response.cost)
++
++
++@pytest.mark.parametrize("batched", [False, True])
++def test_lm_outputs_retain_individual_usage(monkeypatch, provider, batched):
++    responses = [_response(0.01, 100, 20), _response(0.03, 200, 40)]
++    monkeypatch.setattr("litellm.batch_completion", lambda **kwargs: responses)
++    responses_iter = iter(responses)
++    monkeypatch.setattr("litellm.completion", lambda **kwargs: next(responses_iter))
++    lm = LM("test/model")
++    outputs = lm.batch_complete([[], []]) if batched else [lm("a"), lm("b")]
++
++    assert [output.strip().usage for output in outputs] == [
++        LMUsage(cost_usd=0.01, tokens_in=100, tokens_out=20),
++        LMUsage(cost_usd=0.03, tokens_in=200, tokens_out=40),
++    ]
++    assert lm.total_cost == pytest.approx(0.04)
++    assert (lm.total_tokens_in, lm.total_tokens_out) == (300, 60)
++
++
++@pytest.mark.parametrize("cost", [None, 0.0])
++def test_unknown_cost_stays_distinct_from_zero(monkeypatch, provider, cost):
++    response = _response(cost, 0, None)
++    monkeypatch.setattr("litellm.completion", lambda **kwargs: response)
++    proposal, _ = StatelessReflectionLM(LM("test/model")).reflect(*_job())
++
++    usage = proposal.metadata["reflection_usage"]
++    assert usage["cost_usd"] == cost
++    assert usage["tokens_in"] == 0
++    assert usage["tokens_out"] is None
++    assert json.loads(json.dumps(usage)) == usage
++
++
++def test_batched_proposals_include_rejected_component_cost(monkeypatch, provider):
++    responses = [
++        _response(0.01, 100, 20),
++        _response(0.02, 200, 30, text="<think>unfinished", finish_reason="length"),
++        _response(0.04, 400, 50),
++    ]
++    monkeypatch.setattr("litellm.batch_completion", lambda **kwargs: responses)
++    lm = LM("test/model")
++    proposals = StatelessReflectionLM(lm).reflect_many([_job(components=("a", "b")), _job(), _job(components=())])
++    first, second, empty = [result[0] for result in proposals]
++
++    assert first.new_texts == {"a": "improved"}
++    usage = first.metadata["reflection_usage"]
++    assert usage["calls"] == 2
++    assert usage["cost_usd"] == pytest.approx(0.03)
++    assert (usage["tokens_in"], usage["tokens_out"]) == (300, 50)
++    assert usage["components"]["b"]["cost_usd"] == 0.02
++    assert second.metadata["reflection_usage"]["cost_usd"] == 0.04
++    assert "reflection_usage" not in empty.metadata
++    assert lm.total_cost == pytest.approx(0.07)
++
++
++def test_concurrent_proposals_sharing_one_lm_have_separate_usage(monkeypatch, provider):
++    barrier = Barrier(2)
++
++    def complete(**kwargs):
++        response = (
++            _response(0.01, 100, 20) if "seed-a" in kwargs["messages"][0]["content"] else _response(0.03, 300, 60)
++        )
++        barrier.wait(timeout=5)
++        return response
++
++    monkeypatch.setattr("litellm.completion", complete)
++    lm = LM("test/model")
++    reflector = StatelessReflectionLM(lm)
++    with ThreadPoolExecutor(max_workers=2) as executor:
++        results = list(executor.map(lambda seed: reflector.reflect(*_job(seed)), ["seed-a", "seed-b"]))
++
++    usages = [result[0].metadata["reflection_usage"] for result in results]
++    assert [usage["cost_usd"] for usage in usages] == [0.01, 0.03]
++    assert [usage["tokens_in"] for usage in usages] == [100, 300]
++    assert lm.total_cost == pytest.approx(0.04)
++
++
++@pytest.mark.parametrize("batched", [False, True])
++def test_combee_attributes_map_and_reduce_calls(monkeypatch, provider, batched):
++    monkeypatch.setattr("litellm.completion", lambda **kwargs: _response(0.01, 100, 20))
++    monkeypatch.setattr(
++        "litellm.batch_completion",
++        lambda messages, **kwargs: [_response(0.01, 100, 20) for _ in messages],
++    )
++    lm = LM("test/model")
++    reflector = ComBEEReflectionLM(lm, rng=random.Random(0), batch_reflection=batched)
++    results = reflector.reflect_many([_job(records=4), _job(records=1)])
++
++    usages = [result[0].metadata["reflection_usage"] for result in results]
++    assert [usage["calls"] for usage in usages] == [3, 1]
++    assert [usage["cost_usd"] for usage in usages] == pytest.approx([0.03, 0.01])
++    assert [usage["tokens_in"] for usage in usages] == [300, 100]
++    assert lm.total_cost == pytest.approx(0.04)
++
++
++def test_combee_retry_counts_cached_completions_once(monkeypatch, provider):
++    monkeypatch.setattr(
++        "litellm.batch_completion", lambda messages, **kwargs: [_response(0.01, 100, 20) for _ in messages]
++    )
++    attempts = iter([RuntimeError("transient failure"), _response(0.02, 200, 40)])
++
++    def complete(**kwargs):
++        response = next(attempts)
++        if isinstance(response, Exception):
++            raise response
++        return response
++
++    monkeypatch.setattr("litellm.completion", complete)
++    lm = LM("test/model")
++    reflector = ComBEEReflectionLM(lm, rng=random.Random(0))
++    jobs = [_job(records=4)]
++    with pytest.raises(RuntimeError, match="transient failure"):
++        reflector.reflect_many(jobs)
++    proposal, _ = reflector.reflect_many(jobs)[0]
++
++    usage = proposal.metadata["reflection_usage"]
++    assert usage["calls"] == 3
++    assert usage["cost_usd"] == pytest.approx(0.04)
++    assert usage["cost_usd"] == pytest.approx(lm.total_cost)
++    assert usage["tokens_in"] == lm.total_tokens_in == 400
++
++
++def test_tracking_lm_marks_estimates_and_preserves_termination_metadata():
++    lm = TrackingLM(lambda prompt: LMOutput("x" * 40, finish_reason="length"))
++    output = lm("y" * 80)
++    assert output.usage == LMUsage(tokens_in=20, tokens_out=10, estimated=True)
++    assert output.strip().finish_reason == "length"
++
++
++def test_plain_callable_has_unknown_usage():
++    proposal, _ = StatelessReflectionLM(lambda prompt: "```\nimproved\n```").reflect(*_job())
++    usage = proposal.metadata["reflection_usage"]
++    assert usage["calls"] == 1
++    assert usage["cost_usd"] is None
++    assert usage["tokens_in"] is None
