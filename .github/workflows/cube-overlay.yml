@@ -2,7 +2,7 @@ name: Restore incremental pauses from the read-ahead VMM on the overlay VMM
 'on':
   push:
     branches:
-    - validation/cube-xfs-handoff-b
+    - validation/cube-xfs-handoff-c
 permissions:
   contents: read
 jobs:

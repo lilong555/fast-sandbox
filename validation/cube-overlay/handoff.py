@@ -37,14 +37,28 @@ CONSUMER = guest.VMM
 MODE = Path("/etc/cube/snapshot-resident-pages")
 
 
-def verify_clean(token, minimum):
+def check_resume(token, n, digest, prior, tail):
+    # A pause can split READS, PAYLOAD and WITNESS for a tick across two VMM serial files.
+    current = SERIAL.read_text(errors="replace")
+    joined = tail + current
+    seq = guest.RECORD.findall(joined)
+    last = check_serial(seq, token, prior, False)
+    assert len(seq) >= 4 and int(seq[0][2]) == prior + 1
+    complete = {int(r[2]) for r in seq}
     h = hashlib.sha256()
     for i in range(240):
         h.update(struct.pack("<QQ", int(token, 16), 5000 + i) * (MIB // 16))
-    expected_h = h.hexdigest()
-    seen = re.findall(r"READS (\d+) ([0-9a-f]{64}) END", SERIAL.read_text(errors="replace"))
-    assert len(seen) >= minimum and all(v == expected_h for _, v in seen)
-    return expected_h
+    clean = h.hexdigest()
+    for pattern, expected in [
+        (r"READS (\d+) ([0-9a-f]{64}) END", clean),
+        (rf"PAYLOAD {n} (\d+) ([0-9a-f]{{64}}) END", digest),
+    ]:
+        full = re.findall(pattern, joined)
+        resumed = re.findall(pattern, current)
+        assert all(value == expected for _, value in full)
+        assert complete.issubset({int(i) for i, _ in full})
+        assert len(complete.intersection(int(i) for i, _ in resumed)) >= 3
+    return last, clean, len(complete)
 
 
 def read_path(log):
@@ -112,6 +126,9 @@ def exercise(parent, n):
                     initial = resident(f)
                 meta = check_pause(log, enabled)
                 prev, count = witness(token, n, digest, template_tick, 3)
+                before_pause = SERIAL.read_text(errors="replace")
+                last_record = list(guest.RECORD.finditer(before_pause))[-1]
+                tail = before_pause[last_record.end() :]
                 assert ("memory-prefault-section" in (source / "state.json").read_text()) == enabled
             emit(
                 "WRITER",
@@ -137,10 +154,11 @@ def exercise(parent, n):
             with runner("read-" + tag + "-" + phase) as (proc, log):
                 with paused.open("rb") as f:
                     cached = resident(f)
-                result = restore(proc, source, paused, 3)
+                result = restore(proc, source, paused, 4)
                 api("vm.pause")
-                last, num = witness(token, n, digest, prev, 3)
-                clean = verify_clean(token, 3)
+                last, clean, checked = check_resume(token, n, digest, prev, tail)
+                result["validated_ticks"] = checked
+                result["serial_tail_bytes"] = len(tail.strip())
                 result.update(read_path(log))
                 assert not cached if phase == "released" else cached > 0
                 if cached > QUARTER:
