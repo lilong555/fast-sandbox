@@ -3,16 +3,17 @@ set -euo pipefail
 git apply --index "$RUNNER_TEMP/checks/combined.diff"
 git diff --cached --check
 tree=$(git write-tree)
-test "$(git rev-parse "$tree":sdks/sandbox/go)" = 7c9a54c8c102f6b496cb9124293451a259483a73
-test "$tree" = 4eb5dcc298e4542885a3050bd981996dc0c0d20a
-test "$(git rev-parse "$tree":components/execd)" = 590ac4cb02653bbc3557828f9b4f6bd2a1f99e05
+test "$(git rev-parse "$tree":sdks/sandbox/go)" = 6bed10df17292bf37046d8e8d95a58cda0e160f5
+test "$tree" = 558c174bdb8d84814627aaf0122ae78758119116
+test "$(git rev-parse "$tree":components/execd)" = 3c466520179b04f250ee5cf703b8f19f6a6bfe38
 echo "SDK_COMBINATION $tree"
 git diff --cached --stat
 go version
 cd sdks/sandbox/go
 go test -count=1 ./...
-go test -count=8 -run '^(TestCodeExecutionStream|TestCodeInterpreter_ShellExitCode|TestSandboxBackgroundResultAcknowledgesStartup)' .
+go test -count=8 -run '^(TestExecution_Text_SessionBlankLinesFromExecd|TestCodeExecutionStream|TestCodeInterpreter_ShellExitCode|TestSandboxBackgroundResultAcknowledgesStartup)' .
 go vet ./...
+go test -count=1 -v -run '^TestExecution_Text_(OverlongCommandLineFromExecd|SessionBlankLinesFromExecd)$' .
 if [[ "$GO_TARGET" = "1.20.x" ]]; then exit; fi
 go test -race -count=1 ./...
 cp "$RUNNER_TEMP/checks/receipt_test.go" ./receipt_test.go
@@ -20,7 +21,7 @@ mkdir -p "$RUNNER_TEMP/bin"
 CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/bin/sdk-check" .
 cd ../../../components/execd
 make build-session-gate build-launcher
-go test -race -count=2 -run '^Test(CancelCommandProcessGroup_.*|ForwardCommandSignal_.*|CommandTimeoutAndExitWithReaper)$' ./pkg/runtime
+go test -race -count=2 -run '^Test(BackgroundRunCompletesAfterFIFOAtExitCodePath|OpenIsolatedControlFile_RefusesFIFO|CancelCommandProcessGroup_.*|ForwardCommandSignal_.*|CommandTimeoutAndExitWithReaper)$' ./pkg/runtime
 CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/bin/execd" .
 cp bin/opensandbox-{launcher,session-gate} "$RUNNER_TEMP/bin/"
 cat >"$RUNNER_TEMP/bin/run" <<'CMD'
