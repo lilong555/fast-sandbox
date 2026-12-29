@@ -1,12 +1,12 @@
-name: Check CubeSandbox XFS memory restore on bbd2552f (limits)
+name: Check CubeSandbox XFS memory restore on bbd2552f (kvm)
 'on':
   push:
     branches:
-    - validation/cube-limits-bbd2552f-b
+    - validation/cube-kvm-bbd2552f-a
 permissions:
   contents: read
 jobs:
-  limits:
+  kvm:
     steps:
     - uses: actions/checkout@v6
       with:
@@ -50,12 +50,22 @@ jobs:
         cargo -V
 
         '
-    - name: Verify 2 GiB clone boundaries and unmodified template on XFS
+    - name: Build the unmodified hypervisor and verify the guest kernel
       run: 'set -euo pipefail
 
         d="$GITHUB_WORKSPACE/checks/validation/cube-overlay"
 
-        bash "$d/volume.sh" bash "$d/limits.sh"
+        bash "$d/build.sh"
+
+        git -C source diff --exit-code HEAD
+
+        '
+    - name: Resume a live guest through overlay and clone fallback paths
+      run: 'set -euo pipefail
+
+        d="$GITHUB_WORKSPACE/checks/validation/cube-overlay"
+
+        bash "$d/volume.sh" python3 -u "$d/guest.py"
 
         git -C source diff --exit-code HEAD
 
