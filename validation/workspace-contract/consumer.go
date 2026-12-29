@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/agentscope-ai/agentscope-go/v2/pkg/agentscope/workspace"
@@ -34,6 +35,7 @@ type sample struct {
 }
 
 type observation struct {
+	Upload   string `json:"upload_error,omitempty"`
 	Commands []any  `json:"commands"`
 	Witness  string `json:"witness"`
 	File     []byte `json:"bytes_base64"`
@@ -88,7 +90,11 @@ func run() (err error) {
 	}
 	out.Witness = string(b)
 	if e := ws.WriteFile(ctx, s.File.Path, s.File.Bytes); e != nil {
-		return errors.New("write")
+		if !strings.HasPrefix(e.Error(), "httpx: unexpected status 400:") {
+			return errors.New("write")
+		}
+		out.Upload = "HTTP_400"
+		return json.NewEncoder(os.Stdout).Encode(out)
 	}
 	out.File, err = ws.ReadFile(ctx, s.File.Path)
 	if err != nil {

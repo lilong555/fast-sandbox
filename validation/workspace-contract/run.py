@@ -140,6 +140,14 @@ class Session:
         result = dict(plane=plane, method=method, route=route)
         if route == "/files/upload":
             result["framing"] = "chunked" if isinstance(content, list) else "content-length"
+            form = b"".join(content) if isinstance(content, list) else content
+            key = b'Content-Disposition: form-data; name="metadata"'
+            meta = next(line for line in form.splitlines() if line.startswith(key))
+            result["metadata_filename"] = b"filename=" in meta
+            if self.mode in ("metadata", "both"):
+                assert isinstance(content, bytes) and meta == key and content.count(key) == 1
+                content = content.replace(key, key + b'; filename="metadata"', 1)
+                result["added_filename"] = True
         self.wire.append(result)
         try:
             status, body, reply = request(target, method, path, content, headers)
@@ -149,6 +157,8 @@ class Session:
             result["transport"] = type(exc).__name__
             raise ProbePending from exc
         result["status"] = status
+        if route == "/files/upload" and status == 400:
+            result["missing_metadata"] = b"metadata file is missing" in body
         if 200 <= status < 300:
             if route == "/v1/sandboxes" and method == "POST":
                 assert not self.sid
@@ -189,7 +199,7 @@ class Session:
                     v.split(";")[0] for k, v in reply if k.lower() == "content-type"
                 )
                 assert result["media_type"] == "text/event-stream"
-                if self.mode == "prefix":
+                if self.mode in ("prefix", "both"):
                     body = b"".join((b"data: " + line) if line.strip() else line for line in lines)
             if route == "/files/download":
                 path = parse_qs(loc.query).get("path")
@@ -298,9 +308,16 @@ def check_traffic(row):
         return False
     if row["mode"] == "direct":
         return not any(x["plane"] == "data" for x in traffic)
-    if count("POST", "/files/upload") != 1 or count("GET", "/files/download") != 2:
+    upload = [x for x in traffic if x["route"] == "/files/upload" and x["method"] == "POST"]
+    if len(upload) != 1:
         return False
-    if {x.get("content") for x in traffic if x["route"] == "/files/download"} != {"binary", "witness"}:
+    error = row["effect"].get("upload_error")
+    expected = {"witness"} if error else {"binary", "witness"}
+    if upload[0]["status"] != (400 if error else 200):
+        return False
+    if count("GET", "/files/download") != len(expected):
+        return False
+    if {x.get("content") for x in traffic if x["route"] == "/files/download"} != expected:
         return False
     for op in ["cwd", "exit7"]:
         hits = [x for x in traffic if x.get("op") == op]
@@ -335,17 +352,23 @@ def trial(lang, mode, seq):
         row = dict(lang=lang, mode=mode, iteration=seq, effect=observed, lifecycle=life, exchanges=ctx.wire)
         assert check_traffic(row)
         row["contract_match"] = effects_match(row)
-        if lang == "go" and mode in ("raw", "direct"):
-            # Confirm the mismatch and the actual effect of each unmodified call independently.
-            assert not row["contract_match"]
-            assert observed == dict(
-                commands=[{"error": "missing_terminal"}] * 2,
-                bytes_base64=CASE["file"]["bytes_base64"],
-                witness=CASE["witness"]["expect"],
-            )
-            assert life == CASE["lifecycle"]
+        # Test each failure independently, then check the unchanged client with both adaptations.
+        cmd_ok = lang == "python" or mode in ("prefix", "both")
+        file_ok = lang == "python" or mode in ("metadata", "both")
+        assert observed["witness"] == CASE["witness"]["expect"]
+        assert life == CASE["lifecycle"]
+        if cmd_ok:
+            assert observed["commands"] == [c["expect"] for c in CASE["commands"]]
         else:
-            assert row["contract_match"]
+            assert observed["commands"] == [{"error": "missing_terminal"}] * 2
+        if file_ok:
+            assert (
+                observed["bytes_base64"] == CASE["file"]["bytes_base64"] and "upload_error" not in observed
+            )
+        else:
+            assert observed["bytes_base64"] is None and observed["upload_error"] == "HTTP_400"
+        assert row["contract_match"] == (cmd_ok and file_ok)
+        if row["contract_match"]:
             for fault in ("code", "bytes", "terminal", "cleanup"):
                 bad = copy.deepcopy(row)
                 if fault == "code":
@@ -403,7 +426,14 @@ def trial(lang, mode, seq):
 if __name__ == "__main__":
     assert os.environ.get("GITHUB_ACTIONS") == "true"
     failures = []
-    trials = [("go", "direct"), ("go", "raw"), ("python", "raw"), ("go", "prefix")]
+    trials = [
+        ("go", "direct"),
+        ("go", "raw"),
+        ("python", "raw"),
+        ("go", "prefix"),
+        ("go", "metadata"),
+        ("go", "both"),
+    ]
     for i in range(3):
         for lang, mode in trials if i % 2 == 0 else reversed(trials):
             try:
@@ -414,4 +444,7 @@ if __name__ == "__main__":
         if failures:
             break
     assert not failures, failures
-    print("GO_RAW_MISMATCH confirmed. Python and data-prefixed controls matched.", flush=True)
+    print(
+        "Independent Go protocol mismatches reproduced. Python and the combined control matched.",
+        flush=True,
+    )
