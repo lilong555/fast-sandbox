@@ -32,7 +32,7 @@ func main() {
 		stamp(reads[i*block:(i+1)*block], id, uint64(5000+i))
 	}
 	var bulk []byte
-	size := map[string]int{"448": 448, "128": 128}[workload]
+	size := map[string]int{"448": 448, "480": 480}[workload]
 	for tick := uint64(1); ; tick++ {
 		index := (slots + int((tick-1)%slots)) * block
 		stamp(pattern[index:index+block], id, tick)

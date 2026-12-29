@@ -171,7 +171,7 @@ def exercise(parent, n):
 
 
 if __name__ == "__main__":
-    for size in (128, 448):
+    for size in (448, 480):
         with tempfile.TemporaryDirectory(
             prefix="pair-", dir=os.environ["REFLINK_TEST_DIR"]
         ) as root:

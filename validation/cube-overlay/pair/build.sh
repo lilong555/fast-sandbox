@@ -13,7 +13,7 @@ curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o vmlinux "$(jq -r
 echo "$(jq -r '.kernel.digest | sub("^sha256:";"")' "$d/refs.json")  vmlinux" | sha256sum -c -
 file vmlinux
 go version
-for size in 128 448; do
+for size in 448 480; do
 CGO_ENABLED=0 GOARCH=amd64 GOOS=linux go build -trimpath -buildvcs=false -ldflags="-s -w -X main.workload=$size" -o init "$d/pair/init.go"
 python3 "$d/ramfs.py"
 cpio -itv < ramfs.cpio
