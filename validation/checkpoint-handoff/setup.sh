@@ -22,7 +22,7 @@ if ! command -v mkfs.xfs; then sudo apt-get -qq -o Acquire::Retries=3 update; su
 if ! grep -qw xfs /proc/filesystems; then sudo modprobe xfs || grep -q xfs /proc/filesystems;fi
 git init -q "$OSB"
 git -C "$OSB" remote add origin https://github.com/opensandbox-group/OpenSandbox.git
-git -C "$OSB" fetch -q --no-tags --depth 1 origin 9025f42db97ed96ef89a30b67907d305084a3aed
+git -C "$OSB" fetch -q --no-tags --depth 1 origin 4230409c1e49e078da9161aab1e85b63ac6c94a6
 git -C "$OSB" checkout --detach -q FETCH_HEAD
 git -C "$OSB" rev-parse HEAD |tee "$E/opensandbox"
 grep -Fx "commit: 85f7ef8c4767503f8a1be1c4de3a1dedc76fe6fd" "$OSB/manifests/third-party/fast-sandbox.commit"
@@ -31,7 +31,7 @@ git -C "$OSB" apply --index "$FIX"
 git -C "$OSB" diff --cached --check
 git -C "$OSB" diff --cached --stat
 git -C "$OSB" write-tree | tee "$E/tested-tree"
-test "$(cat "$E/tested-tree")" = 1d718f03c39af48c792baf8ec1782cfa3ad6415d
+test "$(cat "$E/tested-tree")" = 4020c62f471eef52db20b4740e6c031c3b525379
 python3 -B -m unittest discover -s "$OSB/scripts/fast-sandbox-env/tests" -p test_latency_evidence.py
 uv venv --python 3.12 "$W/venv"
 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_OPENSANDBOX=1.3.1 uv pip install --python "$W/venv/bin/python" "$OSB/cli" "$OSB/sdks/sandbox/python"

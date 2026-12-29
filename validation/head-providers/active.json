@@ -1,0 +1,226 @@
+{
+  "os": {
+    "base": "4230409c1e49e078da9161aab1e85b63ac6c94a6",
+    "repo": "os",
+    "previous": "9025f42db97ed96ef89a30b67907d305084a3aed",
+    "changed": [
+      "components/egress/pkg/credentialvault/vault.go",
+      "components/egress/pkg/credentialvault/vault_test.go",
+      "components/execd/pkg/isolation/confined_view.go",
+      "components/execd/pkg/isolation/readonly_open_other.go",
+      "components/execd/pkg/isolation/readonly_open_unix.go",
+      "components/execd/pkg/isolation/staged_write.go",
+      "components/execd/pkg/isolation/staged_write_unix_test.go",
+      "components/execd/pkg/web/controller/filesystem.go",
+      "components/execd/pkg/web/controller/filesystem_open_other.go",
+      "components/execd/pkg/web/controller/filesystem_open_unix.go",
+      "components/execd/pkg/web/controller/filesystem_regular_open.go",
+      "components/execd/pkg/web/controller/filesystem_upload.go",
+      "components/execd/pkg/web/controller/filesystem_write_open_unix_test.go",
+      "components/ingress/pkg/fastpath/v2/fastpath.pb.go",
+      "components/ingress/pkg/fastpath/v2/fastpath.proto",
+      "components/ingress/pkg/sandbox/fastsandbox_lifecycle.go",
+      "components/ingress/pkg/sandbox/fastsandbox_lifecycle_test.go",
+      "components/ingress/pkg/wake/flight.go",
+      "components/ingress/pkg/wake/wake_test.go",
+      "components/internal/supervisor/prestart_test.go",
+      "components/internal/supervisor/supervisor.go",
+      "docs/architecture/network/auto-pause-wake-on-access.md",
+      "docs/releases/1.3.2-rc.4.md",
+      "docs/releases/1.3.2-rc.4.yaml",
+      "manifests/charts/base/Chart.yaml",
+      "manifests/charts/base/README.md",
+      "manifests/charts/controller/Chart.yaml",
+      "manifests/charts/controller/README.md",
+      "manifests/charts/controller/values.yaml",
+      "manifests/charts/fast-sandbox/Chart.yaml",
+      "manifests/charts/fast-sandbox/README.md",
+      "manifests/charts/fast-sandbox/values.yaml",
+      "manifests/charts/ingress-gateway/Chart.yaml",
+      "manifests/charts/ingress-gateway/README.md",
+      "manifests/charts/node-agent/Chart.yaml",
+      "manifests/charts/opensandbox/Chart.lock",
+      "manifests/charts/opensandbox/Chart.yaml",
+      "manifests/charts/opensandbox/README.md",
+      "manifests/charts/opensandbox/values.yaml",
+      "manifests/charts/server/Chart.yaml",
+      "manifests/charts/server/README.md",
+      "manifests/charts/server/values.yaml",
+      "server/opensandbox_server/services/k8s/kubernetes_service.py",
+      "server/tests/k8s/test_kubernetes_service.py"
+    ],
+    "3542": {
+      "head": "b6d7c12210c36c0b684addd17687995167c39386",
+      "tree": "5726b41f22c9c9d36c0b1315c5a77731fea9b0fa",
+      "files": [
+        "docs/architecture/control-plane/operator.md",
+        "kubernetes/internal/controller/allocator.go",
+        "kubernetes/internal/controller/allocator_test.go",
+        "kubernetes/internal/controller/apis.go",
+        "kubernetes/internal/controller/batchsandbox_controller.go",
+        "kubernetes/internal/controller/batchsandbox_controller_test.go",
+        "kubernetes/internal/controller/metrics.go",
+        "kubernetes/internal/controller/pool_controller.go",
+        "kubernetes/internal/controller/pool_controller_test.go",
+        "kubernetes/internal/controller/strategy/pool_strategy_default.go",
+        "kubernetes/internal/controller/termination_cleanup_test.go",
+        "kubernetes/internal/utils/fieldindex/register.go",
+        "kubernetes/internal/utils/pool_allocation.go",
+        "server/opensandbox_server/services/k8s/batchsandbox_provider.py",
+        "server/opensandbox_server/services/k8s/workload_mapper.py",
+        "server/tests/k8s/test_batchsandbox_provider.py"
+      ]
+    },
+    "3589": {
+      "head": "e6c4e923bceb380a556ce0e0e37d0dcbb6471b22",
+      "tree": "4d480c4d526458b9ebefd8647d4006bafce516ee",
+      "files": [
+        "docs/sdks/go.md",
+        "sdks/sandbox/go/code_stream_completion_test.go",
+        "sdks/sandbox/go/sandbox_exec.go"
+      ]
+    },
+    "4324": {
+      "head": "e9600d39c229f1c600c4b9bab9d96e9e19dd60cc",
+      "tree": "4020c62f471eef52db20b4740e6c031c3b525379",
+      "files": [
+        "scripts/fast-sandbox-env/integration-env.sh",
+        "scripts/fast-sandbox-env/tests/test_latency_evidence.py"
+      ]
+    },
+    "4332": {
+      "head": "8cc8154c9b580ffc06e71e5d87dc01595ac46b56",
+      "tree": "964292b372f632a145d00d17e55d88495a472e73"
+    },
+    "controller": {
+      "solo": {
+        "merged": "5726b41f22c9c9d36c0b1315c5a77731fea9b0fa",
+        "prior": "8482d2a381590edce980ccfb133257acb3aec7d1",
+        "identical_kubernetes": "f6f6568bf3ec7cef2f97b4e6db6faefc3832f60d"
+      },
+      "joint": {
+        "merged": "f5a51a4cc36086355df0848651799452edefbd14",
+        "prior": "0c96e25ed515e5873a861a93a1ee96158bef4f88",
+        "identical_kubernetes": "5f3332dc9d8154629ebadcbbeb9c25007a62a354"
+      }
+    },
+    "fastpin": "85f7ef8c4767503f8a1be1c4de3a1dedc76fe6fd",
+    "sdk_combined": {
+      "tree": "4eb5dcc298e4542885a3050bd981996dc0c0d20a",
+      "go": "7c9a54c8c102f6b496cb9124293451a259483a73",
+      "parts": {
+        "3589": "e6c4e923bceb380a556ce0e0e37d0dcbb6471b22",
+        "3923": "faa406e51fa426650ad4eff9f7a9a8eac8fea84e",
+        "4253": "5b937596b4794859f4845fbb868f2ddde5e90ea8"
+      }
+    },
+    "execd": "590ac4cb02653bbc3557828f9b4f6bd2a1f99e05"
+  },
+  "fast": {
+    "base": "4342d6987cfe856ab746ebfad43fe96f17768581",
+    "repo": "fast",
+    "previous": "85f7ef8c4767503f8a1be1c4de3a1dedc76fe6fd",
+    "changed": [
+      "api/proto/v2/fastpath.pb.go",
+      "api/proto/v2/fastpath.proto",
+      "cmd/fastctl/cmd/pause.go",
+      "cmd/sandboxtemplate-builder/guest_control_test.go",
+      "cmd/sandboxtemplate-builder/inject.go",
+      "docs/guides/memory-reclamation.md",
+      "docs/guides/pause-resume-snapshot-integration.md",
+      "docs/reference/fastctl.md",
+      "internal/controlplane/fastpath/sandbox_state.go",
+      "internal/controlplane/fastpath/sandbox_state_test.go",
+      "internal/controlplane/lifecycle/retention.go",
+      "internal/controlplane/lifecycle/retention_test.go",
+      "internal/controlplane/orchestrator/checkpoint.go",
+      "internal/fastlet/sandbox/admission.go",
+      "internal/fastlet/sandbox/snapshot.go",
+      "internal/fastlet/sandbox/snapshot_test.go",
+      "internal/guestcontrol/README.md",
+      "internal/guestcontrol/client.go",
+      "internal/guestcontrol/optimize_pause.go",
+      "internal/guestcontrol/optimize_pause_linux.go",
+      "internal/guestcontrol/optimize_pause_linux_test.go",
+      "internal/guestcontrol/optimize_pause_other.go",
+      "internal/guestcontrol/optimize_pause_test.go",
+      "internal/guestcontrol/protocol.go",
+      "internal/guestcontrol/volumes_linux.go",
+      "internal/guestcontrol/volumes_other.go",
+      "internal/guestcontrol/volumes_quiesce_linux.go",
+      "internal/guestcontrol/vsock_linux.go",
+      "internal/protocol/fastlet/types.go",
+      "internal/runtime/contract/runtime.go",
+      "internal/runtime/directvm/contract.go",
+      "internal/runtime/directvm/snapshot.go",
+      "internal/runtime/firecracker/agent/state/journal.go",
+      "internal/runtime/firecracker/agent/state/leases.go",
+      "internal/runtime/firecracker/agent/state/leases_test.go",
+      "internal/runtime/firecracker/artifact_store_native.go",
+      "internal/runtime/firecracker/artifact_store_oci.go",
+      "internal/runtime/firecracker/metrics.go",
+      "internal/runtime/firecracker/oci_checkpoint.go",
+      "internal/runtime/firecracker/pause_optimize.go",
+      "internal/runtime/firecracker/pause_optimize_test.go",
+      "internal/runtime/firecracker/rootfs_coordinator.go",
+      "internal/runtime/firecracker/vmm_engine.go",
+      "internal/runtime/firecracker/vmm_engine_test.go",
+      "sdk/python/fast_sandbox/client.py",
+      "sdk/python/fast_sandbox/proto/fastpath_pb2.py",
+      "sdk/python/fast_sandbox/sandbox.py",
+      "sdk/python/tests/test_sdk.py"
+    ],
+    "436": {
+      "head": "ed30287ecba3d32779f3bcade133f66e537bc83d",
+      "tree": "d91107a212e2cee02ec097268717ad15839fba73",
+      "files": [
+        "docs/guides/firecracker-runtime-e2e.md",
+        "internal/runtime/firecracker/native_publishing_e2e_test.go",
+        "internal/runtime/firecracker/testdata/native-publishing-guest/main.go"
+      ]
+    }
+  },
+  "cube": {
+    "base": "9c1ef7c337a1260490b7be45e9dc19eb1f5ceac4",
+    "repo": "cube",
+    "previous": "47a2b4b238c398b8f2993beeedb704fbe705a9bd",
+    "changed": [
+      "CubeShim/Cargo.lock",
+      "CubeShim/shim/src/hypervisor/cube_hypervisor.rs",
+      "CubeShim/shim/src/snapshot/mod.rs",
+      "Cubelet/config/config.toml",
+      "Cubelet/pkg/store/cubebox/cubebox.go",
+      "Cubelet/pkg/store/cubebox/memory_lineage_test.go",
+      "Cubelet/services/cubebox/cube_container_create.go",
+      "Cubelet/services/cubebox/cube_container_create_test.go",
+      "Cubelet/services/cubebox/cubestor_shared_image_test.go",
+      "Cubelet/services/cubebox/local.go",
+      "Cubelet/storage/hybrid_image.go",
+      "Cubelet/storage/hybrid_image_test.go",
+      "Cubelet/storage/hybrid_memory.go",
+      "Cubelet/storage/hybrid_memory_test.go",
+      "Cubelet/storage/hybrid_store.go",
+      "Cubelet/storage/local.go",
+      "Cubelet/storage/plugin.go",
+      "deploy/kubernetes/chart/README.md",
+      "deploy/kubernetes/chart/files/cube-master/conf.yaml",
+      "deploy/kubernetes/chart/scripts/test-default-restart-policy.sh",
+      "deploy/kubernetes/chart/templates/_helpers.tpl",
+      "deploy/kubernetes/chart/templates/validate.yaml",
+      "deploy/kubernetes/chart/values.yaml",
+      "docs/guide/kubernetes/upgrade.md",
+      "docs/zh/guide/kubernetes/upgrade.md"
+    ],
+    "2941": {
+      "head": "6731fa22bafca6124e671881687ca29104e6181a",
+      "tree": "37ede85567654cd378594463330303e42885cbbc",
+      "files": [
+        "docs/guide/integrations/eino.md",
+        "docs/guide/integrations/index.md",
+        "docs/zh/guide/integrations/eino.md",
+        "docs/zh/guide/integrations/index.md"
+      ]
+    }
+  },
+  "branch": "validation/sandbox-live-4230409c-a"
+}

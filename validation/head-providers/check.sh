@@ -4,8 +4,8 @@ git apply --index "$RUNNER_TEMP/checks/combined.diff"
 git diff --cached --check
 tree=$(git write-tree)
 test "$(git rev-parse "$tree":sdks/sandbox/go)" = 7c9a54c8c102f6b496cb9124293451a259483a73
-test "$tree" = b9c8a6dcf167a0bac8eb166a8ffbb1f66b99bd04
-test "$(git rev-parse "$tree":components/execd)" = 54ced87b03dacfbe9c2532cf2feab3d43242e30f
+test "$tree" = 4eb5dcc298e4542885a3050bd981996dc0c0d20a
+test "$(git rev-parse "$tree":components/execd)" = 590ac4cb02653bbc3557828f9b4f6bd2a1f99e05
 echo "SDK_COMBINATION $tree"
 git diff --cached --stat
 go version
