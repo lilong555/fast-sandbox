@@ -16,7 +16,9 @@ from opensandbox.config import ConnectionConfig
 async def exercise():
     spec = json.loads(Path("case.json").read_text())
     host = os.environ["CONTROL"]
-    config = ConnectionConfig(api_key=os.environ["CASE_KEY"], domain=host, protocol="http")
+    config = ConnectionConfig(
+        api_key=os.environ["CASE_KEY"], domain=host, protocol="http", disable_metrics=True
+    )
     sandbox = await Sandbox.create(
         image=os.environ["IMAGE"],
         timeout=timedelta(minutes=5),
@@ -32,10 +34,13 @@ async def exercise():
         for c in spec["commands"]:
             r = await backend.exec_shell(["sh", "-c", c["input"]], timeout=15)
             cmds.append(dict(code=r.exit_code, stdout=r.stdout.decode(), stderr=r.stderr.decode()))
+        witness = (await backend.read_file(spec["witness"]["path"])).decode()
         path = spec["file"]["path"]
         await backend.write_file(path, base64.b64decode(spec["file"]["bytes_base64"], validate=True))
         data = await backend.read_file(path)
-        print(json.dumps(dict(commands=cmds, bytes_base64=base64.b64encode(data).decode())))
+        print(
+            json.dumps(dict(commands=cmds, witness=witness, bytes_base64=base64.b64encode(data).decode()))
+        )
     finally:
         try:
             await sandbox.kill()

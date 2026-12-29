@@ -2,7 +2,7 @@ name: Shared AgentScope workspace expectations against OpenSandbox on Docker
 'on':
   push:
     branches:
-    - validation/workspace-contract-57bd6a15-a
+    - validation/workspace-contract-57bd6a15-b
 permissions:
   contents: read
 jobs:

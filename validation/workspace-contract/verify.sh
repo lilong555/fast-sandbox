@@ -15,6 +15,12 @@ control_log="$RUNNER_TEMP/local-control.log"
 umask 077
 for ref in opensandbox/execd:release-1.3.1 "$IMAGE"; do
     docker pull --quiet "$ref"
+    case "$ref" in
+        opensandbox/*) expected="opensandbox/execd@sha256:773e18fdef801f446f084bda3ed38271731e79549abf27e505a3e8cc8915cda8" ;;
+        ubuntu:*) expected="ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09" ;;
+        *) exit 1 ;;
+    esac
+    test "$(docker image inspect --format '{{index .RepoDigests 0}}' "$ref")" = "$expected"
     docker image inspect --format 'PROVIDER {{index .RepoDigests 0}}' "$ref"
 done
 cat > "$SANDBOX_CONFIG_PATH" <<TOML

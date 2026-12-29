@@ -29,6 +29,10 @@ IGNORE = {
 END = {"error", "execution_complete"}
 
 
+class ProbePending(Exception):
+    pass
+
+
 def line_for(exc):
     frame = exc.__traceback__
     while frame.tb_next:
@@ -67,6 +71,7 @@ def containers(sid):
 class Session:
     def __init__(self):
         self.sid = None
+        self.mode = "raw"
         self.wire = []
         self.before = None
         self.destination = None
@@ -136,7 +141,13 @@ class Session:
         if route == "/files/upload":
             result["framing"] = "chunked" if isinstance(content, list) else "content-length"
         self.wire.append(result)
-        status, body, reply = request(target, method, path, content, headers)
+        try:
+            status, body, reply = request(target, method, path, content, headers)
+        except (ConnectionError, http.client.RemoteDisconnected) as exc:
+            if route != "/ping":
+                raise
+            result["transport"] = type(exc).__name__
+            raise ProbePending from exc
         result["status"] = status
         if 200 <= status < 300:
             if route == "/v1/sandboxes" and method == "POST":
@@ -147,8 +158,9 @@ class Session:
                 obj = json.loads(body)
                 self.destination = endpoint(obj["endpoint"])
                 # Preserve the path. Only the test endpoint's loopback authority changes.
-                obj["endpoint"] = "127.0.0.1:" + str(self.data_port) + self.destination[1]
-                body = json.dumps(obj).encode()
+                if self.mode != "direct":
+                    obj["endpoint"] = "127.0.0.1:" + str(self.data_port) + self.destination[1]
+                    body = json.dumps(obj).encode()
             if route == "/command":
                 req = json.loads(b"".join(content) if isinstance(content, list) else content)
                 result["op"] = (
@@ -157,20 +169,35 @@ class Session:
                     else ("cwd" if "$PWD" in req["command"] else "setup")
                 )
                 result["cwd_matches"] = req.get("cwd") == CASE["cwd"]
+                lines = body.splitlines(keepends=True)
                 events = []
-                for line in body.splitlines():
-                    if line.startswith(b"data:"):
-                        item = json.loads(line[5:].strip())
-                        event = item.get("type")
-                        assert (
-                            event
-                            in {"init", "status", "stdout", "stderr", "ping", "execution_count", "result"}
-                            | END
-                        )
-                        events.append(event)
+                assert lines
+                for line in lines:
+                    if not line.strip():
+                        continue
+                    assert line.startswith(b"{")
+                    item = json.loads(line)
+                    event = item.get("type")
+                    assert (
+                        event
+                        in {"init", "status", "stdout", "stderr", "ping", "execution_count", "result"} | END
+                    )
+                    events.append(event)
                 result["events"] = events
+                result["raw_json"] = True
+                result["media_type"] = next(
+                    v.split(";")[0] for k, v in reply if k.lower() == "content-type"
+                )
+                assert result["media_type"] == "text/event-stream"
+                if self.mode == "prefix":
+                    body = b"".join((b"data: " + line) if line.strip() else line for line in lines)
             if route == "/files/download":
-                result["path_matches"] = parse_qs(loc.query).get("path") == [CASE["file"]["path"]]
+                path = parse_qs(loc.query).get("path")
+                result["content"] = (
+                    "witness"
+                    if path == [CASE["witness"]["path"]]
+                    else ("binary" if path == [CASE["file"]["path"]] else "other")
+                )
                 result["size"] = len(body)
         return status, body, reply
 
@@ -227,6 +254,8 @@ def relay(ctx, plane):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            except ProbePending:
+                self.close_connection = True
             except Exception as exc:
                 ctx.errors.append([plane, type(exc).__name__, line_for(exc)])
                 self.send_error(502)
@@ -243,35 +272,53 @@ def relay(ctx, plane):
             thread.join(5)
 
 
-def matches(row):
-    want = [c["expect"] for c in CASE["commands"]]
-    if row["effect"] != {"commands": want, "bytes_base64": CASE["file"]["bytes_base64"]}:
-        return False
-    if row["lifecycle"] != CASE["lifecycle"]:
-        return False
+def effects_match(row):
+    expected = dict(
+        commands=[c["expect"] for c in CASE["commands"]],
+        bytes_base64=CASE["file"]["bytes_base64"],
+        witness=CASE["witness"]["expect"],
+    )
+    return row["effect"] == expected and row["lifecycle"] == CASE["lifecycle"]
+
+
+def check_traffic(row):
     traffic = row["exchanges"]
-    for method, route in [
-        ("POST", "/v1/sandboxes"),
-        ("DELETE", "/v1/sandboxes/{id}"),
-        ("POST", "/files/upload"),
-        ("GET", "/files/download"),
-    ]:
-        hits = [x for x in traffic if x["route"] == route and x["method"] == method]
-        if len(hits) != 1 or not 200 <= hits[0]["status"] < 300:
-            return False
-        if route == "/files/download" and not hits[0]["path_matches"]:
-            return False
-    if not any(x["route"].endswith("/endpoints/44772") and x["status"] == 200 for x in traffic):
+
+    def count(method, route):
+        return sum(
+            x["method"] == method and x["route"] == route and 200 <= x.get("status", 0) < 300
+            for x in traffic
+        )
+
+    if (
+        count("POST", "/v1/sandboxes") != 1
+        or count("DELETE", "/v1/sandboxes/{id}") != 1
+        or not count("GET", "/v1/sandboxes/{id}/endpoints/44772")
+    ):
+        return False
+    if row["mode"] == "direct":
+        return not any(x["plane"] == "data" for x in traffic)
+    if count("POST", "/files/upload") != 1 or count("GET", "/files/download") != 2:
+        return False
+    if {x.get("content") for x in traffic if x["route"] == "/files/download"} != {"binary", "witness"}:
         return False
     for op in ["cwd", "exit7"]:
         hits = [x for x in traffic if x.get("op") == op]
-        if len(hits) != 1 or not hits[0]["cwd_matches"] or not END.intersection(hits[0]["events"]):
+        if (
+            len(hits) != 1
+            or not hits[0]["cwd_matches"]
+            or not hits[0]["raw_json"]
+            or hits[0]["status"] != 200
+        ):
+            return False
+        if not END.intersection(hits[0]["events"]):
             return False
     return True
 
 
-def trial(lang, seq):
+def trial(lang, mode, seq):
     ctx = Session()
+    ctx.mode = mode
     child = None
     finished = False
     try:
@@ -285,21 +332,33 @@ def trial(lang, seq):
             life = ctx.after()
         # Expose only exercise output and normalized, whitelisted paths/event names.
         assert not ctx.errors
-        row = dict(lang=lang, iteration=seq, effect=observed, lifecycle=life, exchanges=ctx.wire)
-        assert matches(row)
-        for fault in ("code", "bytes", "terminal", "cleanup"):
-            bad = copy.deepcopy(row)
-            if fault == "code":
-                bad["effect"]["commands"][1]["code"] = -1
-            if fault == "bytes":
-                bad["effect"]["bytes_base64"] = ""
-            if fault == "terminal":
-                for e in bad["exchanges"]:
-                    if e.get("op") == "exit7":
-                        e["events"] = [t for t in e["events"] if t not in END]
-            if fault == "cleanup":
-                bad["lifecycle"]["after"] = 200
-            assert not matches(bad)
+        row = dict(lang=lang, mode=mode, iteration=seq, effect=observed, lifecycle=life, exchanges=ctx.wire)
+        assert check_traffic(row)
+        row["contract_match"] = effects_match(row)
+        if lang == "go" and mode in ("raw", "direct"):
+            # Confirm the mismatch and the actual effect of each unmodified call independently.
+            assert not row["contract_match"]
+            assert observed == dict(
+                commands=[{"error": "missing_terminal"}] * 2,
+                bytes_base64=CASE["file"]["bytes_base64"],
+                witness=CASE["witness"]["expect"],
+            )
+            assert life == CASE["lifecycle"]
+        else:
+            assert row["contract_match"]
+            for fault in ("code", "bytes", "terminal", "cleanup"):
+                bad = copy.deepcopy(row)
+                if fault == "code":
+                    bad["effect"]["commands"][1]["code"] = -1
+                if fault == "bytes":
+                    bad["effect"]["bytes_base64"] = ""
+                if fault == "terminal":
+                    for e in bad["exchanges"]:
+                        if e.get("op") == "exit7":
+                            e["events"] = [t for t in e["events"] if t not in END]
+                if fault == "cleanup":
+                    bad["lifecycle"]["after"] = 200
+                assert not (effects_match(bad) and check_traffic(bad))
         print("PAIR", json.dumps(row, sort_keys=True), flush=True)
         finished = True
     finally:
@@ -307,6 +366,7 @@ def trial(lang, seq):
             try:
                 diag = {
                     "lang": lang,
+                    "mode": mode,
                     "wire": ctx.wire,
                     "errors": ctx.errors,
                     "seen": bool(ctx.sid),
@@ -324,8 +384,14 @@ def trial(lang, seq):
                     if child.returncode == 0:
                         obj = json.loads(child.stdout.strip().splitlines()[-1])
                         diag["observed"] = [
-                            (c["code"], len(c["stdout"]), len(c["stderr"])) for c in obj["commands"]
+                            (
+                                c.get("code", "command_error"),
+                                len(c.get("stdout", "")),
+                                len(c.get("stderr", "")),
+                            )
+                            for c in obj["commands"]
                         ]
+                        diag["witness_ok"] = obj["witness"] == CASE["witness"]["expect"]
                         diag["bytes_ok"] = obj["bytes_base64"] == CASE["file"]["bytes_base64"]
                 print("DIAG", json.dumps(diag), flush=True)
             finally:
@@ -336,15 +402,16 @@ def trial(lang, seq):
 
 if __name__ == "__main__":
     assert os.environ.get("GITHUB_ACTIONS") == "true"
-    results = []
+    failures = []
+    trials = [("go", "direct"), ("go", "raw"), ("python", "raw"), ("go", "prefix")]
     for i in range(3):
-        for lang in ["go", "python"] if i % 2 == 0 else ["python", "go"]:
+        for lang, mode in trials if i % 2 == 0 else reversed(trials):
             try:
-                trial(lang, i)
+                trial(lang, mode, i)
             except Exception as exc:
-                print("CHECK", lang, i, type(exc).__name__, flush=True)
-                results.append(lang)
-        if results:
+                print("CHECK", lang, mode, i, type(exc).__name__, line_for(exc), flush=True)
+                failures.append((lang, mode))
+        if failures:
             break
-    assert not results, results
-    print("COMMON steps passed, rejected four negative controls per run", flush=True)
+    assert not failures, failures
+    print("GO_RAW_MISMATCH confirmed. Python and data-prefixed controls matched.", flush=True)

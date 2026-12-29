@@ -19,6 +19,9 @@ type commandResult struct {
 }
 
 type sample struct {
+	Witness struct {
+		Path string `json:"path"`
+	} `json:"witness"`
 	CWD      string `json:"cwd"`
 	Commands []struct {
 		Input  string        `json:"input"`
@@ -31,8 +34,9 @@ type sample struct {
 }
 
 type observation struct {
-	Commands []commandResult `json:"commands"`
-	File     []byte          `json:"bytes_base64"`
+	Commands []any  `json:"commands"`
+	Witness  string `json:"witness"`
+	File     []byte `json:"bytes_base64"`
 }
 
 func run() (err error) {
@@ -69,11 +73,20 @@ func run() (err error) {
 	for i, c := range s.Commands {
 		r, e := ws.Execute(ctx, c.Input)
 		if e != nil {
+			if e.Error() == "opensandbox: command stream ended without a terminal event" {
+				out.Commands = append(out.Commands, map[string]string{"error": "missing_terminal"})
+				continue
+			}
 			return fmt.Errorf("execute_%d", i)
 		}
 		got := commandResult{r.ExitCode, r.Stdout, r.Stderr}
 		out.Commands = append(out.Commands, got)
 	}
+	b, e := ws.ReadFile(ctx, s.Witness.Path)
+	if e != nil {
+		return errors.New("read_witness")
+	}
+	out.Witness = string(b)
 	if e := ws.WriteFile(ctx, s.File.Path, s.File.Bytes); e != nil {
 		return errors.New("write")
 	}
