@@ -1,0 +1,13 @@
+diff --git a/python/sglang/api/v1/api_types.py b/python/sglang/api/v1/api_types.py
+index 1acd338cf7acdc09008ed478c76541fcb3cc5549..822af5b2af90422b8b8b1ac9c600243aa8d436f3 100644
+--- a/python/sglang/api/v1/api_types.py
++++ b/python/sglang/api/v1/api_types.py
+@@ -12270,7 +12270,7 @@ def decode_DeploymentInfo(value: Any) -> DeploymentInfo:
+         elif key == "node_listeners":
+             kw["node_listeners"] = [] if x is None else [decode_NodeRustListener(e) for e in _expect_seq(x, expected="a sequence")]
+         elif key == "grpc_kv_events_block_size":
+-            kw["grpc_kv_events_block_size"] = None if x is None else _expect_uint(x, expected="u32")
++            kw["grpc_kv_events_block_size"] = None if x is None else _expect_uint(x, expected="u32", bits=32)
+     return DeploymentInfo(**kw)
+ 
+ 
