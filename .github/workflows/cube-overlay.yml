@@ -2,7 +2,7 @@ name: Check CubeSandbox XFS memory restore on bbd2552f (kvm)
 'on':
   push:
     branches:
-    - validation/cube-kvm-bbd2552f-b
+    - validation/cube-kvm-bbd2552f-c
 permissions:
   contents: read
 jobs:
