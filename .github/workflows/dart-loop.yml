@@ -1,0 +1,99 @@
+name: XFS direct I/O lifecycle with two-node DART placement and recovery
+'on':
+  push:
+    branches:
+    - validation/dart-loop-c1a41a9c-a
+permissions:
+  contents: read
+jobs:
+  disks:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: 'validation/checkpoint-handoff
+
+          validation/loop-lifecycle'
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: ebd63bef2f00903a5fb2655578b23d601ed850b8
+        persist-credentials: false
+        path: osb
+    - name: Exercise real XFS mounts, reuse, conversion, remount and cleanup
+      run: bash validation/loop-lifecycle/disks.sh
+    - name: Run Linux state root and rollout regression cases
+      if: always() && !cancelled()
+      run: 'set -euo pipefail
+
+        cd osb
+
+        test "$(git write-tree)" = 9a013def3712a7a89733972f0c17bec768d1e0b2
+
+        bash -n scripts/fast-sandbox-env/integration-env.sh
+
+        bash -n scripts/fast-sandbox-state-root-setup.sh
+
+        python3 -m pip install --user -q PyYAML
+
+        python3 -B -m unittest discover -s scripts/fast-sandbox-env/tests -p "test_*.py"
+
+        python3 -B scripts/tests/test_fast_sandbox_state_root_setup.py
+
+        '
+  handoff:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    defaults:
+      run:
+        working-directory: validation/checkpoint-handoff
+        shell: bash
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: 'validation/checkpoint-handoff
+
+          validation/loop-lifecycle'
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.11
+        cache: false
+    - uses: astral-sh/setup-uv@v7
+      with:
+        enable-cache: false
+    - name: Set up the CLI, server, gateway, Kind, KVM, XFS and RustFS
+      run: bash ../loop-lifecycle/setup.sh
+    - name: Check per-node bytes, repeat the old and new assertions before any guest runs
+      run: bash preheat.sh
+    - name: Check two live slots, affinity, retry after release, cold restore and first gateway command
+      run: bash handoff.sh
+    - name: Verify both workers and the original loop attachment
+      run: 'set -euo pipefail
+
+        source "$RUNNER_TEMP/round/env"
+
+        for secret in "$NATIVE_API_KEY" "$RUSTFS_AK" "$RUSTFS_SK"; do echo "::add-mask::$secret"; done
+
+        ids=$(kubectl -n opensandbox-dataplane get pods -l app=sandbox-fastlet -o json)
+
+        jq -ec ''[.items[]|.metadata.uid] | sort'' <<< "$ids" | cmp - "$E/fastlets.begin"
+
+        jq -ec ''[.items[].status.containerStatuses[]|select(.name=="fastlet")|.restartCount] | select(.==[0,0])'' <<< "$ids"
+
+        test "$(cat "$E/loop.dev")" = "$(findmnt -no SOURCE /var/lib/fast-sandbox)"
+
+        echo ''SAME_WORKERS zero_fastlet_restarts=2'''
+    - name: Release the test environment
+      if: always()
+      run: bash ../loop-lifecycle/clean.sh
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: handoff-dio
+        path: ${{ runner.temp }}/evidence
+        retention-days: 5
