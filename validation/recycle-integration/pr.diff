@@ -1,40 +1,70 @@
 diff --git a/kubernetes/internal/controller/pool_controller.go b/kubernetes/internal/controller/pool_controller.go
-index 149399866..57962830b 100644
+index 149399866..287682f2b 100644
 --- a/kubernetes/internal/controller/pool_controller.go
 +++ b/kubernetes/internal/controller/pool_controller.go
-@@ -886,6 +886,7 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
+@@ -867,6 +867,12 @@ func (r *PoolReconciler) syncSandboxConcurrently(ctx context.Context, batchSandb
+ 	return gerrors.Join(errs...)
+ }
+ 
++// recycleTask identifies one (sandbox, pod) recycle unit.
++type recycleTask struct {
++	sandboxName string
++	podName     string
++}
++
+ type recycleOutcome struct {
+ 	succeeded  map[string][]string
+ 	toDelete   []string
+@@ -886,6 +892,7 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
  	}
  
  	eligible := make(map[string][]string, len(toRecycle))
-+	sandboxIDs := make(map[string]string, len(toRecycle))
++	identities := make(map[recycleTask]string, len(toRecycle))
  	var errs []error
  	for sandboxName, podNames := range toRecycle {
  		key := client.ObjectKey{Namespace: pool.Namespace, Name: sandboxName}
-@@ -893,6 +894,10 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
+@@ -893,6 +900,12 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
  		err := r.APIReader.Get(ctx, key, latestSandbox)
  		if errors.IsNotFound(err) {
  			eligible[sandboxName] = podNames
 +			// The sandbox is gone, so its instance identity is unknown. Leave the
 +			// identity empty so handlers continue any record already stored on the
 +			// Pod instead of treating the orphan cleanup as a new sandbox.
-+			sandboxIDs[sandboxName] = ""
++			for _, podName := range podNames {
++				identities[recycleTask{sandboxName: sandboxName, podName: podName}] = ""
++			}
  			continue
  		}
  		if err != nil {
-@@ -929,6 +934,7 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
- 			continue
+@@ -913,6 +926,11 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
+ 			}
+ 			outcome.orphans[sandboxName] = sets.New(orphans...)
+ 			eligiblePods = append(eligiblePods, orphans...)
++			// Orphan pods were left behind by an earlier sandbox of the same name,
++			// so the live sandbox's identity does not describe their stored record.
++			for _, podName := range orphans {
++				identities[recycleTask{sandboxName: sandboxName, podName: podName}] = ""
++			}
  		}
- 		eligible[sandboxName] = eligiblePods
-+		sandboxIDs[sandboxName] = recycleRecordID(latestSandbox)
- 		if len(allowed) > 0 {
- 			outcome.sandboxes = append(outcome.sandboxes, latestSandbox)
+ 
+ 		var allowed []string
+@@ -923,6 +941,10 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
+ 			} else {
+ 				outcome.deferred = outcome.deferred || len(allowed) < len(owned)
+ 				eligiblePods = append(eligiblePods, allowed...)
++				liveID := recycleRecordID(latestSandbox)
++				for _, podName := range allowed {
++					identities[recycleTask{sandboxName: sandboxName, podName: podName}] = liveID
++				}
+ 			}
  		}
-@@ -942,12 +948,25 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
+ 		if len(eligiblePods) == 0 {
+@@ -942,12 +964,25 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
  		return outcome, gerrors.Join(append(errs, fmt.Errorf("failed to get recycle handler for pool %s: %w", pool.Name, err))...)
  	}
  
 -	results := r.runRecycleTasks(ctx, pool, pods, eligible, handler, completedPods)
-+	results := r.runRecycleTasks(ctx, pool, pods, eligible, sandboxIDs, handler, completedPods)
++	results := r.runRecycleTasks(ctx, pool, pods, eligible, identities, handler, completedPods)
  	outcome.succeeded, outcome.toDelete, err = collectRecycleResults(ctx, results)
  	outcome.inProgress = hasInProgressRecycle(results)
  	return outcome, gerrors.Join(append(errs, err)...)
@@ -56,30 +86,47 @@ index 149399866..57962830b 100644
  // partitionRecyclePodsByOwnership splits queued recycle pods between entries
  // owned by the live sandbox in this pool and confirmed orphans left behind by
  // an earlier sandbox of the same name.
-@@ -1004,8 +1023,10 @@ type recycleResult struct {
+@@ -1004,22 +1039,21 @@ type recycleResult struct {
  }
  
  // runRecycleTasks executes TryRecycle concurrently for each (sandbox, pod) pair and
 -// returns one result per task.
 -func (r *PoolReconciler) runRecycleTasks(ctx context.Context, pool *sandboxv1alpha1.Pool, pods []*corev1.Pod, toRecycle map[string][]string, handler recycle.Handler, completedPods sets.Set[string]) []recycleResult {
-+// returns one result per task. sandboxIDs maps each sandbox name to the identity
-+// recorded by handlers (the BatchSandbox UID when available, otherwise the name, or
-+// empty when the sandbox object is already gone).
-+func (r *PoolReconciler) runRecycleTasks(ctx context.Context, pool *sandboxv1alpha1.Pool, pods []*corev1.Pod, toRecycle map[string][]string, sandboxIDs map[string]string, handler recycle.Handler, completedPods sets.Set[string]) []recycleResult {
++// returns one result per task. identities maps each task to the sandbox instance
++// recorded by handlers: the live BatchSandbox UID (or its name when it has no UID)
++// for pods owned by that sandbox, and empty for orphan pods or a sandbox that is
++// already gone, so handlers continue the record already stored on the Pod.
++func (r *PoolReconciler) runRecycleTasks(ctx context.Context, pool *sandboxv1alpha1.Pool, pods []*corev1.Pod, toRecycle map[string][]string, identities map[recycleTask]string, handler recycle.Handler, completedPods sets.Set[string]) []recycleResult {
  	podByName := make(map[string]*corev1.Pod, len(pods))
  	for _, p := range pods {
  		podByName[p.Name] = p
-@@ -1056,7 +1077,7 @@ func (r *PoolReconciler) runRecycleTasks(ctx context.Context, pool *sandboxv1alp
+ 	}
+ 
+ 	// Flatten the map into an ordered slice so goroutines can write by index.
+-	type task struct {
+-		sandboxName string
+-		podName     string
+-	}
+-	var tasks []task
++	var tasks []recycleTask
+ 	for sandboxName, podNames := range toRecycle {
+ 		for _, podName := range podNames {
+-			tasks = append(tasks, task{sandboxName: sandboxName, podName: podName})
++			tasks = append(tasks, recycleTask{sandboxName: sandboxName, podName: podName})
+ 		}
+ 	}
+ 
+@@ -1056,7 +1090,7 @@ func (r *PoolReconciler) runRecycleTasks(ctx context.Context, pool *sandboxv1alp
  					pod = nil
  				}
  			}
 -			status, err := handler.TryRecycle(ctx, pool, pod, &recycle.Spec{ID: localTask.sandboxName})
-+			status, err := handler.TryRecycle(ctx, pool, pod, &recycle.Spec{ID: sandboxIDs[localTask.sandboxName]})
++			status, err := handler.TryRecycle(ctx, pool, pod, &recycle.Spec{ID: identities[localTask]})
  			results[localIdx] = recycleResult{sandboxName: localTask.sandboxName, podName: localTask.podName, status: status, err: err}
  		}()
  	}
 diff --git a/kubernetes/internal/controller/pool_restart_recycle_test.go b/kubernetes/internal/controller/pool_restart_recycle_test.go
-index 516ccc166..f17e18e0f 100644
+index 516ccc166..66629832f 100644
 --- a/kubernetes/internal/controller/pool_restart_recycle_test.go
 +++ b/kubernetes/internal/controller/pool_restart_recycle_test.go
 @@ -16,6 +16,7 @@ package controller
@@ -90,7 +137,7 @@ index 516ccc166..f17e18e0f 100644
  	"net/http"
  	"net/http/httptest"
  	"strings"
-@@ -288,3 +289,93 @@ func TestPoolRestartRecycleTerminalPhasePodFallsBackToDelete(t *testing.T) {
+@@ -288,3 +289,139 @@ func TestPoolRestartRecycleTerminalPhasePodFallsBackToDelete(t *testing.T) {
  		})
  	}
  }
@@ -183,6 +230,52 @@ index 516ccc166..f17e18e0f 100644
 +	}
 +	require.NoError(t, json.Unmarshal([]byte(pod.Annotations["sandbox.opensandbox.io/restart-record"]), &record))
 +	require.Equal(t, "first-uid", record.ID, "the recorded sandbox identity must be preserved")
++}
++
++// A stale release entry for a deleted sandbox can be processed after a same-name
++// replacement exists. Its leftover Pod is an orphan: it must continue the identity
++// stored in its restart record instead of adopting the replacement's UID.
++func TestPoolRestartRecycleOrphanTaskKeepsStoredIdentityWithSameNameReplacement(t *testing.T) {
++	ctx := context.Background()
++	pool := recycleGuardTestPool(sandboxv1alpha1.RecycleTypeRestart)
++	pod := recycleGuardTestPod(t, pool, "worker")
++	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
++		Name:        "app",
++		ContainerID: "containerd://two",
++		State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
++	}}
++	pod.Annotations = map[string]string{
++		"sandbox.opensandbox.io/restart-record": `{"id":"first-uid","startTime":"2026-01-01T00:00:00Z","containers":{"app":"containerd://one"},"lastRetryTime":"2026-01-01T00:00:01Z","retryCount":1}`,
++	}
++	var attempts atomic.Int32
++	exec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
++		if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/exec") {
++			attempts.Add(1)
++		}
++		http.Error(w, "stub", http.StatusNotImplemented)
++	}))
++	t.Cleanup(exec.Close)
++
++	// The live replacement owns a different pod; worker is an orphan left by the
++	// earlier sandbox that had already restarted it.
++	now := metav1.Now()
++	replacement := terminatingPoolSandbox("work", pool.Name, &now)
++	replacement.UID = "second-uid"
++	setSandboxAllocation(replacement, sandboxAllocation{PoolRef: pool.Name, Pods: []string{"other-pod"}})
++	r := newRecycleGuardTestReconciler(pool, replacement, pod)
++	r.RestConfig = &rest.Config{Host: exec.URL}
++
++	outcome, err := r.doRecycle(ctx, pool, []*corev1.Pod{pod}, map[string][]string{replacement.Name: {pod.Name}}, nil)
++	require.NoError(t, err)
++	require.Equal(t, []string{pod.Name}, outcome.succeeded[replacement.Name])
++	require.Zero(t, attempts.Load(), "an orphan pod must continue its stored restart record instead of adopting the replacement UID")
++
++	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pod), pod))
++	var record struct {
++		ID string `json:"id"`
++	}
++	require.NoError(t, json.Unmarshal([]byte(pod.Annotations["sandbox.opensandbox.io/restart-record"]), &record))
++	require.Equal(t, "first-uid", record.ID, "the orphan's recorded identity must be preserved")
 +}
 diff --git a/kubernetes/internal/controller/recycle/interface.go b/kubernetes/internal/controller/recycle/interface.go
 index cae9cca22..50c5d5019 100644

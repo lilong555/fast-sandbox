@@ -2,110 +2,10 @@ name: Kind task reuse and controller upgrade and rollback with PR 4332
 'on':
   push:
     branches:
-    - validation/recycle-pr4332-025edcea-a
+    - validation/recycle-pr4332-db324cfc-a
 permissions:
   contents: read
 jobs:
-  main:
-    if: github.repository == 'lilong555/fast-sandbox'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-    - uses: actions/checkout@v6
-      with:
-        persist-credentials: false
-        sparse-checkout: validation/recycle-integration
-    - name: Stage inputs
-      shell: bash
-      run: 'cp -r validation/recycle-integration "$RUNNER_TEMP/checks"
-
-        cat "$RUNNER_TEMP/checks/refs.json"'
-    - uses: actions/checkout@v6
-      with:
-        repository: opensandbox-group/OpenSandbox
-        ref: 816c77f9bdc630f0a41a07d9144ec4058d27e597
-        persist-credentials: false
-    - uses: actions/setup-go@v6
-      with:
-        go-version: 1.26.x
-        cache-dependency-path: kubernetes/go.sum
-    - name: Build manager and task executor
-      run: 'set -euo pipefail
-
-        test "$(git rev-parse HEAD)" = 816c77f9bdc630f0a41a07d9144ec4058d27e597
-
-        test "$(git write-tree)" = d7d87a3c159bb2e913cec01f4457ce0171031836
-
-        git write-tree
-
-        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/manager" ./cmd/controller
-
-        mkdir -p "$RUNNER_TEMP/exec"
-
-        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/exec/task-executor" ./cmd/task-executor
-
-        cp "$RUNNER_TEMP/manager" "$RUNNER_TEMP/exec/"
-
-        docker build -t local/executor:probe "$RUNNER_TEMP/exec" -f - <<''DOCKER''
-
-        FROM busybox:1.37.0
-
-        COPY manager /usr/local/bin/manager
-
-        COPY task-executor /usr/local/bin/task-executor
-
-        DOCKER
-
-        '
-    - name: Start a single-node cluster
-      run: 'curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o
-        /tmp/kind
-
-        echo ''517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind'' | sha256sum -c -
-
-        chmod +x /tmp/kind
-
-        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
-
-        kubectl create -f kubernetes/config/crd/bases/
-
-        kubectl wait --for=condition=Established --timeout=60s crd --all
-
-        kubectl wait --for=condition=Ready node --all --timeout=80s
-
-        /tmp/kind load docker-image local/executor:probe
-
-        kubectl create -f kubernetes/config/rbac/role.yaml
-
-        kubectl create serviceaccount pool-controller
-
-        kubectl create clusterrolebinding pool-controller --clusterrole=manager-role --serviceaccount=default:pool-controller
-
-        kubectl run pool-manager --image=local/executor:probe --restart=Never --image-pull-policy=Never --env=POD_NAMESPACE=default
-        --overrides=''{"spec":{"serviceAccountName":"pool-controller"}}'' --command -- /usr/local/bin/manager --health-probe-bind-address=:18333
-
-        kubectl wait pod/pool-manager --for=condition=Ready --timeout=80s
-
-        kubectl logs pool-manager | tail -4
-
-        '
-    - name: Run four job generations with the real task executor
-      run: python3 -u "$RUNNER_TEMP/checks/scenario.py"
-      env:
-        VARIANT: main
-    - name: Diagnostics
-      if: failure()
-      run: 'kubectl get pods,batchsandboxes,pools -o wide || true
-
-        kubectl get events --sort-by=.metadata.creationTimestamp | tail -20 || true
-
-        kubectl logs pool-manager | grep -Eiv ''password|secret|token|bearer|keydata|credential'' | tail -32 | cut -c1-360
-        || true
-
-        kubectl describe pod pool-manager | tail -16 || true'
-    - if: always()
-      name: Remove disposable cluster
-      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
   pr:
     if: github.repository == 'lilong555/fast-sandbox'
     runs-on: ubuntu-24.04
@@ -138,7 +38,7 @@ jobs:
 
         git diff --cached --check
 
-        test "$(git write-tree)" = 942a2b21221ef17eb1702b743231be545fef8ed1
+        test "$(git write-tree)" = 1d9b26f7e7806c7cba35efd8ec575ae02e7b0c34
 
         git write-tree
 
@@ -244,7 +144,7 @@ jobs:
 
         git diff --cached --check
 
-        test "$(git write-tree)" = c72aa25278bf404a2e7ffb55f3dec3e3868074ae
+        test "$(git write-tree)" = 06fb58336eb49152d069ab2ededde74f09cee953
 
         git write-tree
 
@@ -358,7 +258,7 @@ jobs:
 
         git diff --cached --check
 
-        test "$(git write-tree)" = 942a2b21221ef17eb1702b743231be545fef8ed1
+        test "$(git write-tree)" = 1d9b26f7e7806c7cba35efd8ec575ae02e7b0c34
 
         git write-tree
 
@@ -449,7 +349,7 @@ jobs:
 
         git diff --cached --check
 
-        test "$(git write-tree)" = c72aa25278bf404a2e7ffb55f3dec3e3868074ae
+        test "$(git write-tree)" = 06fb58336eb49152d069ab2ededde74f09cee953
 
         git write-tree
 
