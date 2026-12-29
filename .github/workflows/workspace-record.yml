@@ -1,0 +1,110 @@
+name: Capture normalized OpenSandbox execd frames and multipart expectations for Go and Python
+'on':
+  push:
+    branches:
+    - validation/workspace-record-5420d68b-a
+permissions:
+  contents: read
+jobs:
+  record:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 23
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        path: checks
+        persist-credentials: false
+        sparse-checkout: 'validation/workspace-contract
+
+          validation/workspace-replay'
+    - uses: actions/checkout@v6
+      with:
+        path: gowork
+        repository: lilong555/agentscope-go
+        ref: 5420d68bef85a46a5b3900fce547b95523f5a916
+        persist-credentials: false
+    - uses: actions/checkout@v6
+      with:
+        path: pywork
+        repository: agentscope-ai/agentscope
+        ref: 6cb7888688c9f967cb3578f6517d986464b6d2c4
+        persist-credentials: false
+    - uses: actions/checkout@v6
+      with:
+        path: provider
+        repository: opensandbox-group/OpenSandbox
+        ref: a40ba038c5385603d2f5a3ad5da99eacf4638225
+        persist-credentials: false
+    - name: Check consumer and reference source revisions
+      run: 'test "$(git -C gowork rev-parse HEAD)" = 5420d68bef85a46a5b3900fce547b95523f5a916
+
+        test "$(git -C pywork rev-parse HEAD)" = 6cb7888688c9f967cb3578f6517d986464b6d2c4
+
+        test "$(git -C provider rev-parse HEAD)" = a40ba038c5385603d2f5a3ad5da99eacf4638225
+
+        git -C gowork rev-parse HEAD
+
+        git -C pywork rev-parse HEAD
+
+        git -C provider rev-parse HEAD'
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.12
+        cache-dependency-path: gowork/go.sum
+    - name: Verify the precise proposed file tree
+      run: 'set -euo pipefail
+
+        cd gowork
+
+        test "$(git rev-parse ''HEAD^{tree}'')" = 7521bb0b3fc8e12394f7a45d4c0e94844cbd524d
+
+        git write-tree
+
+        '
+    - name: Build a standalone Go consumer and check existing workspace behavior
+      run: 'set -euo pipefail
+
+        go version
+
+        d="$PWD/checks/validation/workspace-contract"
+
+        cd gowork
+
+        go test -race -count=1 -run ''TestOpenSandbox'' ./pkg/agentscope/workspace
+
+        go build -o "$d/go-client" "$d/consumer.go"
+
+        git diff --exit-code'
+    - uses: astral-sh/setup-uv@v7
+      with:
+        enable-cache: false
+    - name: Install the Python consumer, SDK and reference server
+      run: 'set -euo pipefail
+
+        uv venv --python 3.12 "$RUNNER_TEMP/paired"
+
+        uv pip install --python "$RUNNER_TEMP/paired/bin/python" ./pywork ./provider/sdks/sandbox/python
+
+        "$RUNNER_TEMP/paired/bin/python" -c ''from agentscope.workspace import OpenSandboxBackend; from opensandbox import
+        Sandbox; from opensandbox.config import ConnectionConfig''
+
+        cd provider/server
+
+        uv sync --frozen --python 3.12 --no-dev'
+    - name: Capture both clients against pinned Docker images and check cleanup
+      run: 'set -euo pipefail
+
+        dest=checks/validation/workspace-contract
+
+        cmp "$dest/case.json" checks/validation/workspace-replay/case.json
+
+        cp checks/validation/workspace-replay/{protocol,record}.py "$dest"
+
+        sed ''s/-u run.py/-u record.py/'' "$dest/verify.sh" > "$dest/capture.sh"
+
+        grep ''record.py'' "$dest/capture.sh"
+
+        bash "$dest/capture.sh"
+
+        '

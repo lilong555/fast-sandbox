@@ -1,0 +1,35 @@
+{
+  "profile": "foreground-and-file",
+  "cwd": "/tmp",
+  "commands": [
+    {
+      "input": "printf A >> /tmp/fixture-executions; printf %s \"$PWD\"",
+      "expect": {
+        "code": 0,
+        "stdout": "/tmp",
+        "stderr": ""
+      }
+    },
+    {
+      "input": "printf B >> /tmp/fixture-executions; printf sample; printf note >&2; exit 7",
+      "expect": {
+        "code": 7,
+        "stdout": "sample",
+        "stderr": "note"
+      }
+    }
+  ],
+  "file": {
+    "path": "/tmp/workspace + data.bin",
+    "bytes_base64": "AP9ZAQorw6kA"
+  },
+  "lifecycle": {
+    "before": 200,
+    "after": 404,
+    "remaining_containers": 0
+  },
+  "witness": {
+    "path": "/tmp/fixture-executions",
+    "expect": "AB"
+  }
+}
