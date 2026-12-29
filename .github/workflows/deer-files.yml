@@ -1,0 +1,83 @@
+name: Measure export preview stability with separate and shared temporary directories
+'on':
+  push:
+    branches:
+    - validation/deer-storage-3c0763f7-a
+permissions:
+  contents: read
+jobs:
+  exports:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/deer-files
+    - name: Stage the exact PR inputs
+      run: cp -r validation/deer-files "$RUNNER_TEMP/fixtures"
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        ref: 3c0763f716cc57a202d405a27757f47ccc6564e4
+        repository: bytedance/deer-flow
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: Install uv
+      uses: astral-sh/setup-uv@v7
+      with:
+        version: 0.11.1
+        enable-cache: false
+    - name: Install backend dependencies
+      working-directory: backend
+      run: uv sync --locked --group dev
+    - name: Check the existing export modules on the unmodified main tree
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 3c0763f716cc57a202d405a27757f47ccc6564e4
+
+        cd backend
+
+        uv run --no-sync python -m pytest -q --tb=short tests/test_skill_export.py tests/test_gateway_skill_export.py |tail -12
+
+        git diff --exit-code HEAD
+
+        '
+    - name: Compare separate vs shared temp roots with ordinary preview and download requests
+      run: 'set -euo pipefail
+
+        cd backend
+
+        export PYTHONPATH="$PWD:$PWD/tests:$RUNNER_TEMP/fixtures"
+
+        export DEER_FLOW_HOME="$RUNNER_TEMP/home"
+
+        mkdir -p "$DEER_FLOW_HOME"
+
+        probe=tests/test_export_activity_isolated_cloud.py
+
+        test ! -e "$probe"
+
+        cp "$RUNNER_TEMP/fixtures/test_export_activity.py" "$probe"
+
+        trap ''rm -f "$probe"'' EXIT
+
+        uv run --no-sync python -m pytest -s -q --tb=short "$probe" > "$RUNNER_TEMP/out" 2>&1 || { tail -40 "$RUNNER_TEMP/out"; exit
+        1; }
+
+        grep -E ''^EXPORT_SAMPLE |^[0-9]+ passed'' "$RUNNER_TEMP/out"
+
+        test "$(grep -c ''^EXPORT_SAMPLE '' "$RUNNER_TEMP/out")" = 9
+
+        git diff --exit-code HEAD
+
+        '
+    strategy:
+      fail-fast: false
+      matrix:
+        repeat:
+        - 1
+        - 2
