@@ -2,7 +2,7 @@ name: Measure terminal output availability with an unaltered initial version dec
 'on':
   push:
     branches:
-    - validation/cube-terminal-a
+    - validation/cube-terminal-b
 permissions:
   contents: read
   actions: read
@@ -47,7 +47,7 @@ jobs:
     timeout-minutes: 42
     env:
       CUBE_RELEASE: v0.9.0
-      TRIALS: '20'
+      TRIALS: '30'
     defaults:
       run:
         working-directory: validation/cube-version
