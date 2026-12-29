@@ -1,0 +1,88 @@
+name: TypeScript client discovery, session cleanup and stdio reconnect
+'on':
+  push:
+    branches:
+    - validation/mcp-client-45e4e666-a
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        source:
+        - main
+        - own
+        - all
+    env:
+      MCP_USE_ANONYMIZED_TELEMETRY: 'false'
+      SOURCE: ${{ matrix.source }}
+      NO_COLOR: '1'
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        path: evidence
+        persist-credentials: false
+        sparse-checkout: validation/mcp-client
+    - uses: actions/checkout@v6
+      with:
+        repository: mcp-use/mcp-use
+        ref: 45e4e666b5caa7a0f7bf98b3088bd7b9cbe81d24
+        path: repo
+        persist-credentials: false
+    - uses: actions/setup-node@v6
+      with:
+        node-version: 22.23.1
+        package-manager-cache: false
+    - uses: pnpm/action-setup@v4
+      with:
+        version: 11.13.1
+    - id: dependencies
+      name: Check Git trees and install the locked client workspace
+      run: 'set -euo pipefail
+
+        cp evidence/validation/mcp-client/reconnect.mjs ./
+
+        python3 evidence/validation/mcp-client/verify.py prepare
+
+        cd repo/libraries/typescript
+
+        node -v
+
+        pnpm -v
+
+        pnpm --filter mcp-use-ts-monorepo --filter ''@mcp-use/client...'' install --frozen-lockfile
+
+        git diff --exit-code -- pnpm-lock.yaml
+
+        pnpm --filter @mcp-use/client list @modelcontextprotocol/client'
+    - name: Run public HTTP and code mode regressions, check release and retry
+      run: python3 -u evidence/validation/mcp-client/verify.py probe
+    - if: always() && steps.dependencies.outcome == 'success' && !cancelled()
+      name: Build and exercise the checked out client
+      run: cd repo/libraries/typescript && pnpm --filter @mcp-use/client build && pnpm --filter @mcp-use/client test:run
+    - name: Alternate idle and in-flight server exits
+      if: always() && steps.dependencies.outcome == 'success' && matrix.source != 'main' && !cancelled()
+      run: timeout 150s node reconnect.mjs
+    - name: Check changed TypeScript files and lockfile
+      if: always() && steps.dependencies.outcome == 'success' && matrix.source != 'main' && !cancelled()
+      run: 'set -euo pipefail
+
+        cd repo/libraries/typescript
+
+        mapfile -t changed < <(git diff --relative --cached --name-only -- ''*.ts'')
+
+        echo "LINT_FILES ${#changed[@]}"
+
+        test "${#changed[@]}" -ge 9
+
+        pnpm exec eslint "${changed[@]}"
+
+        pnpm exec prettier --check "${changed[@]}"
+
+        git diff --exit-code -- .
+
+        '

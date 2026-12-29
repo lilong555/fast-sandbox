@@ -1,0 +1,1125 @@
+diff --git a/libraries/typescript/.changeset/tidy-stdio-reconnect.md b/libraries/typescript/.changeset/tidy-stdio-reconnect.md
+new file mode 100644
+index 000000000..5d6f2c29e
+--- /dev/null
++++ b/libraries/typescript/.changeset/tidy-stdio-reconnect.md
+@@ -0,0 +1,5 @@
++---
++"@mcp-use/client": patch
++---
++
++Reset stdio sessions when their server exits so reconnection creates a fresh client and transport. Wait for pending cleanup when automatically initializing a session. Preserve concurrent reconnects, drain buffered stderr independently of connection cleanup, and handle delayed writes without closing the caller-owned log stream.
+diff --git a/libraries/typescript/packages/client/src/core/session.ts b/libraries/typescript/packages/client/src/core/session.ts
+index 7af97c663..39a9a4a53 100644
+--- a/libraries/typescript/packages/client/src/core/session.ts
++++ b/libraries/typescript/packages/client/src/core/session.ts
+@@ -241,7 +241,8 @@ export class MCPConnection {
+    * @see {@link connect} for establishing the connection first
+    */
+   async initialize(): Promise<void> {
+-    if (!this.isConnected && this.autoConnect) {
++    if (this.autoConnect) {
++      // connect() joins pending teardown and reuses an established connection.
+       await this.connect();
+     }
+     await this.connector.initialize();
+diff --git a/libraries/typescript/packages/client/src/transport/stdio.ts b/libraries/typescript/packages/client/src/transport/stdio.ts
+index b7a56acfc..a680bd012 100644
+--- a/libraries/typescript/packages/client/src/transport/stdio.ts
++++ b/libraries/typescript/packages/client/src/transport/stdio.ts
+@@ -4,7 +4,7 @@ import type {
+ } from "@modelcontextprotocol/client";
+ import { Client } from "@modelcontextprotocol/client";
+ import type { StdioServerParameters } from "@modelcontextprotocol/client/stdio";
+-import type { Writable } from "node:stream";
++import { pipeline, Readable, Writable } from "node:stream";
+ 
+ import process from "node:process";
+ import type { ConnectorInitOptions } from "./base.js";
+@@ -173,7 +173,15 @@ export class StdioConnector extends BaseConnector {
+             : {}),
+         },
+       };
+-      this.client = new Client(this.clientInfo, clientOptions);
++      const client = new Client(this.clientInfo, clientOptions);
++      this.client = client;
++      client.onclose = () => {
++        if (this.client !== client) return;
++        // Reuse the lifecycle coordinator so reconnects wait for cleanup.
++        void this.disconnect().catch((error) => {
++          logger.warn(`Error cleaning up closed stdio connection: ${error}`);
++        });
++      };
+ 
+       // Register inbound handlers BEFORE connect() so they are available for the
+       // entire connection lifetime (including reverse RPC during/after initialize).
+@@ -185,7 +193,7 @@ export class StdioConnector extends BaseConnector {
+       );
+ 
+       this.captureRawCapabilities(transport);
+-      await this.client.connect(transport);
++      await client.connect(transport);
+ 
+       this.setupNotificationHandler();
+       // Inbound request handlers (roots/sampling/elicitation) were registered before connect()
+@@ -205,6 +213,13 @@ export class StdioConnector extends BaseConnector {
+     }
+   }
+ 
++  protected override async cleanupResources(): Promise<void> {
++    // Explicit cleanup must not turn its close event into another disconnect
++    // that would cancel reconnects already queued behind this teardown.
++    if (this.client) this.client.onclose = undefined;
++    await super.cleanupResources();
++  }
++
+   /**
+    * Returns fields identifying the launched command and arguments.
+    *
+@@ -225,7 +240,6 @@ export class StdioConnectionManager extends ConnectionManager<StdioClientTranspo
+   private readonly serverParams: StdioServerParameters;
+   private readonly errlog: Writable;
+   private _transport: StdioClientTransport | null = null;
+-  private _stderrSource: NodeJS.ReadableStream | null = null;
+   private readonly _onErrlogError = (error: Error): void => {
+     logger.warn(`Error writing child stderr to errlog: ${error}`);
+   };
+@@ -259,16 +273,68 @@ export class StdioConnectionManager extends ConnectionManager<StdioClientTranspo
+ 
+     // Only "pipe" leaves a readable stream; "inherit" and "ignore" do not.
+     const childStderr = this._transport.stderr;
+-    if (stderr === "pipe" && childStderr && "pipe" in childStderr) {
+-      this._stderrSource = childStderr as unknown as NodeJS.ReadableStream;
+-      // `errlog` is caller-owned and may be reused across reconnects, so the
+-      // child exiting must not end it. Without a handler, a destroyed errlog
+-      // would surface as an unhandled 'error' event.
+-      this._stderrSource.on("error", (error) => {
+-        logger.warn(`Error forwarding child stderr: ${error}`);
++    if (stderr === "pipe" && childStderr instanceof Readable) {
++      const errlog = this.errlog;
++      errlog.on("error", this._onErrlogError);
++      // Own the pipeline's destination so finishing or failing this child never
++      // ends/destroys the caller's errlog. Its write callbacks retain backpressure.
++      const forwarder = new Writable({
++        write(chunk, encoding, callback) {
++          if (errlog.destroyed || errlog.writableEnded || errlog.errored) {
++            callback(errlog.errored ?? new Error("errlog is not writable"));
++            return;
++          }
++          let settled = false;
++          let destroyCheck: NodeJS.Timeout | undefined;
++          let destroyDelay = 10;
++          const done = (error?: Error | null) => {
++            if (settled) return;
++            settled = true;
++            callback(error);
++          };
++          const cleanup = () => {
++            clearTimeout(destroyCheck);
++            errlog.off("error", onError);
++            errlog.off("close", onClose);
++          };
++          const cleanupAfterWrite = () => {
++            if (errlog.errored) return;
++            if (!errlog.destroyed || errlog.closed) {
++              cleanup();
++              return;
++            }
++            // emitClose:false can suppress the only clean-destroy notification.
++            // Keep the error guard until asynchronous _destroy has completed.
++            destroyCheck = setTimeout(cleanupAfterWrite, destroyDelay);
++            destroyDelay = Math.min(destroyDelay * 2, 1000);
++            destroyCheck.unref();
++          };
++          const onError = (error: Error) => {
++            cleanup();
++            done(error);
++          };
++          const onClose = () => {
++            cleanup();
++            done(new Error("errlog closed while forwarding child stderr"));
++          };
++          errlog.once("error", onError);
++          errlog.once("close", onClose);
++          try {
++            errlog.write(chunk, encoding, (error) => {
++              // Destruction may complete before its queued error/close events,
++              // even when this write callback succeeds. Keep guards until then.
++              if (!error) cleanupAfterWrite();
++              done(error ?? errlog.errored);
++            });
++          } catch (error) {
++            if (!errlog.destroyed) cleanup();
++            done(error instanceof Error ? error : new Error(String(error)));
++          }
++        },
++      });
++      pipeline(childStderr, forwarder, (error) => {
++        if (error) logger.warn(`Error forwarding child stderr: ${error}`);
+       });
+-      this.errlog.on("error", this._onErrlogError);
+-      this._stderrSource.pipe(this.errlog, { end: false });
+     }
+ 
+     logger.debug(`${this.constructor.name} connected successfully`);
+@@ -278,17 +344,15 @@ export class StdioConnectionManager extends ConnectionManager<StdioClientTranspo
+   protected async closeConnection(
+     _connection: StdioClientTransport
+   ): Promise<void> {
+-    if (this._stderrSource) {
+-      this._stderrSource.unpipe(this.errlog);
+-      this.errlog.off("error", this._onErrlogError);
+-      this._stderrSource = null;
+-    }
++    // Stderr drains independently: a caller-owned Writable may still be
++    // backpressured after the child exits, and must not hold up reconnects.
+     if (this._transport) {
+       try {
+         await this._transport.close();
+       } catch (e) {
+         logger.warn(`Error closing stdio transport: ${e}`);
+       } finally {
++        this.errlog.off("error", this._onErrlogError);
+         this._transport = null;
+       }
+     }
+diff --git a/libraries/typescript/packages/client/tests/fixtures/session-close-stdio-server.mjs b/libraries/typescript/packages/client/tests/fixtures/session-close-stdio-server.mjs
+new file mode 100644
+index 000000000..948e5fa9e
+--- /dev/null
++++ b/libraries/typescript/packages/client/tests/fixtures/session-close-stdio-server.mjs
+@@ -0,0 +1,49 @@
++import { appendFileSync, readFileSync } from "node:fs";
++import { createInterface } from "node:readline";
++
++const [spawnLog, mode] = process.argv.slice(2);
++appendFileSync(spawnLog, `${process.pid}\n`);
++const firstStart =
++  readFileSync(spawnLog, "utf8").trim().split("\n").length === 1;
++setTimeout(() => process.exit(1), 10_000).unref();
++
++const input = createInterface({ input: process.stdin });
++input.on("close", () => process.exit(0));
++input.on("line", (line) => {
++  const request = JSON.parse(line);
++  if (request.id === undefined) return;
++
++  let result;
++  let error;
++  switch (request.method) {
++    case "initialize":
++      if (firstStart && mode === "exit-initialize-once") process.exit(0);
++      if (firstStart && mode === "fail-initialize-once") {
++        error = { code: -32603, message: "Initialization failed" };
++        break;
++      }
++      result = {
++        protocolVersion: request.params.protocolVersion,
++        capabilities: { tools: {} },
++        serverInfo: { name: "session-close-fixture", version: "1.0.0" },
++      };
++      break;
++    case "tools/list":
++      result = {
++        tools: ["ping", "exit"].map((name) => ({
++          name,
++          inputSchema: { type: "object", properties: {} },
++        })),
++      };
++      break;
++    case "tools/call":
++      if (request.params.name === "exit") process.exit(0);
++      result = { content: [{ type: "text", text: String(process.pid) }] };
++      break;
++    default:
++      error = { code: -32601, message: "Method not found" };
++  }
++  process.stdout.write(
++    JSON.stringify({ jsonrpc: "2.0", id: request.id, result, error }) + "\n"
++  );
++});
+diff --git a/libraries/typescript/packages/client/tests/fixtures/stderr-error-host.mjs b/libraries/typescript/packages/client/tests/fixtures/stderr-error-host.mjs
+new file mode 100644
+index 000000000..c742f570b
+--- /dev/null
++++ b/libraries/typescript/packages/client/tests/fixtures/stderr-error-host.mjs
+@@ -0,0 +1,146 @@
++import assert from "node:assert/strict";
++import { createWriteStream } from "node:fs";
++import { join } from "node:path";
++import { Writable } from "node:stream";
++import {
++  setImmediate as nextTurn,
++  setTimeout as delay,
++} from "node:timers/promises";
++
++const [entry, fixture, spawnLog, mode, destroyMode] = process.argv.slice(2);
++const { MCPSession, StdioConnector } = await import(entry);
++const silentDestroy = destroyMode.startsWith("silent-destroy");
++const pendingDestroy = destroyMode === "silent-destroy-pending";
++let release;
++let releaseDestroy;
++let firstWritten;
++const firstWrite = new Promise((resolve) => (firstWritten = resolve));
++let tailWritten;
++const tailWrite = new Promise((resolve) => (tailWritten = resolve));
++let writes = 0;
++const failure = new Error("DELAYED_ERRLOG_WRITE");
++const errlog =
++  destroyMode === "open-failure"
++    ? createWriteStream(join(spawnLog, "errlog"))
++    : new Writable({
++        highWaterMark: 1,
++        autoDestroy: destroyMode !== "disabled",
++        emitClose: !silentDestroy,
++        write(_chunk, _encoding, callback) {
++          release = callback;
++          if (++writes === 1) firstWritten();
++          else tailWritten();
++        },
++        ...(silentDestroy
++          ? {
++              destroy(_error, callback) {
++                releaseDestroy = callback;
++              },
++            }
++          : destroyMode === "delayed"
++            ? {
++                destroy(error, callback) {
++                  setImmediate(() => callback(error));
++                },
++              }
++            : {}),
++      });
++const openFailed =
++  destroyMode === "open-failure"
++    ? new Promise((resolve) => errlog.once("close", resolve))
++    : undefined;
++const session = new MCPSession(
++  new StdioConnector({
++    command: process.execPath,
++    args: [fixture, spawnLog, mode],
++    errlog,
++  })
++);
++try {
++  await session.initialize();
++  if (destroyMode === "open-failure") {
++    await openFailed;
++    assert.ok(errlog.errored);
++    assert.equal(errlog.destroyed, true);
++    assert.equal(session.isConnected, true);
++    assert.ok(await session.callTool("ping", {}));
++    await session.disconnect();
++    assert.equal(errlog.listenerCount("error"), 0);
++    console.log("STDERR_ERROR_HANDLED");
++  } else {
++    const client = session.connector.client;
++    const previous = client.onclose;
++    const closed = new Promise((resolve) => {
++      client.onclose = () => {
++        previous?.();
++        resolve();
++      };
++    });
++    await session.callTool("first", {});
++    await firstWrite;
++    await session.callTool(
++      destroyMode.startsWith("destroy-before-callback") || silentDestroy
++        ? mode === "natural"
++          ? "exit"
++          : "ping"
++        : "second",
++      {}
++    );
++    if (mode === "natural") await closed;
++    await session.disconnect();
++    assert.equal(errlog.listenerCount("error"), 1);
++    // No external error handler: a prematurely removed forwarding guard crashes
++    // this host, which the parent test observes as a non-zero exit.
++    const destinationClosed =
++      destroyMode === "disabled" || silentDestroy
++        ? nextTurn()
++        : new Promise((resolve) => errlog.once("close", resolve));
++    if (silentDestroy) {
++      errlog.destroy();
++      release();
++      await delay(30);
++      assert.equal(errlog.closed, false);
++      assert.equal(errlog.errored, null);
++      assert.equal(errlog.listenerCount("error"), 1);
++      assert.equal(errlog.listenerCount("close"), 1);
++      if (!pendingDestroy) {
++        releaseDestroy(failure);
++        await nextTurn();
++        assert.equal(errlog.closed, true);
++        assert.equal(errlog.errored, failure);
++        console.log("STDERR_DESTROY_ERROR_HANDLED");
++      }
++    } else if (destroyMode.startsWith("destroy-before-callback")) {
++      errlog.destroy(failure);
++      assert.equal(errlog.closed, true);
++      release(destroyMode.endsWith("success") ? undefined : failure);
++    } else {
++      if (destroyMode === "tail-error") {
++        release();
++        await tailWrite;
++        assert.equal(writes, 2);
++        assert.equal(errlog.listenerCount("error"), 1);
++      }
++      release(failure);
++    }
++    await destinationClosed;
++    if (destroyMode === "disabled") {
++      assert.equal(errlog.destroyed, false);
++      assert.equal(errlog.writableEnded, false);
++      // A non-destroying sink keeps its error state; a fresh connection must
++      // reject forwarding without retaining a guard for an already emitted error.
++      await session.initialize();
++      await session.callTool("first", {});
++      await session.disconnect();
++      assert.equal(errlog.destroyed, false);
++    }
++    assert.equal(errlog.listenerCount("error"), pendingDestroy ? 1 : 0);
++    assert.equal(errlog.listenerCount("close"), pendingDestroy ? 1 : 0);
++    console.log(
++      pendingDestroy ? "STDERR_DESTROY_PENDING" : "STDERR_ERROR_HANDLED"
++    );
++  }
++} finally {
++  await session.disconnect();
++  errlog.destroy();
++}
+diff --git a/libraries/typescript/packages/client/tests/fixtures/stderr-lifecycle-server.mjs b/libraries/typescript/packages/client/tests/fixtures/stderr-lifecycle-server.mjs
+new file mode 100644
+index 000000000..d04ecbe65
+--- /dev/null
++++ b/libraries/typescript/packages/client/tests/fixtures/stderr-lifecycle-server.mjs
+@@ -0,0 +1,47 @@
++import { appendFileSync } from "node:fs";
++import { createInterface } from "node:readline";
++
++const [spawnLog, mode] = process.argv.slice(2);
++appendFileSync(spawnLog, `${process.pid}\n`);
++setTimeout(() => process.exit(1), 10_000).unref();
++const input = createInterface({ input: process.stdin });
++input.on("close", () => process.exit(0));
++input.on("line", (line) => {
++  const request = JSON.parse(line);
++  if (request.id === undefined) return;
++  const respond = (result, callback) =>
++    process.stdout.write(
++      JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\n",
++      callback
++    );
++  if (request.method === "initialize") {
++    respond({
++      protocolVersion: request.params.protocolVersion,
++      capabilities: { tools: {} },
++      serverInfo: { name: "stderr-lifecycle-fixture", version: "1.0.0" },
++    });
++  } else if (request.method === "tools/list") {
++    respond({
++      tools: ["first", "second", "ping", "exit"].map((name) => ({
++        name,
++        inputSchema: { type: "object" },
++      })),
++    });
++  } else if (request.method === "tools/call") {
++    const name = request.params.name;
++    const result = { content: [{ type: "text", text: String(process.pid) }] };
++    if (name === "exit") {
++      respond(result, () => process.exit(0));
++      return;
++    }
++    if (name === "ping") {
++      respond(result);
++      return;
++    }
++    process.stderr.write(name === "first" ? "FIRST" : "SECOND", () => {
++      respond(result, () => {
++        if (name === "second" && mode === "natural") process.exit(0);
++      });
++    });
++  }
++});
+diff --git a/libraries/typescript/packages/client/tests/unit/transport/stdio-errlog.test.ts b/libraries/typescript/packages/client/tests/unit/transport/stdio-errlog.test.ts
+index f1cea3261..ed2506f6d 100644
+--- a/libraries/typescript/packages/client/tests/unit/transport/stdio-errlog.test.ts
++++ b/libraries/typescript/packages/client/tests/unit/transport/stdio-errlog.test.ts
+@@ -6,12 +6,13 @@
+  * These tests spawn real child processes, no mocks.
+  */
+ 
+-import { describe, it, expect } from "vitest";
++import { describe, it, expect, vi } from "vitest";
+ import { Writable } from "node:stream";
+ import {
+   StdioConnectionManager,
+   type StdioStderrMode,
+ } from "../../../src/transport/stdio.js";
++import { logger } from "../../../src/utils/logging.js";
+ 
+ function collector(): {
+   stream: Writable;
+@@ -103,13 +104,13 @@ describe("StdioConnectionManager errlog", () => {
+       await manager.stop();
+     }
+ 
+-    // The pipe uses { end: false }, so one Writable survives across
+-    // reconnects and multiple connectors.
++    // The caller-owned Writable survives across reconnects and connectors.
+     expect(ended()).toBe(false);
+     expect(stream.writableEnded).toBe(false);
+   });
+ 
+   it("handles errlog write failures and removes its listener on close", async () => {
++    const warning = vi.spyOn(logger, "warn");
+     const stream = new Writable({
+       write(_chunk, _enc, cb) {
+         cb(new Error("ERRLOG_WRITE_FAILED"));
+@@ -128,11 +129,16 @@ describe("StdioConnectionManager errlog", () => {
+       );
+       await transport.start();
+       await waitFor(
+-        () => stream.destroyed,
+-        () => "errlog never reported its write failure"
++        () =>
++          stream.destroyed &&
++          warning.mock.calls.some(([message]) =>
++            message.includes("ERRLOG_WRITE_FAILED")
++          ),
++        () => "errlog write failure was not logged"
+       );
+     } finally {
+       await manager.stop();
++      warning.mockRestore();
+     }
+ 
+     expect(stream.listenerCount("error")).toBe(initialErrorListeners);
+diff --git a/libraries/typescript/packages/client/tests/unit/transport/stdio-session-close.test.ts b/libraries/typescript/packages/client/tests/unit/transport/stdio-session-close.test.ts
+new file mode 100644
+index 000000000..19f4b3942
+--- /dev/null
++++ b/libraries/typescript/packages/client/tests/unit/transport/stdio-session-close.test.ts
+@@ -0,0 +1,323 @@
++import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { PassThrough } from "node:stream";
++import { setImmediate } from "node:timers/promises";
++import { fileURLToPath } from "node:url";
++import { describe, expect, it, onTestFinished, vi } from "vitest";
++import { MCPSession } from "../../../src/core/session.js";
++import { StdioConnector } from "../../../src/transport/stdio.js";
++import { deferred } from "../../helpers/deferred.js";
++
++class ObservableStdioConnector extends StdioConnector {
++  transportStarts = 0;
++
++  protected override async establishTransport(): Promise<void> {
++    this.transportStarts++;
++    await super.establishTransport();
++  }
++
++  get sdkClient() {
++    if (!this.client) throw new Error("No SDK client");
++    return this.client;
++  }
++
++  get manager() {
++    if (!this.connectionManager) throw new Error("No connection manager");
++    return this.connectionManager;
++  }
++}
++
++function isAlive(pid: number): boolean {
++  try {
++    process.kill(pid, 0);
++    return true;
++  } catch (error) {
++    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
++    throw error;
++  }
++}
++
++function fixture(mode?: string, autoConnect = true) {
++  const directory = mkdtempSync(join(tmpdir(), "mcp-session-close-"));
++  const spawnLog = join(directory, "children.txt");
++  writeFileSync(spawnLog, "");
++  const pids = () =>
++    readFileSync(spawnLog, "utf8").split("\n").filter(Boolean).map(Number);
++  const errlog = new PassThrough();
++  const connector = new ObservableStdioConnector({
++    command: process.execPath,
++    args: [
++      fileURLToPath(
++        new URL(
++          "../../fixtures/session-close-stdio-server.mjs",
++          import.meta.url
++        )
++      ),
++      spawnLog,
++      ...(mode ? [mode] : []),
++    ],
++    errlog,
++  });
++  const session = new MCPSession(connector, autoConnect);
++  onTestFinished(async () => {
++    try {
++      for (const pid of pids()) {
++        if (isAlive(pid)) process.kill(pid, "SIGKILL");
++      }
++      await session.disconnect();
++      await vi.waitFor(() => expect(pids().filter(isAlive)).toEqual([]));
++    } finally {
++      errlog.destroy();
++      rmSync(directory, { recursive: true, force: true });
++    }
++  });
++  return { session, connector, pids, errlog };
++}
++
++function observeClose(connector: ObservableStdioConnector) {
++  const client = connector.sdkClient;
++  const previous = client.onclose;
++  const closed = deferred();
++  client.onclose = () => {
++    previous?.();
++    closed.resolve();
++  };
++  return closed.promise;
++}
++
++async function expectPing(session: MCPSession, pid: number) {
++  expect(await session.callTool("ping", {})).toMatchObject({
++    content: [{ type: "text", text: String(pid) }],
++  });
++}
++
++describe("stdio session after server exit", () => {
++  it("reuses an established client across repeated initialization", async () => {
++    const { session, connector, pids } = fixture();
++    await session.initialize();
++    const client = connector.sdkClient;
++    await Promise.all([session.initialize(), session.initialize()]);
++    expect(connector.transportStarts).toBe(1);
++    expect(connector.sdkClient).toBe(client);
++    await expectPing(session, pids()[0]);
++  });
++
++  it("keeps reconnection explicit when autoConnect is disabled", async () => {
++    const { session, connector, pids } = fixture(undefined, false);
++    await expect(session.initialize()).rejects.toThrow("not connected");
++    expect(connector.transportStarts).toBe(0);
++    await session.connect();
++    await session.initialize();
++    await expectPing(session, pids()[0]);
++    await session.disconnect();
++    await expect(session.initialize()).rejects.toThrow("not connected");
++    expect(connector.transportStarts).toBe(1);
++    await session.connect();
++    await session.initialize();
++    expect(connector.transportStarts).toBe(2);
++    await expectPing(session, pids()[1]);
++  });
++
++  it("clears idle close state and reconnects with one fresh client and transport", async () => {
++    const { session, connector, pids, errlog } = fixture();
++    await session.initialize();
++    const oldClient = connector.sdkClient;
++    const oldTransport = oldClient.transport;
++    const connectedListeners = errlog.listenerCount("error");
++    await expectPing(session, pids()[0]);
++    expect(session.tools.map((tool) => tool.name)).toEqual(["ping", "exit"]);
++
++    const closed = observeClose(connector);
++    process.kill(pids()[0], "SIGTERM");
++    await closed;
++    await vi.waitFor(() => {
++      expect(session.isConnected).toBe(false);
++      expect(errlog.listenerCount("error")).toBe(0);
++      expect(pids().filter(isAlive)).toEqual([]);
++    });
++    expect(() => session.tools).toThrow("not initialized");
++
++    await Promise.all([
++      session.connect(),
++      session.connect(),
++      session.connect(),
++    ]);
++    expect(pids()).toHaveLength(2);
++    expect(connector.sdkClient).not.toBe(oldClient);
++    expect(connector.sdkClient.transport).not.toBe(oldTransport);
++    await session.initialize();
++    expect(session.isConnected).toBe(true);
++    await expectPing(session, pids()[1]);
++    expect(errlog.listenerCount("error")).toBe(connectedListeners);
++  });
++
++  it("rejects an in-flight call on exit and allows initialize to reconnect", async () => {
++    const { session, connector, pids } = fixture();
++    await session.initialize();
++    const oldClient = connector.sdkClient;
++    const closed = observeClose(connector);
++    await expect(session.callTool("exit", {})).rejects.toThrow(
++      "Connection closed"
++    );
++    await closed;
++    await vi.waitFor(() => expect(session.isConnected).toBe(false));
++    expect(pids()).toHaveLength(1);
++
++    await session.initialize();
++    expect(pids()).toHaveLength(2);
++    expect(connector.sdkClient).not.toBe(oldClient);
++    await expectPing(session, pids()[1]);
++  });
++
++  it("waits for client close before initializing a fresh session", async () => {
++    const { session, connector, pids } = fixture();
++    await session.initialize();
++    const oldClient = connector.sdkClient;
++    const close = oldClient.close.bind(oldClient);
++    const cleanup = deferred();
++    const cleanupStarted = deferred();
++    vi.spyOn(oldClient, "close").mockImplementation(async () => {
++      cleanupStarted.resolve();
++      await cleanup.promise;
++      await close();
++    });
++    onTestFinished(() => cleanup.resolve());
++    const listTools = vi.spyOn(oldClient, "listTools");
++    const closed = observeClose(connector);
++    process.kill(pids()[0], "SIGTERM");
++    await closed;
++    await cleanupStarted.promise;
++    expect(connector.sdkClient).toBe(oldClient);
++
++    const initializations = [session.initialize(), session.initialize()];
++    const settled = vi.fn();
++    for (const initialization of initializations) {
++      void initialization.then(settled, settled);
++    }
++    try {
++      await setImmediate();
++      expect(listTools).not.toHaveBeenCalled();
++      expect(settled).not.toHaveBeenCalled();
++      expect(connector.transportStarts).toBe(1);
++
++      cleanup.resolve();
++      await Promise.all(initializations);
++      expect(connector.transportStarts).toBe(2);
++      expect(connector.sdkClient).not.toBe(oldClient);
++      await expectPing(session, pids()[1]);
++      await vi.waitFor(() => expect(isAlive(pids()[0])).toBe(false));
++    } finally {
++      cleanup.resolve();
++      await Promise.allSettled(initializations);
++    }
++  });
++
++  it("waits for close cleanup before satisfying concurrent reconnects", async () => {
++    const { session, connector, pids, errlog } = fixture();
++    await session.initialize();
++    const connectedListeners = errlog.listenerCount("error");
++    const manager = connector.manager;
++    const stop = manager.stop.bind(manager);
++    const cleanup = deferred();
++    const cleanupStarted = deferred();
++    const stopSpy = vi.spyOn(manager, "stop").mockImplementation(async () => {
++      cleanupStarted.resolve();
++      await cleanup.promise;
++      await stop();
++    });
++    onTestFinished(() => cleanup.resolve());
++    const closed = observeClose(connector);
++    process.kill(pids()[0], "SIGTERM");
++    await closed;
++
++    try {
++      await vi.waitFor(() => expect(stopSpy).toHaveBeenCalledOnce());
++      await cleanupStarted.promise;
++      expect(session.isConnected).toBe(false);
++      const reconnects = [
++        session.connect(),
++        session.connect(),
++        session.connect(),
++      ];
++      const settled = vi.fn();
++      for (const reconnect of reconnects) void reconnect.then(settled, settled);
++      await setImmediate();
++      expect(settled).not.toHaveBeenCalled();
++      expect(connector.transportStarts).toBe(1);
++      expect(pids()).toHaveLength(1);
++      cleanup.resolve();
++      await Promise.all(reconnects);
++      expect(connector.transportStarts).toBe(2);
++      expect(pids()).toHaveLength(2);
++      expect(errlog.listenerCount("error")).toBe(connectedListeners);
++      await expectPing(session, pids()[1]);
++    } finally {
++      cleanup.resolve();
++    }
++  });
++
++  it("preserves an explicit disconnect followed immediately by reconnect", async () => {
++    const { session, connector, pids, errlog } = fixture();
++    await session.initialize();
++    const oldClient = connector.sdkClient;
++    const connectedListeners = errlog.listenerCount("error");
++    const disconnect = session.disconnect();
++    await Promise.all([disconnect, session.connect(), session.connect()]);
++
++    expect(pids()).toHaveLength(2);
++    await vi.waitFor(() => expect(isAlive(pids()[0])).toBe(false));
++    expect(connector.sdkClient).not.toBe(oldClient);
++    expect(session.isConnected).toBe(true);
++    expect(errlog.listenerCount("error")).toBe(connectedListeners);
++    await expectPing(session, pids()[1]);
++    await Promise.all([session.disconnect(), session.disconnect()]);
++    expect(session.isConnected).toBe(false);
++    expect(errlog.listenerCount("error")).toBe(0);
++    await vi.waitFor(() => expect(pids().filter(isAlive)).toEqual([]));
++  });
++
++  it("ignores a delayed close callback from an earlier client", async () => {
++    const { session, connector, pids } = fixture();
++    await session.initialize();
++    const oldClose = connector.sdkClient.onclose;
++    expect(oldClose).toBeTypeOf("function");
++    await session.disconnect();
++    await session.initialize();
++    const newClient = connector.sdkClient;
++    const newTransport = newClient.transport;
++
++    oldClose?.();
++    oldClose?.();
++    expect(session.isConnected).toBe(true);
++    expect(connector.sdkClient).toBe(newClient);
++    expect(connector.sdkClient.transport).toBe(newTransport);
++    await expectPing(session, pids()[1]);
++    await session.connect();
++    expect(pids()).toHaveLength(2);
++  });
++
++  it.each([
++    ["fail-initialize-once", "Initialization failed"],
++    ["exit-initialize-once", "Connection closed"],
++  ])(
++    "cleans up %s and permits a fresh initialization",
++    async (mode, message) => {
++      const { session, pids, errlog } = fixture(mode);
++      await Promise.all(
++        [session.connect(), session.connect()].map((attempt) =>
++          expect(attempt).rejects.toThrow(message)
++        )
++      );
++      expect(session.isConnected).toBe(false);
++      expect(pids()).toHaveLength(1);
++      expect(errlog.listenerCount("error")).toBe(0);
++      await vi.waitFor(() => expect(pids().filter(isAlive)).toEqual([]));
++
++      await session.initialize();
++      expect(pids()).toHaveLength(2);
++      expect(session.isConnected).toBe(true);
++      await expectPing(session, pids()[1]);
++    }
++  );
++});
+diff --git a/libraries/typescript/packages/client/tests/unit/transport/stdio-stderr-lifecycle.test.ts b/libraries/typescript/packages/client/tests/unit/transport/stdio-stderr-lifecycle.test.ts
+new file mode 100644
+index 000000000..c1cef6b46
+--- /dev/null
++++ b/libraries/typescript/packages/client/tests/unit/transport/stdio-stderr-lifecycle.test.ts
+@@ -0,0 +1,291 @@
++import { execFile } from "node:child_process";
++import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { Writable } from "node:stream";
++import { setImmediate as nextTurn } from "node:timers/promises";
++import { fileURLToPath } from "node:url";
++import { promisify } from "node:util";
++import {
++  describe,
++  expect,
++  it,
++  onTestFinished,
++  vi,
++  type MockInstance,
++} from "vitest";
++import { MCPSession } from "../../../src/core/session.js";
++import { StdioConnector } from "../../../src/transport/stdio.js";
++import { deferred } from "../../helpers/deferred.js";
++
++const server = fileURLToPath(
++  new URL("../../fixtures/stderr-lifecycle-server.mjs", import.meta.url)
++);
++
++function processJournal() {
++  const directory = mkdtempSync(join(tmpdir(), "mcp-stderr-lifecycle-"));
++  const spawnLog = join(directory, "children.txt");
++  writeFileSync(spawnLog, "");
++  const pids = () =>
++    readFileSync(spawnLog, "utf8").split("\n").filter(Boolean).map(Number);
++  onTestFinished(() => {
++    for (const pid of pids()) {
++      try {
++        process.kill(pid, "SIGKILL");
++      } catch (error) {
++        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
++      }
++    }
++    rmSync(directory, { recursive: true, force: true });
++  });
++  return { spawnLog, pids };
++}
++
++class ObservableStdioConnector extends StdioConnector {
++  observeClose(): Promise<void> {
++    const client = this.client!;
++    const previous = client.onclose;
++    const closed = deferred();
++    client.onclose = () => {
++      previous?.();
++      closed.resolve();
++    };
++    return closed.promise;
++  }
++}
++
++describe("stdio stderr cleanup with a backpressured destination", () => {
++  it.each(["natural", "explicit"])(
++    "drains the tail after %s exit without delaying disconnect or ending errlog",
++    async (mode) => {
++      const { spawnLog, pids } = processJournal();
++      const chunks: string[] = [];
++      const firstWrite = deferred();
++      let release: (() => void) | undefined;
++      const errlog = new Writable({
++        highWaterMark: 1,
++        write(chunk, _encoding, callback) {
++          chunks.push(chunk.toString());
++          if (chunks.length === 1) {
++            release = callback;
++            firstWrite.resolve();
++          } else callback();
++        },
++      });
++      const connector = new ObservableStdioConnector({
++        command: process.execPath,
++        args: [server, spawnLog, mode],
++        errlog,
++      });
++      const session = new MCPSession(connector);
++      onTestFinished(async () => {
++        release?.();
++        release = undefined;
++        await session.disconnect();
++        errlog.destroy();
++      });
++      await session.initialize();
++      const closed = connector.observeClose();
++      await session.callTool("first", {});
++      await firstWrite.promise;
++      await session.callTool("second", {});
++      if (mode === "natural") await closed;
++      await session.disconnect();
++      expect(session.isConnected).toBe(false);
++      expect(chunks.join("")).toBe("FIRST");
++
++      // Reconnect is independent of the old destination write callback.
++      await session.initialize();
++      expect(pids()).toHaveLength(2);
++      expect(await session.callTool("ping", {})).toMatchObject({
++        content: [{ type: "text", text: String(pids()[1]) }],
++      });
++      release!();
++      release = undefined;
++      await vi.waitFor(() => expect(chunks.join("")).toBe("FIRSTSECOND"));
++      expect(errlog.destroyed).toBe(false);
++      expect(errlog.writableEnded).toBe(false);
++      await session.disconnect();
++      await vi.waitFor(() => expect(errlog.listenerCount("error")).toBe(0));
++    },
++    5000
++  );
++
++  it("reconnects while an errlog write never invokes its callback", async () => {
++    const { spawnLog, pids } = processJournal();
++    const firstWrite = deferred();
++    const errlog = new Writable({
++      highWaterMark: 1,
++      write() {
++        firstWrite.resolve();
++      },
++    });
++    const connector = new ObservableStdioConnector({
++      command: process.execPath,
++      args: [server, spawnLog, "natural"],
++      errlog,
++    });
++    const session = new MCPSession(connector);
++    onTestFinished(async () => {
++      await session.disconnect();
++      errlog.destroy();
++    });
++    await session.initialize();
++    const closed = connector.observeClose();
++    await session.callTool("first", {});
++    await firstWrite.promise;
++    await session.callTool("second", {});
++    await closed;
++    await session.disconnect();
++    await Promise.all([session.connect(), session.connect()]);
++    expect(pids()).toHaveLength(2);
++    expect(await session.callTool("ping", {})).toMatchObject({
++      content: [{ type: "text", text: String(pids()[1]) }],
++    });
++    await session.disconnect();
++    expect(session.isConnected).toBe(false);
++    expect(errlog.destroyed).toBe(false);
++    expect(errlog.writableEnded).toBe(false);
++    // The test owns this destination; closing it releases the outstanding
++    // forwarding guard even though its write callback never ran.
++    errlog.destroy();
++    await vi.waitFor(() => expect(errlog.listenerCount("error")).toBe(0));
++  }, 5000);
++
++  it.each([
++    ["natural", false],
++    ["natural", true],
++    ["explicit", false],
++    ["explicit", true],
++  ] as const)(
++    "cleans silent errlog destruction after %s exit (delayed: %s)",
++    async (mode, delayed) => {
++      const { spawnLog } = processJournal();
++      const firstWrite = deferred();
++      let releaseWrite: (() => void) | undefined;
++      let releaseDestroy: (() => void) | undefined;
++      let timerSpy: MockInstance<typeof setTimeout> | undefined;
++      const errlog = new Writable({
++        emitClose: false,
++        write(_chunk, _encoding, callback) {
++          releaseWrite = callback;
++          firstWrite.resolve();
++        },
++        destroy(_error, callback) {
++          if (delayed) releaseDestroy = () => callback(null);
++          else callback(null);
++        },
++      });
++      const connector = new ObservableStdioConnector({
++        command: process.execPath,
++        args: [server, spawnLog, mode],
++        errlog,
++      });
++      const session = new MCPSession(connector);
++      onTestFinished(async () => {
++        timerSpy?.mockRestore();
++        vi.useRealTimers();
++        releaseWrite?.();
++        releaseWrite = undefined;
++        await session.disconnect();
++        errlog.destroy();
++        releaseDestroy?.();
++        releaseDestroy = undefined;
++      });
++      await session.initialize();
++      const closed = connector.observeClose();
++      await session.callTool("first", {});
++      await firstWrite.promise;
++      if (mode === "natural") {
++        await session.callTool("exit", {});
++        await closed;
++      }
++      await session.disconnect();
++      expect(errlog.listenerCount("error")).toBe(1);
++      expect(errlog.listenerCount("close")).toBe(1);
++      if (delayed) {
++        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
++        timerSpy = vi.spyOn(globalThis, "setTimeout");
++      }
++      errlog.destroy();
++      releaseWrite!();
++      releaseWrite = undefined;
++      if (delayed) {
++        await nextTurn();
++        expect(errlog.closed).toBe(false);
++        expect(errlog.listenerCount("error")).toBe(1);
++        for (const delay of [10, 20, 40, 80, 160, 320, 640, 1000, 1000]) {
++          expect(timerSpy).toHaveBeenLastCalledWith(
++            expect.any(Function),
++            delay
++          );
++          await vi.advanceTimersByTimeAsync(delay);
++          expect(errlog.listenerCount("error")).toBe(1);
++          expect(vi.getTimerCount()).toBe(1);
++        }
++        releaseDestroy!();
++        releaseDestroy = undefined;
++        await vi.advanceTimersByTimeAsync(1000);
++        expect(vi.getTimerCount()).toBe(0);
++      }
++      await vi.waitFor(() => {
++        expect(errlog.closed).toBe(true);
++        expect(errlog.listenerCount("error")).toBe(0);
++        expect(errlog.listenerCount("close")).toBe(0);
++      });
++    }
++  );
++
++  it.each([
++    ["natural", "default"],
++    ["natural", "delayed"],
++    ["explicit", "default"],
++    ["natural", "disabled"],
++    ["natural", "destroy-before-callback-error"],
++    ["natural", "destroy-before-callback-success"],
++    ["natural", "tail-error"],
++    ["explicit", "tail-error"],
++    ["natural", "open-failure"],
++    ["natural", "silent-destroy-error"],
++    ["explicit", "silent-destroy-error"],
++    ["natural", "silent-destroy-pending"],
++    ["explicit", "silent-destroy-pending"],
++  ])(
++    "handles errlog completion with %s exit and %s ordering",
++    async (mode, destroyMode) => {
++      const { spawnLog } = processJournal();
++      const host = fileURLToPath(
++        new URL("../../fixtures/stderr-error-host.mjs", import.meta.url)
++      );
++      // Like browser-entry tests, exercise the package build as consumers load
++      // it. Isolating the host makes an unhandled stream error a real crash.
++      const { stdout, stderr } = await promisify(execFile)(
++        process.execPath,
++        [
++          host,
++          new URL("../../../dist/index.js", import.meta.url).href,
++          server,
++          spawnLog,
++          mode,
++          destroyMode,
++        ],
++        {
++          timeout: 5000,
++          env: { ...process.env, MCP_USE_ANONYMIZED_TELEMETRY: "false" },
++        }
++      );
++      if (destroyMode === "silent-destroy-pending") {
++        expect(stdout).toContain("STDERR_DESTROY_PENDING");
++      } else if (destroyMode === "silent-destroy-error") {
++        expect(stdout).toContain("STDERR_DESTROY_ERROR_HANDLED");
++      } else {
++        expect(stdout).toContain("STDERR_ERROR_HANDLED");
++        expect(stdout + stderr).toContain(
++          destroyMode === "open-failure"
++            ? "Error writing child stderr to errlog"
++            : "DELAYED_ERRLOG_WRITE"
++        );
++      }
++    }
++  );
++});

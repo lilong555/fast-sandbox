@@ -1,0 +1,80 @@
+{
+  "main": "45e4e666b5caa7a0f7bf98b3088bd7b9cbe81d24",
+  "tree": "5490bb7aeef7135ed4a5ca72675a63a8dd6165c4",
+  "pulls": {
+    "3016": {
+      "head": "83d95d5cbccc64292fff8750973d00b3b218d59e",
+      "base": "338b9a71e2439c575b1efe33ed6ab4a0e5066bd1",
+      "url": "https://github.com/mcp-use/mcp-use/pull/3016",
+      "tree": "d15ba7e7f3a8e39e8f4a5972e8443a85c01ccd07",
+      "sha256": "0bb838ba0b9f305fa7267df29e78c3d50e1fa002a8d581561f7ba327d8a20762",
+      "files": [
+        "libraries/typescript/.changeset/code-mode-tool-error-flag.md",
+        "libraries/typescript/packages/client/src/code-mode/connector.ts",
+        "libraries/typescript/packages/client/tests/unit/client/code-mode-connector.test.ts"
+      ]
+    },
+    "3023": {
+      "head": "95c9db616e488eb25d0b8f0655c1e0f1fd2e9b3a",
+      "base": "76cf4c237f0421757df910104c72bc132238d5dc",
+      "url": "https://github.com/mcp-use/mcp-use/pull/3023",
+      "tree": "0376422d9e27b1bc2b535681851e454f2e500eab",
+      "sha256": "810f39eb0f7559e0897acdb0a604a53b0167d8f6db271e0f20c3d459d619f185",
+      "files": [
+        "libraries/typescript/.changeset/tidy-stdio-reconnect.md",
+        "libraries/typescript/packages/client/src/core/session.ts",
+        "libraries/typescript/packages/client/src/transport/stdio.ts",
+        "libraries/typescript/packages/client/tests/fixtures/session-close-stdio-server.mjs",
+        "libraries/typescript/packages/client/tests/fixtures/stderr-error-host.mjs",
+        "libraries/typescript/packages/client/tests/fixtures/stderr-lifecycle-server.mjs",
+        "libraries/typescript/packages/client/tests/unit/transport/stdio-errlog.test.ts",
+        "libraries/typescript/packages/client/tests/unit/transport/stdio-session-close.test.ts",
+        "libraries/typescript/packages/client/tests/unit/transport/stdio-stderr-lifecycle.test.ts"
+      ]
+    },
+    "3043": {
+      "head": "0e9464603c9488d1091356ad3c136c8f582ecdbe",
+      "base": "ac0b6a5390c98adc1dd0804c796bfc21b37f800c",
+      "url": "https://github.com/mcp-use/mcp-use/pull/3043",
+      "tree": "32b36a099cb32c8000b547303466e40aea901ac0",
+      "sha256": "b7c9713da717d4853f8b11b4619e69b8304870295f8423368f67935596b0ce78",
+      "files": [
+        "libraries/typescript/.changeset/clear-tools-discovery.md",
+        "libraries/typescript/packages/client/src/transport/base.ts",
+        "libraries/typescript/packages/client/tests/unit/transport/initial-tool-discovery.test.ts"
+      ]
+    },
+    "2804": {
+      "head": "55f568edf226678773aa9db51f346cbd75a4b8fe",
+      "base": "649ff4bfee763710aab3411653abdfe16fb8422f",
+      "url": "https://github.com/mcp-use/mcp-use/pull/2804",
+      "tree": "1db31a65883cee1748a96e9e00d284621578dfb7",
+      "sha256": "e2a87a9b430e90e567f26d3e59ce0d1b8925233b711b10da2429d244068d55ac",
+      "files": [
+        "libraries/typescript/.changeset/quiet-doors-return.md",
+        "libraries/typescript/packages/client/src/core/base.ts",
+        "libraries/typescript/packages/client/tests/unit/client/auto-oauth.test.ts",
+        "libraries/typescript/packages/client/tests/unit/client/create-session-initialization-failure.test.ts"
+      ]
+    }
+  },
+  "own": {
+    "order_count": 6,
+    "tree": "5a77dce70aa74956c7a7614c5e6953f24b1bd65f",
+    "numbers": [
+      "3016",
+      "3023",
+      "3043"
+    ]
+  },
+  "all": {
+    "order_count": 24,
+    "tree": "980e2820d5dae917c4c8566196afcec0efd64bcb",
+    "numbers": [
+      "3016",
+      "3023",
+      "3043",
+      "2804"
+    ]
+  }
+}
