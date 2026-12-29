@@ -1,0 +1,363 @@
+diff --git a/kubernetes/internal/controller/pool_controller.go b/kubernetes/internal/controller/pool_controller.go
+index 149399866..57962830b 100644
+--- a/kubernetes/internal/controller/pool_controller.go
++++ b/kubernetes/internal/controller/pool_controller.go
+@@ -886,6 +886,7 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
+ 	}
+ 
+ 	eligible := make(map[string][]string, len(toRecycle))
++	sandboxIDs := make(map[string]string, len(toRecycle))
+ 	var errs []error
+ 	for sandboxName, podNames := range toRecycle {
+ 		key := client.ObjectKey{Namespace: pool.Namespace, Name: sandboxName}
+@@ -893,6 +894,10 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
+ 		err := r.APIReader.Get(ctx, key, latestSandbox)
+ 		if errors.IsNotFound(err) {
+ 			eligible[sandboxName] = podNames
++			// The sandbox is gone, so its instance identity is unknown. Leave the
++			// identity empty so handlers continue any record already stored on the
++			// Pod instead of treating the orphan cleanup as a new sandbox.
++			sandboxIDs[sandboxName] = ""
+ 			continue
+ 		}
+ 		if err != nil {
+@@ -929,6 +934,7 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
+ 			continue
+ 		}
+ 		eligible[sandboxName] = eligiblePods
++		sandboxIDs[sandboxName] = recycleRecordID(latestSandbox)
+ 		if len(allowed) > 0 {
+ 			outcome.sandboxes = append(outcome.sandboxes, latestSandbox)
+ 		}
+@@ -942,12 +948,25 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
+ 		return outcome, gerrors.Join(append(errs, fmt.Errorf("failed to get recycle handler for pool %s: %w", pool.Name, err))...)
+ 	}
+ 
+-	results := r.runRecycleTasks(ctx, pool, pods, eligible, handler, completedPods)
++	results := r.runRecycleTasks(ctx, pool, pods, eligible, sandboxIDs, handler, completedPods)
+ 	outcome.succeeded, outcome.toDelete, err = collectRecycleResults(ctx, results)
+ 	outcome.inProgress = hasInProgressRecycle(results)
+ 	return outcome, gerrors.Join(append(errs, err)...)
+ }
+ 
++// recycleRecordID returns the identity the sandbox uses to drive pod recycling.
++// The BatchSandbox UID distinguishes a recreated sandbox that reuses the name and
++// Pod of an earlier sandbox: with only the name, a restart record that already
++// completed for the earlier sandbox would mark the recreated sandbox's release as
++// recycled without restarting the containers again. Falls back to the name when
++// the sandbox has no UID (e.g. an unsaved object) or is already gone.
++func recycleRecordID(sandbox *sandboxv1alpha1.BatchSandbox) string {
++	if sandbox.UID != "" {
++		return string(sandbox.UID)
++	}
++	return sandbox.Name
++}
++
+ // partitionRecyclePodsByOwnership splits queued recycle pods between entries
+ // owned by the live sandbox in this pool and confirmed orphans left behind by
+ // an earlier sandbox of the same name.
+@@ -1004,8 +1023,10 @@ type recycleResult struct {
+ }
+ 
+ // runRecycleTasks executes TryRecycle concurrently for each (sandbox, pod) pair and
+-// returns one result per task.
+-func (r *PoolReconciler) runRecycleTasks(ctx context.Context, pool *sandboxv1alpha1.Pool, pods []*corev1.Pod, toRecycle map[string][]string, handler recycle.Handler, completedPods sets.Set[string]) []recycleResult {
++// returns one result per task. sandboxIDs maps each sandbox name to the identity
++// recorded by handlers (the BatchSandbox UID when available, otherwise the name, or
++// empty when the sandbox object is already gone).
++func (r *PoolReconciler) runRecycleTasks(ctx context.Context, pool *sandboxv1alpha1.Pool, pods []*corev1.Pod, toRecycle map[string][]string, sandboxIDs map[string]string, handler recycle.Handler, completedPods sets.Set[string]) []recycleResult {
+ 	podByName := make(map[string]*corev1.Pod, len(pods))
+ 	for _, p := range pods {
+ 		podByName[p.Name] = p
+@@ -1056,7 +1077,7 @@ func (r *PoolReconciler) runRecycleTasks(ctx context.Context, pool *sandboxv1alp
+ 					pod = nil
+ 				}
+ 			}
+-			status, err := handler.TryRecycle(ctx, pool, pod, &recycle.Spec{ID: localTask.sandboxName})
++			status, err := handler.TryRecycle(ctx, pool, pod, &recycle.Spec{ID: sandboxIDs[localTask.sandboxName]})
+ 			results[localIdx] = recycleResult{sandboxName: localTask.sandboxName, podName: localTask.podName, status: status, err: err}
+ 		}()
+ 	}
+diff --git a/kubernetes/internal/controller/pool_restart_recycle_test.go b/kubernetes/internal/controller/pool_restart_recycle_test.go
+index 516ccc166..f17e18e0f 100644
+--- a/kubernetes/internal/controller/pool_restart_recycle_test.go
++++ b/kubernetes/internal/controller/pool_restart_recycle_test.go
+@@ -16,6 +16,7 @@ package controller
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"strings"
+@@ -288,3 +289,93 @@ func TestPoolRestartRecycleTerminalPhasePodFallsBackToDelete(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// A BatchSandbox recreated with the same name gets a new UID. When it reuses a Pod
++// whose restart record already completed for the previous instance, it must still
++// restart the containers instead of treating the Pod as already recycled.
++func TestPoolRestartRecycleRecreatedSandboxWithSameNameRestarts(t *testing.T) {
++	ctx := context.Background()
++	pool := recycleGuardTestPool(sandboxv1alpha1.RecycleTypeRestart)
++	pod := recycleGuardTestPod(t, pool, "worker")
++	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
++		Name:        "app",
++		ContainerID: "containerd://one",
++		State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
++	}}
++	var attempts atomic.Int32
++	exec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
++		if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/exec") {
++			attempts.Add(1)
++		}
++		http.Error(w, "stub", http.StatusNotImplemented)
++	}))
++	t.Cleanup(exec.Close)
++
++	// Each instance releases the same Pod and can finish only after its own restart.
++	for i, next := range []string{"containerd://two", "containerd://three"} {
++		now := metav1.Now()
++		sbx := terminatingPoolSandbox("work", pool.Name, &now)
++		sbx.UID = []types.UID{"first", "second"}[i]
++		setSandboxAllocation(sbx, sandboxAllocation{PoolRef: pool.Name, Pods: []string{pod.Name}})
++		r := newRecycleGuardTestReconciler(pool, sbx, pod)
++		r.RestConfig = &rest.Config{Host: exec.URL}
++
++		release := func() recycleOutcome {
++			t.Helper()
++			out, err := r.doRecycle(ctx, pool, []*corev1.Pod{pod}, map[string][]string{sbx.Name: {pod.Name}}, nil)
++			require.NoError(t, err)
++			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pod), pod))
++			return out
++		}
++		result := release()
++		require.True(t, result.inProgress, "new BatchSandbox UID %q needs a restart", sbx.UID)
++		require.True(t, release().inProgress)
++		require.EqualValues(t, i+1, attempts.Load(), "a pending restart must not issue a duplicate exec")
++
++		pod.Status.ContainerStatuses[0].ContainerID = next
++		require.NoError(t, r.Status().Update(ctx, pod))
++		require.Equal(t, []string{pod.Name}, release().succeeded[sbx.Name])
++		require.EqualValues(t, i+1, attempts.Load())
++	}
++}
++
++// When the BatchSandbox object is already gone, the allocator can still report the
++// Pod as an orphan allocation. The restart record it left on the Pod must be
++// continued instead of being reset to a new identity, which would restart the Pod
++// again after its restart already completed.
++func TestPoolRestartRecycleOrphanCleanupContinuesExistingRecord(t *testing.T) {
++	ctx := context.Background()
++	pool := recycleGuardTestPool(sandboxv1alpha1.RecycleTypeRestart)
++	pod := recycleGuardTestPod(t, pool, "worker")
++	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
++		Name:        "app",
++		ContainerID: "containerd://two",
++		State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
++	}}
++	pod.Annotations = map[string]string{
++		"sandbox.opensandbox.io/restart-record": `{"id":"first-uid","startTime":"2026-01-01T00:00:00Z","containers":{"app":"containerd://one"},"lastRetryTime":"2026-01-01T00:00:01Z","retryCount":1}`,
++	}
++	var attempts atomic.Int32
++	exec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
++		if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/exec") {
++			attempts.Add(1)
++		}
++		http.Error(w, "stub", http.StatusNotImplemented)
++	}))
++	t.Cleanup(exec.Close)
++
++	// No BatchSandbox object in the API: the sandbox disappeared before this reconcile.
++	r := newRecycleGuardTestReconciler(pool, pod)
++	r.RestConfig = &rest.Config{Host: exec.URL}
++	outcome, err := r.doRecycle(ctx, pool, []*corev1.Pod{pod}, map[string][]string{"work": {pod.Name}}, nil)
++	require.NoError(t, err)
++	require.Equal(t, []string{pod.Name}, outcome.succeeded["work"])
++	require.Zero(t, attempts.Load(), "orphan cleanup must continue the stored restart record without another restart")
++
++	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pod), pod))
++	var record struct {
++		ID string `json:"id"`
++	}
++	require.NoError(t, json.Unmarshal([]byte(pod.Annotations["sandbox.opensandbox.io/restart-record"]), &record))
++	require.Equal(t, "first-uid", record.ID, "the recorded sandbox identity must be preserved")
++}
+diff --git a/kubernetes/internal/controller/recycle/interface.go b/kubernetes/internal/controller/recycle/interface.go
+index cae9cca22..50c5d5019 100644
+--- a/kubernetes/internal/controller/recycle/interface.go
++++ b/kubernetes/internal/controller/recycle/interface.go
+@@ -33,6 +33,12 @@ const (
+ 
+ // Spec describes the sandbox being recycled.
+ type Spec struct {
++	// ID identifies the sandbox instance driving the recycle (the BatchSandbox
++	// UID when available, otherwise its name). Handlers use it to correlate
++	// per-sandbox recycle state stored on the Pod, so a recreated sandbox with
++	// the same name does not inherit a previous instance's completed recycle.
++	// An empty ID means the sandbox object is already gone and the instance is
++	// unknown; handlers should continue any state already stored on the Pod.
+ 	ID string
+ }
+ 
+diff --git a/kubernetes/internal/controller/recycle/restart/interface.go b/kubernetes/internal/controller/recycle/restart/interface.go
+index 8fc9eb8de..b3ba29037 100644
+--- a/kubernetes/internal/controller/recycle/restart/interface.go
++++ b/kubernetes/internal/controller/recycle/restart/interface.go
+@@ -48,7 +48,11 @@ type Status struct {
+ 
+ // Spec contains options for the restart operation.
+ type Spec struct {
+-	// ID is the sandbox identifier used to correlate restart records.
++	// ID identifies the sandbox instance used to correlate restart records, so a
++	// recreated sandbox that reuses the name and Pod of an earlier sandbox starts
++	// from a fresh record instead of inheriting its completed restart. An empty
++	// ID means the instance is unknown (the sandbox object is gone) and an
++	// existing record on the Pod should be continued unchanged.
+ 	ID string
+ }
+ 
+diff --git a/kubernetes/internal/controller/recycle/restart/restart_default.go b/kubernetes/internal/controller/recycle/restart/restart_default.go
+index 625c6c542..4df9f7856 100644
+--- a/kubernetes/internal/controller/recycle/restart/restart_default.go
++++ b/kubernetes/internal/controller/recycle/restart/restart_default.go
+@@ -197,10 +197,20 @@ func (h *defaultRestartHandler) TryRestart(ctx context.Context, pool *sandboxv1a
+ 	cfg := parseConfig(ctx, annotations)
+ 
+ 	// If no annotation exists yet, or the existing record belongs to a different sandbox,
+-	// initialize a new restart record and issue the first restart attempt.
++	// initialize a new restart record and issue the first restart attempt. An empty
++	// opts.ID means the caller no longer knows the sandbox instance (the BatchSandbox
++	// object is already gone): keep driving any existing record as-is.
+ 	info, err := h.loadInfo(pod)
+-	if err != nil || info.ID != opts.ID {
++	if err != nil || (opts.ID != "" && info.ID != opts.ID) {
++		var previous *restartInfo
++		if err == nil {
++			previous = info
++		}
+ 		info = h.initInfo(cfg, pod, opts)
++		if previous != nil && h.evalState(pod, previous) != StateSucceeded {
++			info.LastRetryTime = previous.LastRetryTime
++			info.RetryCount = previous.RetryCount
++		}
+ 		if err := h.persistInfo(ctx, pod, info); err != nil {
+ 			return nil, fmt.Errorf("failed to initialize restart record: %w", err)
+ 		}
+diff --git a/kubernetes/internal/controller/recycle/restart/restart_default_test.go b/kubernetes/internal/controller/recycle/restart/restart_default_test.go
+index 529f0df1f..ca106518e 100644
+--- a/kubernetes/internal/controller/recycle/restart/restart_default_test.go
++++ b/kubernetes/internal/controller/recycle/restart/restart_default_test.go
+@@ -25,6 +25,7 @@ import (
+ 	corev1 "k8s.io/api/core/v1"
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+ 	"k8s.io/apimachinery/pkg/runtime"
++	"sigs.k8s.io/controller-runtime/pkg/client"
+ 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+ 
+ 	"github.com/stretchr/testify/assert"
+@@ -404,6 +405,51 @@ func TestTryRestart(t *testing.T) {
+ 			wantState: StateRestarting,
+ 			wantExecd: 1,
+ 		},
++		{
++			// A pod reused by a new sandbox keeps the previous attempt's timestamp, so
++			// the new sandbox cannot bypass retryInterval with an immediate `kill 1`.
++			name: "StaleRecord_DifferentID_HonorsRetryInterval",
++			pod: podWithRecord(
++				newRunningPod("pod1", "docker://old"),
++				&restartInfo{ID: "other-sbx", StartTime: "2026-01-01T00:00:00Z",
++					Containers:    map[string]string{"c0": "docker://old"},
++					RetryCount:    1,
++					LastRetryTime: time.Now().Format(time.RFC3339)},
++			),
++			wantState: StateRestarting,
++			wantExecd: 0,
++		},
++		{
++			// A pod reused by a new sandbox inherits the retry budget: once it is
++			// exhausted the handler reports failure so the recycler deletes the pod
++			// instead of restarting the same containers forever.
++			name: "StaleRecord_DifferentID_PreservesRetryBudget",
++			pod: podWithRecord(
++				newRunningPod("pod1", "docker://old"),
++				&restartInfo{ID: "other-sbx", StartTime: "2026-01-01T00:00:00Z",
++					Containers:    map[string]string{"c0": "docker://old"},
++					RetryCount:    int(DefaultMaxRetries),
++					LastRetryTime: time.Now().Add(-2 * DefaultRetryInterval).Format(time.RFC3339)},
++			),
++			wantState: StateFailed,
++			wantExecd: 0,
++		},
++		{
++			// A previous restart that already completed (container ID changed) must not
++			// charge its retry count or timestamp to the next sandbox: otherwise healthy
++			// pods would eventually fail once the accumulated count reaches maxRetries,
++			// and a release within the old interval would be delayed.
++			name: "StaleRecord_DifferentID_CompletedRestartStartsFresh",
++			pod: podWithRecord(
++				newRunningPod("pod1", "docker://new"),
++				&restartInfo{ID: "other-sbx", StartTime: "2026-01-01T00:00:00Z",
++					Containers:    map[string]string{"c0": "docker://old"},
++					RetryCount:    int(DefaultMaxRetries),
++					LastRetryTime: time.Now().Format(time.RFC3339)},
++			),
++			wantState: StateRestarting,
++			wantExecd: 1,
++		},
+ 		{
+ 			// Retry interval has elapsed after a previous failed attempt: handler execs again.
+ 			name: "RetryIntervalElapsed_Retries",
+@@ -435,3 +481,51 @@ func TestTryRestart(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestTryRestartUnknownIDContinuesExistingRecord(t *testing.T) {
++	const recordedID = "first-uid"
++	pod := &corev1.Pod{
++		ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "default"},
++		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
++			Name: "c0", ContainerID: "docker://new",
++			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
++		}}},
++	}
++	raw, err := json.Marshal(&restartInfo{ID: recordedID, StartTime: "2026-01-01T00:00:00Z",
++		Containers: map[string]string{"c0": "docker://old"}})
++	require.NoError(t, err)
++	pod.Annotations = map[string]string{annoRestartRecordKey: string(raw)}
++
++	h, stub := newTestHandler(t, pod)
++	status, err := h.TryRestart(context.Background(), &sandboxv1alpha1.Pool{}, pod, &Spec{ID: ""})
++	require.NoError(t, err)
++	assert.Equal(t, StateSucceeded, status.State, "the completed record must be continued, not restarted")
++	assert.Empty(t, stub.called)
++	loaded, err := h.loadInfo(pod)
++	require.NoError(t, err)
++	assert.Equal(t, recordedID, loaded.ID, "the recorded identity must be preserved")
++}
++
++func TestTryRestartKnownIDReplacesUnknownRecord(t *testing.T) {
++	pod := &corev1.Pod{
++		ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "default"},
++		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
++			Name: "c0", ContainerID: "docker://new",
++			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
++		}}},
++	}
++	raw, err := json.Marshal(&restartInfo{ID: "", StartTime: "2026-01-01T00:00:00Z",
++		Containers: map[string]string{"c0": "docker://old"}})
++	require.NoError(t, err)
++	pod.Annotations = map[string]string{annoRestartRecordKey: string(raw)}
++
++	h, stub := newTestHandler(t, pod)
++	status, err := h.TryRestart(context.Background(), &sandboxv1alpha1.Pool{}, pod, &Spec{ID: "second-uid"})
++	require.NoError(t, err)
++	assert.Equal(t, StateRestarting, status.State, "a record with no identity must not satisfy a known sandbox")
++	assert.Len(t, stub.called, 1)
++	require.NoError(t, h.client.Get(context.Background(), client.ObjectKeyFromObject(pod), pod))
++	loaded, err := h.loadInfo(pod)
++	require.NoError(t, err)
++	assert.Equal(t, "second-uid", loaded.ID)
++}

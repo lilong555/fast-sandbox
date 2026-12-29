@@ -1,0 +1,11 @@
+{
+  "main": "816c77f9bdc630f0a41a07d9144ec4058d27e597",
+  "pr_4332": "025edcea6a4666ce27f5bd8a8af839507b893cb7",
+  "pr_4315": "1088a4fac5c291ac9f78dfb500f9c6c60ad81762",
+  "main_tree": "d7d87a3c159bb2e913cec01f4457ce0171031836",
+  "pr_tree": "942a2b21221ef17eb1702b743231be545fef8ed1",
+  "retry_tree": "d03d3649dc8a2bba55f3848e6cb36baa8b9824f1",
+  "both_tree": "c72aa25278bf404a2e7ffb55f3dec3e3868074ae",
+  "kubernetes": "e0580d8a2634eed89819a6ce32d48d1e62e8bcfc",
+  "combination": "Keep #4332 exact ID rule and add the retry budget block and tests from #4315."
+}
