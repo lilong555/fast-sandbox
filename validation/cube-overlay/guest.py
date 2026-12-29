@@ -160,6 +160,8 @@ def start(tag, boot):
     cmd = [
         str(VMM),
         "--log-stderr",
+        "--coredump",
+        "limit=0",
         "-v",
         "--api-socket",
         "path=" + str(SOCKET),
