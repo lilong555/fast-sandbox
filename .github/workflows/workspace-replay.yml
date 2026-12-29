@@ -1,0 +1,86 @@
+name: Shared offline OpenSandbox fixture for both AgentScope clients
+'on':
+  push:
+    branches:
+    - validation/workspace-replay-5420d68b-a
+permissions:
+  contents: read
+jobs:
+  replay:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 23
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        path: checks
+        persist-credentials: false
+        sparse-checkout: validation/workspace-replay
+    - uses: actions/checkout@v6
+      with:
+        path: gowork
+        repository: lilong555/agentscope-go
+        ref: 5420d68bef85a46a5b3900fce547b95523f5a916
+        persist-credentials: false
+    - uses: actions/checkout@v6
+      with:
+        path: pywork
+        repository: agentscope-ai/agentscope
+        ref: 6cb7888688c9f967cb3578f6517d986464b6d2c4
+        persist-credentials: false
+    - uses: actions/checkout@v6
+      with:
+        path: provider
+        repository: opensandbox-group/OpenSandbox
+        ref: a40ba038c5385603d2f5a3ad5da99eacf4638225
+        persist-credentials: false
+    - uses: actions/checkout@v6
+      with:
+        path: gobase
+        repository: agentscope-ai/agentscope-go
+        ref: 57bd6a15c41867afe9aa827113ff0f292a25f633
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.12
+        cache-dependency-path: gowork/go.sum
+    - name: Compile identical consumers on main and PR 343 with Go 1.26.12
+      run: 'set -euo pipefail
+
+        d="$PWD/checks/validation/workspace-replay"
+
+        go version
+
+        test "$(git -C gobase rev-parse HEAD)" = 57bd6a15c41867afe9aa827113ff0f292a25f633
+
+        test "$(git -C gowork rev-parse HEAD)" = 5420d68bef85a46a5b3900fce547b95523f5a916
+
+        test "$(git -C gowork write-tree)" = 7521bb0b3fc8e12394f7a45d4c0e94844cbd524d
+
+        test "$(git -C pywork rev-parse HEAD)" = 6cb7888688c9f967cb3578f6517d986464b6d2c4
+
+        test "$(git -C provider rev-parse HEAD)" = a40ba038c5385603d2f5a3ad5da99eacf4638225
+
+        test -z "$(gofmt -l "$d/consumer.go")"
+
+        go build -C gobase -o "$d/go-main" "$d/consumer.go"
+
+        go build -C gowork -o "$d/go-pr" "$d/consumer.go"
+
+        '
+    - uses: astral-sh/setup-uv@v7
+      with:
+        enable-cache: false
+    - name: Install Python AgentScope and the matching OpenSandbox SDK
+      run: 'set -euo pipefail
+
+        uv venv --python 3.12 "$RUNNER_TEMP/paired"
+
+        uv pip install --python "$RUNNER_TEMP/paired/bin/python" ./pywork ./provider/sdks/sandbox/python
+
+        '
+    - name: Replay the same normalized streams over loopback in an isolated network namespace
+      run: "set -euo pipefail\ncd checks/validation/workspace-replay\nsha256sum fixture.json\nsudo unshare --net\
+        \ -- bash -eu -c '\n  ip link set lo up\n  test \"$(ls /sys/class/net)\" = lo\n  ip -o address show dev\
+        \ lo\n  exec sudo -u \"$1\" -- env -i HOME=\"$2\" PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 \"$3\" -u\
+        \ replay.py\n' bash \"$(id -un)\" \"$HOME\" \"$RUNNER_TEMP/paired/bin/python\"\n"
