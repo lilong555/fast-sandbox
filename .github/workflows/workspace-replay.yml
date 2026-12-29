@@ -2,7 +2,7 @@ name: Shared offline OpenSandbox fixture for both AgentScope clients
 'on':
   push:
     branches:
-    - validation/workspace-replay-5420d68b-a
+    - validation/workspace-replay-5420d68b-b
 permissions:
   contents: read
 jobs:
@@ -81,6 +81,7 @@ jobs:
         '
     - name: Replay the same normalized streams over loopback in an isolated network namespace
       run: "set -euo pipefail\ncd checks/validation/workspace-replay\nsha256sum fixture.json\nsudo unshare --net\
-        \ -- bash -eu -c '\n  ip link set lo up\n  test \"$(ls /sys/class/net)\" = lo\n  ip -o address show dev\
-        \ lo\n  exec sudo -u \"$1\" -- env -i HOME=\"$2\" PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 \"$3\" -u\
-        \ replay.py\n' bash \"$(id -un)\" \"$HOME\" \"$RUNNER_TEMP/paired/bin/python\"\n"
+        \ -- bash -eu -c '\n  ip link set lo up\n  ip -o link show\n  test \"$(ip -o link show | wc -l)\" = 1\n\
+        \  test -z \"$(ip -4 route show default)\"\n  test -z \"$(ip -6 route show default)\"\n  ip -o address show\
+        \ dev lo\n  exec sudo -u \"$1\" -- env -i HOME=\"$2\" PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 \"$3\"\
+        \ -u replay.py\n' bash \"$(id -un)\" \"$HOME\" \"$RUNNER_TEMP/paired/bin/python\"\n"
