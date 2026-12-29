@@ -1,0 +1,137 @@
+name: Measure foreground shell lifetime after AgentScope cancellation against OpenSandbox
+'on':
+  push:
+    branches:
+    - validation/workspace-cancel-5420d68b-a
+permissions:
+  contents: read
+jobs:
+  direct:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        path: checks
+        persist-credentials: false
+        sparse-checkout: 'validation/workspace-contract
+
+          validation/workspace-cancel'
+    - uses: actions/checkout@v6
+      with:
+        path: gowork
+        repository: lilong555/agentscope-go
+        ref: 5420d68bef85a46a5b3900fce547b95523f5a916
+        persist-credentials: false
+    - uses: actions/checkout@v6
+      with:
+        path: pywork
+        repository: agentscope-ai/agentscope
+        ref: 6cb7888688c9f967cb3578f6517d986464b6d2c4
+        persist-credentials: false
+    - uses: actions/checkout@v6
+      with:
+        path: provider
+        repository: opensandbox-group/OpenSandbox
+        ref: a40ba038c5385603d2f5a3ad5da99eacf4638225
+        persist-credentials: false
+    - name: Check consumer and reference source revisions
+      run: 'test "$(git -C gowork rev-parse HEAD)" = 5420d68bef85a46a5b3900fce547b95523f5a916
+
+        test "$(git -C pywork rev-parse HEAD)" = 6cb7888688c9f967cb3578f6517d986464b6d2c4
+
+        test "$(git -C provider rev-parse HEAD)" = a40ba038c5385603d2f5a3ad5da99eacf4638225
+
+        git -C gowork rev-parse HEAD
+
+        git -C pywork rev-parse HEAD
+
+        git -C provider rev-parse HEAD'
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.12
+        cache-dependency-path: gowork/go.sum
+    - name: Verify the precise proposed file tree
+      run: 'set -euo pipefail
+
+        cd gowork
+
+        test "$(git rev-parse ''HEAD^{tree}'')" = 7521bb0b3fc8e12394f7a45d4c0e94844cbd524d
+
+        git write-tree
+
+        '
+    - name: Build Go client and a control that opts into disconnect cancellation
+      run: 'set -euo pipefail
+
+        d="$PWD/checks/validation/workspace-cancel"
+
+        cd gowork
+
+        go version
+
+        test -z "$(gofmt -l "$d/consumer.go")"
+
+        go vet "$d/consumer.go"
+
+        go test -race -count=1 -run ''TestOpenSandbox'' ./pkg/agentscope/workspace
+
+        go build -race -o "$d/go-client" "$d/consumer.go"
+
+        python3 - <<''PY''
+
+        import json,os,pathlib
+
+        path = pathlib.Path("pkg/agentscope/workspace/opensandbox.go").resolve()
+
+        source = path.read_text()
+
+        key = ''"background": false, "timeout":''
+
+        assert source.count(key) == 1
+
+        alternate = pathlib.Path(os.environ["RUNNER_TEMP"]) / "opt-in.go"
+
+        alternate.write_text(source.replace(key, ''"cancel_on_disconnect": true, ''+key))
+
+        pathlib.Path(os.environ["RUNNER_TEMP"],"overlay.json").write_text(json.dumps(dict(Replace={str(path):str(alternate)})))
+
+        PY
+
+        go build -race -overlay="$RUNNER_TEMP/overlay.json" -o "$d/go-flag" "$d/consumer.go"
+
+        git diff --exit-code
+
+        '
+    - uses: astral-sh/setup-uv@v7
+      with:
+        enable-cache: false
+    - name: Install the Python consumer, SDK and reference server
+      run: 'set -euo pipefail
+
+        uv venv --python 3.12 "$RUNNER_TEMP/paired"
+
+        uv pip install --python "$RUNNER_TEMP/paired/bin/python" ./pywork ./provider/sdks/sandbox/python
+
+        "$RUNNER_TEMP/paired/bin/python" -c ''from agentscope.workspace import OpenSandboxBackend; from opensandbox import
+        Sandbox; from opensandbox.config import ConnectionConfig''
+
+        cd provider/server
+
+        uv sync --frozen --python 3.12 --no-dev'
+    - name: Observe shell exit, delayed file writes and cleanup on Docker
+      run: 'set -euo pipefail
+
+        d=checks/validation/workspace-cancel
+
+        cp checks/validation/workspace-contract/{case.json,run.py} "$d/"
+
+        sed -e ''s@checks/validation/workspace-contract@checks/validation/workspace-cancel@g'' -e ''s/-u run.py/-u observe.py/''
+        checks/validation/workspace-contract/verify.sh > "$d/verify.sh"
+
+        grep ''observe.py'' "$d/verify.sh"
+
+        bash "$d/verify.sh"
+
+        '
