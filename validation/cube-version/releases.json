@@ -1,0 +1,16 @@
+{
+  "v0.9.0": {
+    "release": "v0.9.0",
+    "digest": "76b92dd3c25c74fd89e9d464ae432a2059e461cbb211f8557609e306c5dd2d34",
+    "url": "https://github.com/TencentCloud/CubeSandbox/releases/download/v0.9.0/cube-sandbox-one-click-v0.9.0-amd64.tar.gz",
+    "base": "2e20c5e33cfc72febb80987eec03efe5af328c34",
+    "collector": "08dd2fa0c19eca4d7ed45c24089fbaaca42bd8c3"
+  },
+  "v0.9.1": {
+    "release": "v0.9.1",
+    "digest": "930c24977cd4e14b18a194b81386dc4b8cb606c3546bad41132201d77733a05a",
+    "url": "https://github.com/TencentCloud/CubeSandbox/releases/download/v0.9.1/cube-sandbox-one-click-v0.9.1-amd64.tar.gz",
+    "base": "b8cf6d32cc2ee586f3a2ffad29df6879fb989932",
+    "collector": "08dd2fa0c19eca4d7ed45c24089fbaaca42bd8c3"
+  }
+}

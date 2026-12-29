@@ -1,0 +1,47 @@
+name: Cube AppSnapshot version discovery and restored guest access
+'on':
+  push:
+    branches:
+    - validation/cube-appsnapshot-3022-a
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 42
+    strategy:
+      fail-fast: false
+      matrix:
+        tag:
+        - v0.9.0
+        - v0.9.1
+    env:
+      CUBE_RELEASE: ${{ matrix.tag }}
+      TRIALS: '8'
+    defaults:
+      run:
+        working-directory: validation/cube-version
+        shell: bash
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/cube-version
+    - uses: astral-sh/setup-uv@v7
+      with:
+        enable-cache: false
+    - name: Verify and deploy the release to a single KVM worker with XFS
+      run: bash install.sh
+    - name: Build fresh injected templates, check E2B and confirm deletion
+      run: bash run.sh
+    - name: Check version collection and runtime cleanup
+      run: bash observe.sh
+      if: always()
+    - uses: actions/upload-artifact@v6
+      if: always()
+      with:
+        name: versions-${{ matrix.tag }}
+        path: ${{ runner.temp }}/record
+        retention-days: 5
+        if-no-files-found: warn
