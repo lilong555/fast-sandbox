@@ -1,0 +1,131 @@
+name: Measure WarmPool claims, backoff, healthy restarts and grace expiry in Kind
+'on':
+  push:
+    branches:
+    - validation/claim-recovery-8aa38cb-a
+permissions:
+  contents: read
+jobs:
+  kind:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/claim-recovery
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/claim-recovery "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: kubernetes-sigs/agent-sandbox
+        ref: 8aa38cbe4561a1358fa2e085eb572d3f937077af
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.27.4
+        cache-dependency-path: go.sum
+    - name: Verify the controller tree and build
+      run: 'set -euo pipefail
+
+        unset GH_TOKEN GITHUB_TOKEN
+
+        python3 -u "$RUNNER_TEMP/checks/assemble.py"
+
+        go version
+
+        go build -o /tmp/manager ./cmd/agent-sandbox-controller
+
+        git diff --exit-code
+
+        '
+    - name: Start a single-node cluster
+      run: 'curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64
+        -o /tmp/kind
+
+        echo ''517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind'' | sha256sum -c
+        -
+
+        chmod +x /tmp/kind
+
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+
+        kubectl create -f k8s/crds/
+
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+
+        docker pull --quiet busybox:1.37.0
+
+        /tmp/kind load docker-image busybox:1.37.0
+
+
+        '
+    - name: Observe initial use, follow-up commands and the default readiness grace
+      run: 'set -euo pipefail
+
+        unset GH_TOKEN GITHUB_TOKEN
+
+        python3 -u "$RUNNER_TEMP/checks/claim.py"
+
+        '
+    - name: Inspect the isolated cluster
+      if: failure()
+      run: 'kubectl get pods,sandboxes,sandboxclaims,sandboxwarmpools -n claim-recovery -o wide || true
+
+        tail -25 /tmp/claim-manager.log | grep -Eiv ''secret|password|token|auth|credential'' | cut -c1-190
+        || true
+
+        '
+    - name: Remove cluster
+      if: always()
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
+    strategy:
+      fail-fast: false
+      matrix:
+        build:
+        - main
+        - combined
+    env:
+      BUILD: ${{ matrix.build }}
+  test:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/claim-recovery
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/claim-recovery "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: kubernetes-sigs/agent-sandbox
+        ref: 8aa38cbe4561a1358fa2e085eb572d3f937077af
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.27.4
+        cache-dependency-path: go.sum
+    - name: Verify integration and run controller race tests
+      run: 'set -euo pipefail
+
+        unset GH_TOKEN GITHUB_TOKEN
+
+        python3 -u "$RUNNER_TEMP/checks/assemble.py"
+
+        go version
+
+        go test -race -count=1 -timeout=18m ./controllers ./extensions/controllers
+
+        go test -race -count=3 -run ''Test(ComputeConditions|PodCacheTransform|ReconcilePoolFinishedSandboxBackoff|ObserveFinishedBackoff|GetCandidate|AdoptSandboxFromCandidatesSkipsOnlyMemberWhosePodIsEnding)''
+        ./controllers ./extensions/controllers
+
+        '
+    env:
+      BUILD: combined
