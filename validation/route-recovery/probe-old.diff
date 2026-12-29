@@ -1,0 +1,640 @@
+diff --git a/cmd/fastlet/main.go b/cmd/fastlet/main.go
+index edb62416..2c7cf908 100644
+--- a/cmd/fastlet/main.go
++++ b/cmd/fastlet/main.go
+@@ -958,7 +958,21 @@ func loadRuntimePlan(path string) (runtimeenv.ResolvedRuntimePlan, error) {
+ 	return runtimeenv.DecodePlan(file)
+ }
+ 
++type proxyRouteReconciler interface {
++	RouteReady() bool
++	RouteUnavailableNotify() <-chan struct{}
++	ReconcileProxyRoutes(context.Context) error
++}
++
+ func watchProxyRoutes(ctx context.Context, manager *fastletsandbox.SandboxManager, proxyClient *fastletproxy.ControlClient) {
++	var selfHealWG sync.WaitGroup
++	selfHealWG.Add(1)
++	go func() {
++		defer selfHealWG.Done()
++		reconcileUnavailableProxyRoutes(ctx, manager, time.Second)
++	}()
++	defer selfHealWG.Wait()
++
+ 	for ctx.Err() == nil {
+ 		if err := manager.ReconcileProxyRoutes(ctx); err != nil {
+ 			klog.ErrorS(err, "Reconcile Fastlet Proxy routes after control reconnect")
+@@ -976,6 +990,31 @@ func watchProxyRoutes(ctx context.Context, manager *fastletsandbox.SandboxManage
+ 	}
+ }
+ 
++func reconcileUnavailableProxyRoutes(ctx context.Context, manager proxyRouteReconciler, retryInterval time.Duration) {
++	notify := manager.RouteUnavailableNotify()
++	for ctx.Err() == nil {
++		if manager.RouteReady() {
++			select {
++			case <-ctx.Done():
++				return
++			case <-notify:
++			}
++			continue
++		}
++		if err := manager.ReconcileProxyRoutes(ctx); err != nil {
++			if ctx.Err() != nil {
++				return
++			}
++			klog.ErrorS(err, "Self-heal Fastlet Proxy routes while route readiness is unavailable")
++			select {
++			case <-ctx.Done():
++				return
++			case <-time.After(retryInterval):
++			}
++		}
++	}
++}
++
+ // readSetting returns the settings file content when the settings ConfigMap
+ // is mounted (ok=true). A missing file reports ok=false so callers can fall
+ // back to the legacy environment variables used by local runs without the
+diff --git a/cmd/fastlet/route_selfheal_test.go b/cmd/fastlet/route_selfheal_test.go
+new file mode 100644
+index 00000000..fec26cf8
+--- /dev/null
++++ b/cmd/fastlet/route_selfheal_test.go
+@@ -0,0 +1,101 @@
++package main
++
++import (
++	"context"
++	"errors"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++type fakeProxyRouteReconciler struct {
++	mu           sync.Mutex
++	routeReady   bool
++	notifyCh     chan struct{}
++	reconcileErr []error
++	calls        int
++}
++
++func newFakeProxyRouteReconciler(ready bool, errs ...error) *fakeProxyRouteReconciler {
++	return &fakeProxyRouteReconciler{
++		routeReady:   ready,
++		notifyCh:     make(chan struct{}, 1),
++		reconcileErr: errs,
++	}
++}
++
++func (f *fakeProxyRouteReconciler) RouteReady() bool {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return f.routeReady
++}
++
++func (f *fakeProxyRouteReconciler) RouteUnavailableNotify() <-chan struct{} {
++	return f.notifyCh
++}
++
++func (f *fakeProxyRouteReconciler) markUnavailable() {
++	f.mu.Lock()
++	f.routeReady = false
++	f.mu.Unlock()
++	select {
++	case f.notifyCh <- struct{}{}:
++	default:
++	}
++}
++
++func (f *fakeProxyRouteReconciler) ReconcileProxyRoutes(_ context.Context) error {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	f.calls++
++	if len(f.reconcileErr) > 0 {
++		err := f.reconcileErr[0]
++		f.reconcileErr = f.reconcileErr[1:]
++		if err != nil {
++			f.routeReady = false
++			return err
++		}
++	}
++	f.routeReady = true
++	return nil
++}
++
++func (f *fakeProxyRouteReconciler) reconcileCalls() int {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return f.calls
++}
++
++func TestReconcileUnavailableProxyRoutesSelfHealsAfterTransientFailure(t *testing.T) {
++	fake := newFakeProxyRouteReconciler(true, errors.New("transient proxy error"), nil)
++	ctx, cancel := context.WithCancel(t.Context())
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		reconcileUnavailableProxyRoutes(ctx, fake, 10*time.Millisecond)
++	}()
++
++	// While healthy, self-heal must stay idle.
++	time.Sleep(30 * time.Millisecond)
++	require.Equal(t, 0, fake.reconcileCalls())
++
++	// Trip route readiness without dropping proxyClient.Watch; self-heal must
++	// retry past the transient error and restore RouteReady().
++	fake.markUnavailable()
++	require.Eventually(t, func() bool {
++		return fake.RouteReady() && fake.reconcileCalls() == 2
++	}, time.Second, 10*time.Millisecond)
++
++	// Once recovered, no further reconciles should run.
++	time.Sleep(40 * time.Millisecond)
++	require.Equal(t, 2, fake.reconcileCalls())
++
++	cancel()
++	select {
++	case <-done:
++	case <-time.After(time.Second):
++		t.Fatal("reconcileUnavailableProxyRoutes did not exit on context cancellation")
++	}
++}
+diff --git a/internal/fastlet/sandbox/manager.go b/internal/fastlet/sandbox/manager.go
+index bf72eece..11569c66 100644
+--- a/internal/fastlet/sandbox/manager.go
++++ b/internal/fastlet/sandbox/manager.go
+@@ -88,6 +88,7 @@ type SandboxManager struct {
+ 	recovering                  bool
+ 	runtimeReady                bool
+ 	routeReady                  bool
++	routeUnavailableCh          chan struct{}
+ 	nodeRuntimeUnavailable      bool
+ 	nodeRuntimeReason           string
+ 	draining                    bool
+@@ -232,11 +233,12 @@ func NewSandboxManagerWithBackend(backend runtimecontract.Backend, probe runtime
+ 		fastletPodUID: config.FastletPodUID,
+ 		clock:         config.Clock,
+ 		recovering:    config.RecoverOnStart, runtimeReady: !config.RecoverOnStart,
+-		routeReady:      config.RoutePublisher == nil || !config.RecoverOnStart,
+-		tombstones:      make(map[string]fastletapi.SandboxIdentity),
+-		diagnostics:     make(map[string][]fastletapi.SandboxDiagnosticEvent),
+-		cacheTracker:    fastletcache.NewTracker(cacheSource, config.CacheEpoch, fastletcache.DefaultMaxInventory),
+-		cacheProtection: protection, warmImages: append([]string(nil), config.WarmImages...),
++		routeReady:         config.RoutePublisher == nil || !config.RecoverOnStart,
++		routeUnavailableCh: make(chan struct{}, 1),
++		tombstones:         make(map[string]fastletapi.SandboxIdentity),
++		diagnostics:        make(map[string][]fastletapi.SandboxDiagnosticEvent),
++		cacheTracker:       fastletcache.NewTracker(cacheSource, config.CacheEpoch, fastletcache.DefaultMaxInventory),
++		cacheProtection:    protection, warmImages: append([]string(nil), config.WarmImages...),
+ 		warmImageStates:        warmImageStates,
+ 		readinessChanged:       make(chan struct{}),
+ 		routePublisher:         config.RoutePublisher,
+diff --git a/internal/fastlet/sandbox/route_lifecycle.go b/internal/fastlet/sandbox/route_lifecycle.go
+index ab5fcc2f..99e48970 100644
+--- a/internal/fastlet/sandbox/route_lifecycle.go
++++ b/internal/fastlet/sandbox/route_lifecycle.go
+@@ -10,11 +10,18 @@ import (
+ 	"k8s.io/klog/v2"
+ 
+ 	dataplane "fast-sandbox/internal/dataplane/contract"
++	"fast-sandbox/internal/observability"
+ 	actionapi "fast-sandbox/internal/protocol/action"
+ 	fastletapi "fast-sandbox/internal/protocol/fastlet"
+ 	runtimecontract "fast-sandbox/internal/runtime/contract"
+ )
+ 
++type reconciledSandbox struct {
++	metadata   *SandboxMetadata
++	identity   fastletapi.SandboxIdentity
++	hasActions bool
++}
++
+ // ReconcileProxyRoutes is invoked after Fastlet Proxy reconnects. It rebuilds
+ // the volatile RouteStore from runtime-backed manager state and is the only
+ // operation that restores route readiness after a proxy control disconnect.
+@@ -23,7 +30,12 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
+ 		return nil
+ 	}
+ 	m.routeMu.Lock()
+-	defer m.routeMu.Unlock()
++	routeLocked := true
++	defer func() {
++		if routeLocked {
++			m.routeMu.Unlock()
++		}
++	}()
+ 	m.mu.RLock()
+ 	metadata := make([]SandboxMetadata, 0, len(m.sandboxes))
+ 	owners := make([]*SandboxMetadata, 0, len(m.sandboxes))
+@@ -85,15 +97,57 @@ func (m *SandboxManager) ReconcileProxyRoutes(ctx context.Context) error {
+ 		m.MarkProxyRouteUnavailable()
+ 		return err
+ 	}
++	completed := m.completeReconciledSandboxes(publishedOwners)
++	m.routeMu.Unlock()
++	routeLocked = false
++	m.runReconciledCompletionHooks(ctx, completed)
++	return nil
++}
++
++func (m *SandboxManager) completeReconciledSandboxes(publishedOwners []*SandboxMetadata) []reconciledSandbox {
++	var completed []reconciledSandbox
+ 	m.mu.Lock()
++	defer m.mu.Unlock()
++	readinessChanged := !m.routeReady
+ 	for _, sandbox := range publishedOwners {
+-		if m.runtimeWorkAllowedLocked(sandbox) && (sandbox.Phase == sandboxStateRoutePending || sandbox.Phase == sandboxStateRouteUnavailable) {
++		uid := sandbox.Config.Identity.SandboxUID
++		if m.sandboxes[uid] != sandbox || !m.runtimeWorkAllowedLocked(sandbox) || (sandbox.Phase != sandboxStateRoutePending && sandbox.Phase != sandboxStateRouteUnavailable) {
++			continue
++		}
++		hasActions := len(sandbox.ActionBindingStatuses) > 0
++		if !hasActions {
+ 			sandbox.Phase = sandboxStateRunning
++			m.recordDiagnosticLocked(uid, "info", "fastlet", sandboxStateRunning, "runtime, private network, Infra Components, proxy route, and Sandbox Actions are ready")
++			klog.InfoS("sandbox data plane ready; route published", "sandboxID", uid)
++			readinessChanged = true
++		} else {
++			sandbox.Phase = sandboxStatePublishingRoute
+ 		}
++		completed = append(completed, reconciledSandbox{
++			metadata:   sandbox,
++			identity:   sandbox.Config.Identity,
++			hasActions: hasActions,
++		})
+ 	}
+ 	m.routeReady = true
+-	m.mu.Unlock()
+-	return nil
++	if readinessChanged {
++		m.signalReadinessChangedLocked()
++	}
++	return completed
++}
++
++func (m *SandboxManager) runReconciledCompletionHooks(ctx context.Context, completed []reconciledSandbox) {
++	for _, entry := range completed {
++		hookCtx, cancel := context.WithTimeout(
++			observability.WithIdentity(context.WithoutCancel(ctx), runtimeIdentity(entry.identity)),
++			5*time.Second,
++		)
++		m.recordActionHook(hookCtx, entry.metadata, actionapi.LifecycleHookDataPlaneReady, 2)
++		cancel()
++		if entry.hasActions {
++			m.promoteDataPlaneReadyActions(entry.metadata)
++		}
++	}
+ }
+ 
+ func (m *SandboxManager) MarkProxyRouteUnavailable() {
+@@ -102,7 +156,43 @@ func (m *SandboxManager) MarkProxyRouteUnavailable() {
+ 	}
+ 	m.mu.Lock()
+ 	m.routeReady = false
++	ch := m.routeUnavailableCh
+ 	m.mu.Unlock()
++	if ch != nil {
++		select {
++		case ch <- struct{}{}:
++		default:
++		}
++	}
++}
++
++// RouteReady reports whether the Fastlet Proxy route store is currently synced.
++func (m *SandboxManager) RouteReady() bool {
++	m.mu.RLock()
++	defer m.mu.RUnlock()
++	return m.routePublisher == nil || m.routeReady
++}
++
++// RouteUnavailableNotify returns a buffered channel signaled whenever
++// MarkProxyRouteUnavailable revokes Pod-wide route readiness.
++func (m *SandboxManager) RouteUnavailableNotify() <-chan struct{} {
++	return m.routeUnavailableCh
++}
++
++// isSandboxScopedRouteError reports whether a route publication error belongs
++// solely to the target Sandbox (runtime already absent/exited or work canceled
++// during teardown) rather than a Pod-wide proxy control-plane failure.
++func (m *SandboxManager) isSandboxScopedRouteError(err error, metadata *SandboxMetadata) bool {
++	if errors.Is(err, ErrSandboxNotFound) || errors.Is(err, runtimecontract.ErrRuntimeCapabilityUnavailable) {
++		return true
++	}
++	if errors.Is(err, context.Canceled) {
++		m.mu.RLock()
++		stopped := !m.runtimeWorkAllowedLocked(metadata)
++		m.mu.RUnlock()
++		return stopped
++	}
++	return false
+ }
+ 
+ // resolveReconcileRoute builds the route publication for one Sandbox during
+@@ -212,17 +302,23 @@ func (m *SandboxManager) publishRoute(ctx context.Context, metadata *SandboxMeta
+ 	m.mu.RUnlock()
+ 	publication, err := m.routePublication(ctx, &snapshot)
+ 	if err != nil {
+-		m.MarkProxyRouteUnavailable()
++		if !m.isSandboxScopedRouteError(err, metadata) {
++			m.MarkProxyRouteUnavailable()
++		}
+ 		return err
+ 	}
+ 	if publisher, ok := m.routePublisher.(dataplane.RecoveryRoutePublisher); ok {
+ 		if err := publisher.ResumeRoute(ctx, publication); err != nil {
+-			m.MarkProxyRouteUnavailable()
++			if !m.isSandboxScopedRouteError(err, metadata) {
++				m.MarkProxyRouteUnavailable()
++			}
+ 			return err
+ 		}
+ 	}
+ 	if err := m.routePublisher.ApplyRoute(ctx, publication); err != nil {
+-		m.MarkProxyRouteUnavailable()
++		if !m.isSandboxScopedRouteError(err, metadata) {
++			m.MarkProxyRouteUnavailable()
++		}
+ 		return err
+ 	}
+ 	return nil
+diff --git a/internal/fastlet/sandbox/route_lifecycle_test.go b/internal/fastlet/sandbox/route_lifecycle_test.go
+new file mode 100644
+index 00000000..074cfa56
+--- /dev/null
++++ b/internal/fastlet/sandbox/route_lifecycle_test.go
+@@ -0,0 +1,270 @@
++package sandbox
++
++import (
++	"context"
++	"errors"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++
++	apiv1alpha2 "fast-sandbox/api/v1alpha2"
++	dataplane "fast-sandbox/internal/dataplane/contract"
++	actionapi "fast-sandbox/internal/protocol/action"
++	fastletapi "fast-sandbox/internal/protocol/fastlet"
++	runtimecontract "fast-sandbox/internal/runtime/contract"
++)
++
++type routeErrorAccessRuntime struct {
++	*admissionRuntime
++	accessMu  sync.Mutex
++	accessErr error
++}
++
++func (r *routeErrorAccessRuntime) setAccessErr(err error) {
++	r.accessMu.Lock()
++	r.accessErr = err
++	r.accessMu.Unlock()
++}
++
++func (r *routeErrorAccessRuntime) GetAccessDescriptor(ctx context.Context, identity fastletapi.SandboxIdentity) (dataplane.AccessDescriptor, error) {
++	r.accessMu.Lock()
++	err := r.accessErr
++	r.accessMu.Unlock()
++	if err != nil {
++		return dataplane.AccessDescriptor{}, err
++	}
++	return r.admissionRuntime.GetAccessDescriptor(ctx, identity)
++}
++
++func TestPublishRouteSandboxScopedErrorsPreserveRouteReadiness(t *testing.T) {
++	cases := []struct {
++		name      string
++		accessErr error
++	}{
++		{
++			name:      "sandbox not found",
++			accessErr: ErrSandboxNotFound,
++		},
++		{
++			name:      "runtime capability unavailable after exit",
++			accessErr: runtimecontract.ErrRuntimeCapabilityUnavailable,
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			runtime := &routeErrorAccessRuntime{admissionRuntime: newAdmissionRuntime()}
++			publisher := &admissionRoutePublisher{}
++			manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
++				Capacity: 2, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
++			})
++			require.NoError(t, err)
++
++			_, err = manager.CreateSandbox(t.Context(), ensureRequest("sandbox-a", 1, 1))
++			require.NoError(t, err)
++			require.Eventually(t, func() bool {
++				manager.mu.RLock()
++				defer manager.mu.RUnlock()
++				return manager.sandboxes["sandbox-a"].Phase == sandboxStateRunning
++			}, time.Second, 10*time.Millisecond)
++			require.True(t, manager.RouteReady())
++			require.True(t, manager.Ready())
++
++			runtime.setAccessErr(tc.accessErr)
++			manager.mu.RLock()
++			meta := manager.sandboxes["sandbox-a"]
++			manager.mu.RUnlock()
++
++			err = manager.publishRoute(t.Context(), meta)
++			require.ErrorIs(t, err, tc.accessErr)
++			require.True(t, manager.RouteReady(), "sandbox-scoped access failure must not revoke Pod-wide route readiness")
++			require.True(t, manager.Ready(), "Pod /readyz must stay ready after per-sandbox exit")
++
++			select {
++			case <-manager.RouteUnavailableNotify():
++				t.Fatal("RouteUnavailableNotify must not fire for sandbox-scoped errors")
++			default:
++			}
++		})
++	}
++}
++
++func TestPublishRouteTeardownCancelPreservesRouteReadiness(t *testing.T) {
++	runtime := &routeErrorAccessRuntime{admissionRuntime: newAdmissionRuntime()}
++	publisher := &admissionRoutePublisher{}
++	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
++		Capacity: 2, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
++	})
++	require.NoError(t, err)
++
++	_, err = manager.CreateSandbox(t.Context(), ensureRequest("sandbox-a", 1, 1))
++	require.NoError(t, err)
++	require.Eventually(t, func() bool {
++		manager.mu.RLock()
++		defer manager.mu.RUnlock()
++		return manager.sandboxes["sandbox-a"].Phase == sandboxStateRunning
++	}, time.Second, 10*time.Millisecond)
++
++	manager.mu.RLock()
++	meta := manager.sandboxes["sandbox-a"]
++	manager.mu.RUnlock()
++
++	// Simulate the Sandbox being retired while ApplyRoute is canceled.
++	publisher.mu.Lock()
++	publisher.applyError = context.Canceled
++	publisher.applyEntered = make(chan struct{}, 1)
++	publisher.applyBlock = make(chan struct{})
++	publisher.mu.Unlock()
++
++	done := make(chan error, 1)
++	go func() {
++		done <- manager.publishRoute(t.Context(), meta)
++	}()
++	<-publisher.applyEntered
++
++	manager.mu.Lock()
++	meta.Phase = sandboxStateTerminating
++	manager.mu.Unlock()
++	close(publisher.applyBlock)
++
++	err = <-done
++	require.ErrorIs(t, err, context.Canceled)
++	require.True(t, manager.RouteReady(), "teardown cancellation must not revoke Pod-wide route readiness")
++	require.True(t, manager.Ready())
++}
++
++func TestPublishRouteProxyFailureRevokesAndNotifies(t *testing.T) {
++	runtime := &routeErrorAccessRuntime{admissionRuntime: newAdmissionRuntime()}
++	publisher := &admissionRoutePublisher{}
++	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
++		Capacity: 2, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
++	})
++	require.NoError(t, err)
++
++	_, err = manager.CreateSandbox(t.Context(), ensureRequest("sandbox-a", 1, 1))
++	require.NoError(t, err)
++	require.Eventually(t, func() bool {
++		manager.mu.RLock()
++		defer manager.mu.RUnlock()
++		return manager.sandboxes["sandbox-a"].Phase == sandboxStateRunning
++	}, time.Second, 10*time.Millisecond)
++
++	manager.mu.RLock()
++	meta := manager.sandboxes["sandbox-a"]
++	manager.mu.RUnlock()
++
++	proxyErr := errors.New("proxy unix socket broken pipe")
++	publisher.mu.Lock()
++	publisher.applyError = proxyErr
++	publisher.mu.Unlock()
++
++	err = manager.publishRoute(t.Context(), meta)
++	require.ErrorIs(t, err, proxyErr)
++	require.False(t, manager.RouteReady(), "proxy transport failure must still fail closed")
++	require.False(t, manager.Ready())
++
++	select {
++	case <-manager.RouteUnavailableNotify():
++	default:
++		t.Fatal("expected RouteUnavailableNotify signal when proxy route readiness is revoked")
++	}
++}
++
++func TestReconcileProxyRoutesPreservesCompletionAndDataPlaneHook(t *testing.T) {
++	caller := newOverlapActionCaller()
++	actionManager := readyOverlapActionManager(t, []apiv1alpha2.ActionHandler{{
++		Name:           "egress",
++		TargetHTTPPort: 18080,
++		Hooks:          []apiv1alpha2.LifecycleHook{apiv1alpha2.LifecycleHookDataPlaneReady},
++	}}, caller)
++
++	runtime := newAdmissionRuntime()
++	runtime.allocation = fastletapi.RuntimeAllocation{Network: testOverlapNetwork()}
++	// Keep ApplyRoute failing so the background data-plane worker cannot race
++	// and complete the sandbox; only ReconcileProxyRoutes (via ReconcileRoutes)
++	// can heal it.
++	publisher := &admissionRoutePublisher{applyError: errors.New("proxy temporarily unavailable")}
++	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
++		Capacity: 2, FastletPodUID: "pod-uid-a", ActionManager: actionManager, RoutePublisher: publisher,
++	})
++	require.NoError(t, err)
++
++	req := overlapCreateRequest("sandbox-self-heal-actions", []fastletapi.ActionBindingInput{
++		{Handler: "egress", Input: `{"default":"deny"}`},
++	})
++	done := make(chan error, 1)
++	go func() {
++		_, createErr := manager.CreateSandbox(t.Context(), req)
++		done <- createErr
++	}()
++
++	require.Eventually(t, func() bool {
++		manager.mu.RLock()
++		defer manager.mu.RUnlock()
++		meta := manager.sandboxes["sandbox-self-heal-actions"]
++		return meta != nil && meta.Phase == sandboxStateRouteUnavailable && !manager.routeReady
++	}, 2*time.Second, 10*time.Millisecond)
++
++	require.NoError(t, manager.ReconcileProxyRoutes(t.Context()))
++
++	select {
++	case hook := <-caller.hookEntered:
++		require.Equal(t, actionapi.LifecycleHookDataPlaneReady, hook)
++	case <-time.After(2 * time.Second):
++		t.Fatal("expected DataPlaneReady hook to run when self-healing proxy routes")
++	}
++
++	select {
++	case createErr := <-done:
++		require.NoError(t, createErr)
++	case <-time.After(2 * time.Second):
++		t.Fatal("CreateSandbox(READY) timed out instead of waking after ReconcileProxyRoutes")
++	}
++
++	manager.mu.RLock()
++	phase := manager.sandboxes["sandbox-self-heal-actions"].Phase
++	manager.mu.RUnlock()
++	require.Equal(t, sandboxStateRunning, phase)
++	require.True(t, manager.RouteReady())
++}
++
++func TestReconcileProxyRoutesSignalsReadinessWithoutActions(t *testing.T) {
++	runtime := newAdmissionRuntime()
++	// Keep ApplyRoute failing so only ReconcileProxyRoutes can complete readiness.
++	publisher := &admissionRoutePublisher{applyError: errors.New("proxy temporarily unavailable")}
++	manager, err := newTestSandboxManagerWithConfig(runtime, SandboxManagerConfig{
++		Capacity: 2, FastletPodUID: "pod-uid-a", RoutePublisher: publisher,
++	})
++	require.NoError(t, err)
++
++	req := overlapCreateRequest("sandbox-self-heal-ready", nil)
++	done := make(chan error, 1)
++	go func() {
++		_, createErr := manager.CreateSandbox(t.Context(), req)
++		done <- createErr
++	}()
++
++	require.Eventually(t, func() bool {
++		manager.mu.RLock()
++		defer manager.mu.RUnlock()
++		meta := manager.sandboxes["sandbox-self-heal-ready"]
++		return meta != nil && meta.Phase == sandboxStateRouteUnavailable && !manager.routeReady
++	}, 2*time.Second, 10*time.Millisecond)
++
++	require.NoError(t, manager.ReconcileProxyRoutes(t.Context()))
++
++	select {
++	case createErr := <-done:
++		require.NoError(t, createErr)
++	case <-time.After(2 * time.Second):
++		t.Fatal("CreateSandbox(READY) timed out instead of waking after ReconcileProxyRoutes")
++	}
++
++	manager.mu.RLock()
++	phase := manager.sandboxes["sandbox-self-heal-ready"].Phase
++	manager.mu.RUnlock()
++	require.Equal(t, sandboxStateRunning, phase)
++	require.True(t, manager.RouteReady())
++}

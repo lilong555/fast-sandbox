@@ -1,0 +1,88 @@
+name: KVM route reconciliation with one stopped guest, parallel deletion and recovery
+'on':
+  push:
+    branches:
+    - validation/route-probe-c938bd1b-a
+permissions:
+  contents: read
+jobs:
+  kvm:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    defaults:
+      run:
+        working-directory: validation/route-recovery
+        shell: bash
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/route-recovery
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.11
+        cache: false
+    - uses: astral-sh/setup-uv@v7
+    - name: Set up the CLI, server, gateway, Kind, KVM, XFS and RustFS
+      run: 'set -euo pipefail
+
+        test "$RUNNER_ENVIRONMENT" = github-hosted
+
+        cp probe-apply.sh compose.sh
+
+        bash probe-setup.sh'
+    - name: Restart the disposable proxy, test deletion and sibling availability, then resume the held guest
+      run: bash probe-run.sh
+    - name: Release the test environment
+      if: always()
+      run: bash clean.sh
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: stall-${{ matrix.variant }}
+        path: ${{ runner.temp }}/evidence
+        retention-days: 7
+    env:
+      VARIANT: ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+        - old
+        - new
+  race:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/route-recovery
+    - name: Stage the two PR revisions
+      run: cp -r validation/route-recovery "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/fast-sandbox
+        ref: 4342d6987cfe856ab746ebfad43fe96f17768581
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.11
+        cache: false
+    - name: Check the unmodified route, admission and runtime packages with the race detector
+      run: 'set -euo pipefail
+
+        unset GH_TOKEN GITHUB_TOKEN
+
+        export STEPS="$RUNNER_TEMP/checks" E="$RUNNER_TEMP" VARIANT=new
+
+        bash "$STEPS/probe-apply.sh"
+
+        go test -race -count=1 ./cmd/fastlet ./internal/fastlet/{sandbox,server} ./internal/runtime/{directvm,firecracker}
+
+        go test -race -shuffle=on -count=3 -run ''Test(Reconcile|PublishRoute|TerminalFailure|BackendSuspendRecovery|VMMEngineInspect)''
+        ./cmd/fastlet ./internal/fastlet/sandbox ./internal/runtime/firecracker
+
+        git diff --exit-code -- .'
