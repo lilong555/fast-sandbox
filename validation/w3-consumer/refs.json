@@ -1,0 +1,15 @@
+{
+  "base": "6b9a6611ac23063c935e4893d3f96527e400ec04",
+  "main": "58f69cf4631c990eaf8dc2b49ae925fec8fde658",
+  "fixture_tree": "6cf888cbd4116f2ae81bcc4374b69a64102d45cf",
+  "tree": "0b3c9297fa54b90619f59172add62f5d18dec39e",
+  "sha256": "5d151d77d05c2955d7625474436c80a093ce4665cfa8087cdda8fa06d1c449e1",
+  "files": {
+    "case.json": "931debbe2fe4ee0d0f6d781be70e4902adb7bfbc3a63bbce8a2556095ea4cc6a",
+    "responses.json": "bf047ca52da361e104f0f803934d9c43595279ba251c744a62bc18bfef102ebd"
+  },
+  "cancellation": "03249744e756bbd102a7194a5ad58d63391f19e5",
+  "combined": "809c9c6d8f69951165405483c451a4c703120207",
+  "identical_orders": true,
+  "go": "1.26.12"
+}

@@ -1,0 +1,305 @@
+diff --git a/pkg/agentscope/workspace/opensandbox_conformance_test.go b/pkg/agentscope/workspace/opensandbox_conformance_test.go
+new file mode 100644
+index 0000000..d68a8ea
+--- /dev/null
++++ b/pkg/agentscope/workspace/opensandbox_conformance_test.go
+@@ -0,0 +1,286 @@
++package workspace
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"slices"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++)
++
++type sandboxOperation struct {
++	Op, Script, Path string
++	Bytes            []byte `json:"bytes_base64"`
++	Mode             int
++	Expect           struct {
++		Stdout, Stderr, SHA256 string
++		Exit, Status           int
++	}
++}
++
++type sandboxReplay struct {
++	Version               int
++	CWD, Order, Responses string
++	Sequences             struct{ Direct []string }
++	Operations            map[string]*sandboxOperation
++	Cases                 []struct {
++		Exec7 string
++		Drop  string `json:"drop_terminal"`
++		Error string `json:"expect_error"`
++	}
++	Wire struct {
++		MediaType string `json:"media_type"`
++		Exec0     string
++		Exec7     map[string]string
++		Witness   []byte `json:"witness_base64"`
++	} `json:"-"`
++}
++
++func TestOpenSandboxConformance(t *testing.T) {
++	read := func(name string, dst any) {
++		t.Helper()
++		b, err := os.ReadFile("testdata/opensandbox/" + name)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := json.Unmarshal(b, dst); err != nil {
++			t.Fatal(err)
++		}
++	}
++	var replay sandboxReplay
++	read("case.json", &replay)
++	if replay.Version != 1 || replay.Order != "exact_per_stream" || replay.Responses != "responses.json" {
++		t.Fatal("unsupported OpenSandbox fixture")
++	}
++	read(replay.Responses, &replay.Wire)
++	direct := replay.Sequences.Direct
++	if !slices.Equal(direct, []string{"exec0", "exec7", "witness", "upload", "binary", "delete"}) {
++		t.Fatalf("unexpected direct sequence %v", direct)
++	}
++	for _, id := range direct {
++		if replay.Operations[id] == nil {
++			t.Fatalf("missing operation %s", id)
++		}
++	}
++	if replay.Operations["delete"].Expect.Status != http.StatusNoContent {
++		t.Fatal("expected delete status 204")
++	}
++	required := map[string]bool{"stdout_first": true, "stderr_first": true, "drop_exec0": true, "drop_exec7": true}
++	for _, tc := range replay.Cases {
++		name := tc.Exec7
++		if tc.Drop != "" {
++			name = "drop_" + tc.Drop
++			if (tc.Drop != "exec0" && tc.Drop != "exec7") || tc.Error != "missing_terminal" {
++				t.Fatalf("unexpected truncation outcome %q", tc.Error)
++			}
++		}
++		if !required[name] || (tc.Drop == "" && tc.Exec7 != "stdout_first" && tc.Exec7 != "stderr_first") {
++			t.Fatalf("duplicate or unknown case %q", name)
++		}
++		delete(required, name)
++		t.Run(name, func(t *testing.T) {
++			want := direct
++			streams := map[string]string{"exec0": replay.Wire.Exec0}
++			if tc.Drop != "exec0" {
++				streams["exec7"] = replay.Wire.Exec7[tc.Exec7]
++			}
++			for id, body := range streams {
++				frames := strings.Split(strings.TrimSuffix(body, "\n\n"), "\n\n")
++				checkSandboxFrames(t, frames, id, tc.Exec7, replay.Operations[id].Expect.Exit)
++				if id == tc.Drop {
++					// Close normally just before the terminal frame.
++					streams[id] = strings.Join(frames[:len(frames)-1], "\n\n") + "\n\n"
++					want = append(slices.Clone(direct[:slices.Index(direct, id)+1]), "delete")
++				}
++			}
++			ws := replay.workspace(t, streams, want)
++			for _, id := range direct {
++				op := replay.Operations[id]
++				switch op.Op {
++				case "exec":
++					got, err := ws.Execute(t.Context(), op.Script)
++					if tc.Drop == id {
++						if got != nil || err == nil || !strings.Contains(err.Error(), "without a terminal event") {
++							t.Errorf("%s: expected missing terminal, got %v", id, err)
++						}
++						return
++					}
++					if err != nil || got == nil || got.ExitCode != op.Expect.Exit || got.Stdout != op.Expect.Stdout || got.Stderr != op.Expect.Stderr {
++						t.Fatalf("%s: got %+v, %v, want %+v", id, got, err, op.Expect)
++					}
++				case "download":
++					b, err := ws.ReadFile(t.Context(), op.Path)
++					if err != nil || fmt.Sprintf("%x", sha256.Sum256(b)) != op.Expect.SHA256 {
++						t.Fatalf("%s: %x, %v", id, b, err)
++					}
++				case "upload":
++					if err := ws.WriteFile(t.Context(), op.Path, op.Bytes); err != nil {
++						t.Fatal(err)
++					}
++				case "delete":
++					return // Cleanup closes the workspace on every path.
++				default:
++					t.Fatalf("unknown operation %q", id)
++				}
++			}
++		})
++	}
++
++	if len(required) != 0 {
++		t.Fatalf("missing cases %v", required)
++	}
++}
++
++// Check the recording before relying on it for either complete or truncated replies.
++func checkSandboxFrames(t *testing.T, frames []string, id, order string, exit int) {
++	t.Helper()
++	var first string
++	for i, frame := range frames {
++		var event struct {
++			Type  string
++			Exit  *int `json:"exit_code"`
++			Error struct {
++				Name string `json:"ename"`
++				Exit *int   `json:"exit_code"`
++			}
++		}
++		if err := json.Unmarshal([]byte(frame), &event); err != nil {
++			t.Fatal(err)
++		}
++		if (event.Type == "execution_complete" || event.Type == "error") != (i == len(frames)-1) {
++			t.Fatalf("invalid terminal position in %s", id)
++		}
++		switch event.Type {
++		case "stdout", "stderr":
++			if first == "" {
++				first = event.Type
++			}
++		case "error":
++			if event.Error.Name != "CommandExecError" || exit == 0 || event.Error.Exit == nil || *event.Error.Exit != exit {
++				t.Fatalf("%s: unexpected terminal error %s", id, frame)
++			}
++		case "execution_complete":
++			if event.Exit == nil || *event.Exit != exit || exit != 0 {
++				t.Fatalf("%s: unexpected terminal exit %s", id, frame)
++			}
++		}
++	}
++	if id == "exec7" && first+"_first" != order {
++		t.Fatalf("%s starts with %s", order, first)
++	}
++}
++
++// Match the requests the client actually sends, independently of the driver.
++func (replay *sandboxReplay) workspace(t *testing.T, streams map[string]string, want []string) *OpenSandboxWorkspace {
++	t.Helper()
++	ops := replay.Operations
++	var mu sync.Mutex
++	var seen []string
++	var uploaded []byte
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		mu.Lock()
++		defer mu.Unlock()
++		switch r.Method + " " + r.URL.Path {
++		case "GET /v1/sandboxes/sb/endpoints/44772":
++			fmt.Fprintf(w, `{"endpoint":"http://%s/execd"}`, r.Host)
++		case "POST /execd/command":
++			var req struct {
++				Command, CWD string
++				Background   bool
++			}
++			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.CWD != replay.CWD || req.Background {
++				t.Errorf("command %+v: %v", req, err)
++			}
++			for id, stream := range streams {
++				if req.Command == ops[id].Script {
++					seen = append(seen, id)
++					w.Header().Set("Content-Type", replay.Wire.MediaType)
++					io.WriteString(w, stream)
++					return
++				}
++			}
++			t.Errorf("unexpected command %q", req.Command)
++		case "GET /execd/files/download":
++			switch r.URL.Query().Get("path") {
++			case ops["witness"].Path:
++				seen = append(seen, "witness")
++				w.Write(replay.Wire.Witness)
++			case ops["binary"].Path:
++				seen = append(seen, "binary")
++				w.Write(uploaded)
++			default:
++				t.Errorf("unexpected download %v", r.URL)
++			}
++		case "POST /execd/files/upload":
++			seen = append(seen, "upload")
++			uploaded = conformanceUpload(t, r, ops["upload"])
++		case "DELETE /v1/sandboxes/sb":
++			seen = append(seen, "delete")
++			w.WriteHeader(ops["delete"].Expect.Status)
++		default:
++			t.Errorf("unexpected request %s %s", r.Method, r.URL)
++			http.NotFound(w, r)
++		}
++	}))
++	t.Cleanup(func() {
++		srv.Close()
++		if !slices.Equal(seen, want) {
++			t.Errorf("observed %v, want %v", seen, want)
++		}
++	})
++	ws, err := NewOpenSandboxWorkspace(OpenSandboxConfig{
++		BaseURL: srv.URL, APIKey: "key", SandboxID: "sb",
++		WorkDir: replay.CWD, CommandTimeout: 15 * time.Second,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() {
++		if err := ws.Close(); err != nil {
++			t.Error(err)
++		}
++	})
++
++	return ws
++}
++
++func conformanceUpload(t *testing.T, r *http.Request, op *sandboxOperation) []byte {
++	t.Helper()
++	meta, h, err := r.FormFile("metadata")
++	if err != nil {
++		t.Error(err)
++		return nil
++	}
++	defer meta.Close()
++	if files := r.MultipartForm.File; len(files) != 2 || len(files["metadata"]) != 1 || len(files["file"]) != 1 || len(r.MultipartForm.Value) != 0 {
++		t.Error("expected two multipart files, one metadata and one content")
++		return nil
++	}
++	var fields struct {
++		Path string
++		Mode int
++	}
++	if err := json.NewDecoder(meta).Decode(&fields); err != nil || h.Header.Get("Content-Type") != "application/json" ||
++		fields.Path != op.Path || fields.Mode != op.Mode {
++		t.Errorf("upload metadata %+v: %v", fields, err)
++	}
++	file, _, err := r.FormFile("file")
++	if err != nil {
++		t.Error(err)
++		return nil
++	}
++	defer file.Close()
++	b, err := io.ReadAll(file)
++	if err != nil || !bytes.Equal(b, op.Bytes) || fmt.Sprintf("%x", sha256.Sum256(b)) != op.Expect.SHA256 {
++		t.Errorf("upload %x: %v", b, err)
++	}
++	return b
++}
+diff --git a/pkg/agentscope/workspace/testdata/opensandbox/README.md b/pkg/agentscope/workspace/testdata/opensandbox/README.md
+index cbc2c36..0fb8083 100644
+--- a/pkg/agentscope/workspace/testdata/opensandbox/README.md
++++ b/pkg/agentscope/workspace/testdata/opensandbox/README.md
+@@ -11,7 +11,7 @@ Run each entry in `cases` in a fresh session. Consume operation IDs in sequence,
+ ## Assertions
+ 
+ - **Commands.** For `exact_per_stream`, concatenate text in arrival order within each stream. Compare stdout and stderr separately as exact UTF-8, preserving whitespace. Either stream can arrive first. Replay both `exec7` variants. Require one final event with the exact exit code, including 7 from `CommandExecError`.
+-- **Files.** Decode `bytes_base64` before hashing. Require a JSON metadata file part with the specified path and mode, and a file part containing the input bytes. Compare SHA-256 hex digests of the upload and each download independently. Serve `witness_base64` for the witness and the uploaded bytes for the binary download.
++- **Files.** Decode `bytes_base64` before hashing. Require a JSON metadata file part with the specified path and mode, and a file part containing the input bytes. execd reads the digits of JSON mode `644` as octal permissions `0644`. Compare SHA-256 hex digests of the upload and each download independently. Serve `witness_base64` for the witness and the uploaded bytes for the binary download.
+ - **Truncation.** For `drop_terminal`, replay up to the selected command, omit its final event and finish the response normally. Require `missing_terminal` from that call. A timeout or inferred exit fails. Skip remaining work and proceed to deletion.
+ - **Cleanup.** Require one successful delete in every case, including truncation.
+ 
