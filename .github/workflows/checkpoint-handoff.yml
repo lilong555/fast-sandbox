@@ -2,7 +2,7 @@ name: DART preheat bytes, Kind cross-node recovery and loopback accounting
 'on':
   push:
     branches:
-    - validation/preheat-c1afc67f-a
+    - validation/preheat-816c77f9-a
 permissions:
   contents: read
 jobs:
@@ -52,7 +52,7 @@ jobs:
       with:
         persist-credentials: false
         repository: opensandbox-group/OpenSandbox
-        ref: c1afc67f8b2cd6dc2603aae23a106797ce6f2897
+        ref: 816c77f9bdc630f0a41a07d9144ec4058d27e597
         path: baseline
     - uses: actions/setup-python@v6
       with:
@@ -74,7 +74,7 @@ jobs:
 
         git diff --cached --stat
 
-        test "$(git write-tree)" = be779587ee304e7bf7d72deb0cbb8b4e2304b77b
+        test "$(git write-tree)" = d18f551f553784407fedcde93192f12a5c91618f
 
         bash -n scripts/fast-sandbox-env/integration-env.sh
 
@@ -94,7 +94,7 @@ jobs:
       with:
         persist-credentials: false
         repository: opensandbox-group/OpenSandbox
-        ref: c1afc67f8b2cd6dc2603aae23a106797ce6f2897
+        ref: 816c77f9bdc630f0a41a07d9144ec4058d27e597
         path: baseline
     - uses: actions/checkout@v6
       with:

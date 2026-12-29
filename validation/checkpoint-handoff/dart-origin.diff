@@ -1,9 +1,9 @@
 diff --git a/scripts/fast-sandbox-env/integration-env.sh b/scripts/fast-sandbox-env/integration-env.sh
-index ddc94f94d..5a111cb51 100755
+index f389a1aea..8c14b66c2 100755
 --- a/scripts/fast-sandbox-env/integration-env.sh
 +++ b/scripts/fast-sandbox-env/integration-env.sh
-@@ -3010,13 +3010,13 @@ egress_mitm_ca_pinned() {
- 	[[ -n "$fp" && "$fp" == "$MITM_CA_FINGERPRINT" ]]
+@@ -3097,13 +3097,13 @@ egress_vault_sealed_ready() {
+ 	egress_vault_keyring_matches "" ""
  }
  
 -# Assert the P2P outcome from DART block counters: the artifact set is
@@ -21,7 +21,7 @@ index ddc94f94d..5a111cb51 100755
  	manifest_ref="$(osb_api template get "$TEMPLATE_ID" -o json 2>/dev/null | jq -r '.status.manifest_ref // empty')"
  	manifest_key="${manifest_ref#s3://$RUSTFS_BUCKET/}"
  	build_dir="$(dirname "$manifest_key")"
-@@ -3026,39 +3026,35 @@ p2p_evidence() { # description
+@@ -3113,39 +3113,35 @@ p2p_evidence() { # description
  			|| die "rc stat failed for published $object (publish incomplete?): $stat_json"
  		size="$(jq -er '.size_bytes | numbers' <<<"$stat_json" 2>/dev/null)" \
  			|| die "rc stat returned no numeric size_bytes for published $object"
