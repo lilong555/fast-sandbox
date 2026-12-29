@@ -2,7 +2,7 @@ name: OpenSandbox controller rollouts with the default Helm leader lease and rea
 'on':
   push:
     branches:
-    - validation/recycle-rollout-db324cfc-a
+    - validation/recycle-rollout-db324cfc-b
 permissions:
   contents: read
 jobs:
