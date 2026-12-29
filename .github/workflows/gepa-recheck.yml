@@ -1,0 +1,122 @@
+name: Python 3.11 subprocess cleanup on the same GEPA main and merge commits
+'on':
+  push:
+    branches:
+    - validation/gepa-recheck-d4ef7726-a
+permissions:
+  contents: read
+jobs:
+  main:
+    name: Python 3.11 on main
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: gepa-ai/gepa
+        ref: 787d151907eaed16c68385b7e00fefbb2b8cf937
+        persist-credentials: false
+    - name: Verify the PR merge and tested tree
+      shell: bash
+      run: 'set -euo pipefail
+
+        git rev-parse HEAD HEAD^{tree}
+
+        test "$(git rev-parse HEAD)" = 787d151907eaed16c68385b7e00fefbb2b8cf937
+
+        test "$(git rev-parse HEAD^{tree})" = 0ea6d3b9f832ee6b564e4156d6eacdbd4f357349'
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      with:
+        python-version: '3.11'
+    - name: Install uv with caching
+      uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884
+      with:
+        enable-cache: false
+    - name: Create and activate virtual environment
+      run: 'uv venv .venv
+
+        if [ "$RUNNER_OS" = "Windows" ]; then bin_dir=Scripts; else bin_dir=bin; fi
+
+        echo "${{ github.workspace }}/.venv/$bin_dir" >> "$GITHUB_PATH"
+
+        '
+    - name: Install dependencies
+      run: 'uv sync -p .venv --locked --extra dev
+
+        uv pip list
+
+        '
+    - name: Run lint with tests
+      run: uv run -p .venv ruff check
+    - name: Run tests with pytest
+      run: 'set -euo pipefail
+
+        git rev-parse HEAD:src/gepa/utils/code_execution.py HEAD:tests/test_code_execution.py
+
+        uv run -p .venv pytest -q --tb=short -m "not llm_live and not extra" tests/'
+    - name: Repeat the unmodified subprocess cleanup test
+      shell: bash
+      if: always() && !cancelled()
+      run: "set -euo pipefail\nfor round in 1 2 3; do\n  uv run --no-sync -p .venv pytest -q --tb=short tests/test_code_execution.py::test_subprocess_timeout_kills_spawned_grandchildren\n\
+        \  echo \"GRANDCHILD_CLEANUP_OK $round\"\ndone\ngit diff --exit-code HEAD"
+    if: github.repository == 'lilong555/fast-sandbox'
+    timeout-minutes: 24
+  merge:
+    name: Python 3.11 on merge
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: gepa-ai/gepa
+        ref: 70d2f4a4fbf557bc0ace591d8e22198c2bb29666
+        persist-credentials: false
+    - name: Verify the PR merge and tested tree
+      shell: bash
+      run: 'set -euo pipefail
+
+        git rev-parse HEAD HEAD^{tree}
+
+        test "$(git rev-parse HEAD)" = 70d2f4a4fbf557bc0ace591d8e22198c2bb29666
+
+        test "$(git rev-parse HEAD^{tree})" = ad5572a9ef6fa9b7fce06632e7854bc58b4ed9e5'
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      with:
+        python-version: '3.11'
+    - name: Install uv with caching
+      uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884
+      with:
+        enable-cache: false
+    - name: Create and activate virtual environment
+      run: 'uv venv .venv
+
+        if [ "$RUNNER_OS" = "Windows" ]; then bin_dir=Scripts; else bin_dir=bin; fi
+
+        echo "${{ github.workspace }}/.venv/$bin_dir" >> "$GITHUB_PATH"
+
+        '
+    - name: Install dependencies
+      run: 'uv sync -p .venv --locked --extra dev
+
+        uv pip list
+
+        '
+    - name: Run lint with tests
+      run: uv run -p .venv ruff check
+    - name: Run tests with pytest
+      run: 'set -euo pipefail
+
+        git rev-parse HEAD:src/gepa/utils/code_execution.py HEAD:tests/test_code_execution.py
+
+        uv run -p .venv pytest -q --tb=short -m "not llm_live and not extra" tests/'
+    - name: Repeat the unmodified subprocess cleanup test
+      shell: bash
+      if: always() && !cancelled()
+      run: "set -euo pipefail\nfor round in 1 2 3; do\n  uv run --no-sync -p .venv pytest -q --tb=short tests/test_code_execution.py::test_subprocess_timeout_kills_spawned_grandchildren\n\
+        \  echo \"GRANDCHILD_CLEANUP_OK $round\"\ndone\ngit diff --exit-code HEAD"
+    if: github.repository == 'lilong555/fast-sandbox'
+    timeout-minutes: 24
