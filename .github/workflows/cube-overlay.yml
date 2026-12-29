@@ -1,8 +1,8 @@
-name: Check CubeSandbox XFS memory restore on bbd2552f (kvm)
+name: Restore incremental pauses from the read-ahead VMM on the overlay VMM
 'on':
   push:
     branches:
-    - validation/cube-kvm-bbd2552f-pressure
+    - validation/cube-xfs-handoff-a
 permissions:
   contents: read
 jobs:
@@ -19,6 +19,13 @@ jobs:
         repository: TencentCloud/CubeSandbox
         ref: 7c2d8ca176e6295a712af9646ecdceacad6169df
         path: source
+        sparse-checkout: hypervisor
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        repository: TencentCloud/CubeSandbox
+        ref: e8067ad21d4a1dd12b6d53d82000cab71b7b113f
+        path: producer
         sparse-checkout: hypervisor
     - name: Pin the merge tree, host, storage and Rust toolchain
       run: 'set -euo pipefail
@@ -39,9 +46,10 @@ jobs:
 
         test -c /dev/kvm && ls -l /dev/kvm
 
-        sudo apt-get update -qq
+        sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update -qq
 
-        sudo apt-get install -y -qq --no-install-recommends xfsprogs libseccomp-dev libcap-ng-dev libssl-dev pkg-config libelf-dev libcap-dev cpio
+        sudo apt-get install -y -qq --no-install-recommends xfsprogs libseccomp-dev libcap-ng-dev libssl-dev pkg-config libelf-dev libcap-dev
+        cpio
 
         rustup toolchain install 1.77.2 --profile minimal --no-self-update
 
@@ -50,24 +58,26 @@ jobs:
         cargo -V
 
         '
-    - name: Build the unmodified hypervisor and verify the guest kernel
+    - name: Build both unmodified VMM trees and verify the guest kernel
       run: 'set -euo pipefail
 
         d="$GITHUB_WORKSPACE/checks/validation/cube-overlay"
 
-        bash "$d/build.sh"
+        bash "$d/pair/build.sh"
 
         git -C source diff --exit-code HEAD
 
         '
-    - name: Resume a live guest through overlay and clone fallback paths
+    - name: Test OFF, ON, ON, OFF in two memory workloads on the same XFS filesystem
       run: 'set -euo pipefail
 
         d="$GITHUB_WORKSPACE/checks/validation/cube-overlay"
 
-        bash "$d/volume.sh" bash "$d/kvm.sh"
+        bash "$d/volume.sh" bash "$d/pair/kvm.sh"
 
         git -C source diff --exit-code HEAD
+
+        git -C producer diff --exit-code HEAD
 
         '
     env:
