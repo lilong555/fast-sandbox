@@ -1,0 +1,16 @@
+{
+  "current": {
+    "base": "181904cde7ac3a9565adb33e9b909470b4c773b2",
+    "head": "a2b8d99f93faecb27eae1dd06392b41013e73972",
+    "merge": "32a7f4d3f4c9ffdf158c036126ebc5701ca8c361",
+    "tree": "67e8d01ba415f45a26a4afb976aee740a64dd4d4",
+    "pr": "https://github.com/superradcompany/microsandbox/pull/2312"
+  },
+  "release": {
+    "base": "181904cde7ac3a9565adb33e9b909470b4c773b2",
+    "head": "dabf82ef1fa565d991268e4e60943de922a0b96d",
+    "merge": "04760b17e9851b1594465bd04b719b71f2a16249",
+    "tree": "852382ee349cbf266d69369329c04c28311b2387",
+    "pr": "https://github.com/superradcompany/microsandbox/pull/2460"
+  }
+}
