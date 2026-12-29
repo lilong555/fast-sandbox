@@ -3,9 +3,9 @@ set -euo pipefail
 git apply --index "$RUNNER_TEMP/checks/combined.diff"
 git diff --cached --check
 tree=$(git write-tree)
-test "$(git rev-parse "$tree":sdks/sandbox/go)" = 225ce9a01beb7d227ba314128c64bf97ab34f6e7
-test "$tree" = 06b100c504d3f8658c9b2eae78e1e60d9cf1ee07
-test "$(git rev-parse "$tree":components/execd)" = 0da7894ab7fe94a081d065daedcbfba7b3d101be
+test "$(git rev-parse "$tree":sdks/sandbox/go)" = 7c9a54c8c102f6b496cb9124293451a259483a73
+test "$tree" = b9c8a6dcf167a0bac8eb166a8ffbb1f66b99bd04
+test "$(git rev-parse "$tree":components/execd)" = 54ced87b03dacfbe9c2532cf2feab3d43242e30f
 echo "SDK_COMBINATION $tree"
 git diff --cached --stat
 go version

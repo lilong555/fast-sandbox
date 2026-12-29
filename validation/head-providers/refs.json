@@ -1,14 +1,76 @@
 {
-  "base": "a40ba038c5385603d2f5a3ad5da99eacf4638225",
-  "pulls": {
-    "3589": "e6c4e923bceb380a556ce0e0e37d0dcbb6471b22",
-    "3542": "b6d7c12210c36c0b684addd17687995167c39386",
-    "3923": "faa406e51fa426650ad4eff9f7a9a8eac8fea84e",
-    "4253": "5b937596b4794859f4845fbb868f2ddde5e90ea8"
+  "base": "9025f42db97ed96ef89a30b67907d305084a3aed",
+  "repo": "os",
+  "3542": {
+    "head": "b6d7c12210c36c0b684addd17687995167c39386",
+    "tree": "8482d2a381590edce980ccfb133257acb3aec7d1",
+    "files": [
+      "docs/architecture/control-plane/operator.md",
+      "kubernetes/internal/controller/allocator.go",
+      "kubernetes/internal/controller/allocator_test.go",
+      "kubernetes/internal/controller/apis.go",
+      "kubernetes/internal/controller/batchsandbox_controller.go",
+      "kubernetes/internal/controller/batchsandbox_controller_test.go",
+      "kubernetes/internal/controller/metrics.go",
+      "kubernetes/internal/controller/pool_controller.go",
+      "kubernetes/internal/controller/pool_controller_test.go",
+      "kubernetes/internal/controller/strategy/pool_strategy_default.go",
+      "kubernetes/internal/controller/termination_cleanup_test.go",
+      "kubernetes/internal/utils/fieldindex/register.go",
+      "kubernetes/internal/utils/pool_allocation.go",
+      "server/opensandbox_server/services/k8s/batchsandbox_provider.py",
+      "server/opensandbox_server/services/k8s/workload_mapper.py",
+      "server/tests/k8s/test_batchsandbox_provider.py"
+    ]
   },
-  "trees": {
-    "pr": "0e85d63a3585da66d35eab35f782e056ce1b80f6",
-    "combined": "06b100c504d3f8658c9b2eae78e1e60d9cf1ee07"
+  "4324": {
+    "head": "e9600d39c229f1c600c4b9bab9d96e9e19dd60cc",
+    "tree": "1d718f03c39af48c792baf8ec1782cfa3ad6415d",
+    "files": [
+      "scripts/fast-sandbox-env/integration-env.sh",
+      "scripts/fast-sandbox-env/tests/test_latency_evidence.py"
+    ]
   },
-  "execd": "0da7894ab7fe94a081d065daedcbfba7b3d101be"
+  "3589": {
+    "head": "e6c4e923bceb380a556ce0e0e37d0dcbb6471b22",
+    "tree": "ea5b379046edcb32cded0fede69fb5d3e0dc338d",
+    "files": [
+      "docs/sdks/go.md",
+      "sdks/sandbox/go/code_stream_completion_test.go",
+      "sdks/sandbox/go/sandbox_exec.go"
+    ]
+  },
+  "4332": {
+    "head": "8cc8154c9b580ffc06e71e5d87dc01595ac46b56",
+    "tree": "a9cd805bfd3783339899384856a3b7668244edd9",
+    "files": [
+      "kubernetes/internal/controller/pool_controller.go",
+      "kubernetes/internal/controller/pool_restart_recycle_test.go",
+      "kubernetes/internal/controller/recycle/interface.go",
+      "kubernetes/internal/controller/recycle/restart/interface.go",
+      "kubernetes/internal/controller/recycle/restart/restart_default.go",
+      "kubernetes/internal/controller/recycle/restart/restart_default_test.go"
+    ]
+  },
+  "execd": "54ced87b03dacfbe9c2532cf2feab3d43242e30f",
+  "fastpin": "85f7ef8c4767503f8a1be1c4de3a1dedc76fe6fd",
+  "joint": {
+    "tree": "0c96e25ed515e5873a861a93a1ee96158bef4f88",
+    "parts": [
+      "3542",
+      "4332"
+    ],
+    "both_orders": true,
+    "old_identity_pair": "06fb58336eb49152d069ab2ededde74f09cee953",
+    "identity_delta": "kubernetes/internal/controller/recycle/restart/restart_default.go | 8 +++++++-\n 1 file changed, 7 insertions(+), 1 deletion(-)"
+  },
+  "sdk_combined": {
+    "tree": "b9c8a6dcf167a0bac8eb166a8ffbb1f66b99bd04",
+    "go": "7c9a54c8c102f6b496cb9124293451a259483a73",
+    "parts": {
+      "3589": "e6c4e923bceb380a556ce0e0e37d0dcbb6471b22",
+      "3923": "faa406e51fa426650ad4eff9f7a9a8eac8fea84e",
+      "4253": "5b937596b4794859f4845fbb868f2ddde5e90ea8"
+    }
+  }
 }

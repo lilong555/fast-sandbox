@@ -1,0 +1,668 @@
+name: Validate sandbox PRs on the pinned runtime, SDK transport and restart controller
+permissions:
+  contents: read
+jobs:
+  dart:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    defaults:
+      run:
+        working-directory: validation/checkpoint-handoff
+        shell: bash
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/checkpoint-handoff
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.11
+        cache: false
+    - uses: astral-sh/setup-uv@v7
+    - name: Set up the CLI, server, gateway, Kind, KVM, XFS and RustFS
+      run: bash setup.sh
+    - name: Check per-node bytes, repeat the old and new assertions before any guest runs
+      run: bash preheat.sh
+    - name: Check two live slots, affinity, retry after release, cold restore and first gateway command
+      run: bash handoff.sh
+    - name: Release the test environment
+      if: always()
+      run: bash clean.sh
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: dart-origin-handoff
+        path: ${{ runner.temp }}/evidence
+        retention-days: 7
+  scripts:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/checkpoint-handoff
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        repository: opensandbox-group/OpenSandbox
+        ref: 9025f42db97ed96ef89a30b67907d305084a3aed
+        path: baseline
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: Verify the candidate tree and run the complete script suite
+      run: 'set -euo pipefail
+
+        python -m pip install PyYAML==6.0.3
+
+        command -v jq
+
+        command -v openssl
+
+        cd baseline
+
+        git apply --index ../validation/checkpoint-handoff/dart-origin.diff
+
+        git diff --cached --check
+
+        git diff --cached --stat
+
+        test "$(git write-tree)" = 1d718f03c39af48c792baf8ec1782cfa3ad6415d
+
+        bash -n scripts/fast-sandbox-env/integration-env.sh
+
+        python -m unittest discover -v -s scripts/fast-sandbox-env/tests -p ''test_*.py''
+
+        '
+  origin:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/checkpoint-handoff
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        repository: opensandbox-group/OpenSandbox
+        ref: 9025f42db97ed96ef89a30b67907d305084a3aed
+        path: baseline
+    - uses: actions/checkout@v6
+      with:
+        repository: data-accelerator/dart
+        ref: a85f39f13d81241b3d57f7f7fe7b7c84d58b7aa2
+        path: dart
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.11
+        cache: false
+    - name: Compare origin byte counts to a real loopback server with and without peer sharing
+      run: "set -euo pipefail\nd=validation/checkpoint-handoff\ngit -C baseline apply --check \"$PWD/$d/dart-origin.diff\"\
+        \ngit -C baseline apply \"$PWD/$d/dart-origin.diff\"\n(cd dart && go build -o \"$RUNNER_TEMP/dart\" ./cmd/dart)\n\
+        mkdir -p \"$RUNNER_TEMP/measure\"\nfor delay in 0 15;do\n  python3 \"$d/loopback.py\" --dart \"$RUNNER_TEMP/dart\"\
+        \ --repo baseline --delay-ms \"$delay\" --repeat 5 |tee \"$RUNNER_TEMP/measure/cases-$delay.jsonl\"\ndone\n"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: origin-loopback
+        path: ${{ runner.temp }}/measure
+        retention-days: 7
+  firecracker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/native-pin
+    - run: cp -r validation/native-pin "$RUNNER_TEMP/"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/fast-sandbox
+        ref: 85f7ef8c4767503f8a1be1c4de3a1dedc76fe6fd
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Verify PR 436 against the runtime pinned by OpenSandbox
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 85f7ef8c4767503f8a1be1c4de3a1dedc76fe6fd
+
+        git apply --index "$RUNNER_TEMP/native-pin/combined.diff"
+
+        git diff --cached --check
+
+        git diff --cached --stat
+
+        test "$(git diff --cached --name-only | wc -l)" = 3
+
+        test "$(git write-tree)" = 257900fde15d9de772a2895e7bb1d81356965661
+
+        git write-tree'
+    - name: Check KVM and TUN
+      run: "set -euo pipefail\nls -l /dev/kvm /dev/net/tun\nsudo python3 - <<'PY'\nimport fcntl, os\nwith open('/dev/kvm','rb+',\
+        \ buffering=0) as kvm:\n    assert fcntl.ioctl(kvm,0xae00,0) == 12\n    os.close(fcntl.ioctl(kvm,0xae01,0))\nPY\n"
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache-dependency-path: go.sum
+    - name: Fetch and verify Firecracker and guest kernel
+      working-directory: ${{ runner.temp }}
+      run: 'sudo apt-get update -qq
+
+        sudo apt-get install -y xfsprogs e2fsprogs iproute2 iptables iputils-ping
+
+        curl -fLsS --retry 3 -o fc.tgz https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz
+
+        curl -fLsS --retry 3 -o vmlinux https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260722-38359b8055fc-0/x86_64/vmlinux-6.1.176
+
+        echo ''06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558  fc.tgz'' | sha256sum -c -
+
+        echo ''4780aa12733e82b478c161c5e14119232a555e2212f634ebb41e2090522c074e  vmlinux'' | sha256sum -c -
+
+        tar xzf fc.tgz --strip-components=1 release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64
+
+        '
+    - name: Build the guest and race-enabled test
+      run: 'mkdir -p "$RUNNER_TEMP/guest"/{proc,dev,run,sbin}
+
+        CGO_ENABLED=0 go build -o "$RUNNER_TEMP/guest/init" ./internal/runtime/firecracker/testdata/native-publishing-guest
+
+        ln -s ../init "$RUNNER_TEMP/guest/sbin/init"
+
+        truncate -s 64M "$RUNNER_TEMP/guest.ext4"
+
+        mkfs.ext4 -q -F -d "$RUNNER_TEMP/guest" "$RUNNER_TEMP/guest.ext4"
+
+        go test -c -race -tags firecracker -o "$RUNNER_TEMP/fc.test" ./internal/runtime/firecracker
+
+        '
+    - name: Run the recovery scenario three times
+      working-directory: ${{ runner.temp }}
+      run: 'set -eo pipefail
+
+        sudo mkdir /fc
+
+        truncate -s 8G state.xfs
+
+        mkfs.xfs -q -m reflink=1 state.xfs
+
+        sudo mount -o loop state.xfs /fc
+
+        trap ''sudo umount /fc'' EXIT
+
+        sudo env FC_BINARY="$PWD/firecracker-v1.17.0-x86_64" FC_KERNEL="$PWD/vmlinux" FC_STATE_ROOT=/fc FC_PUBLISHING_GUEST_ROOTFS="$PWD/guest.ext4"
+        "$PWD/fc.test" -test.run ''^TestNativePublishingRecoveryE2E$'' -test.count=3 -test.v -test.timeout=5m | tee "$RUNNER_TEMP/recovery.log"
+
+        test "$(grep -c ''^--- PASS: TestNativePublishingRecoveryE2E'' "$RUNNER_TEMP/recovery.log")" = 3
+
+        test "$(grep -c ''recovered native publishing digest='' "$RUNNER_TEMP/recovery.log")" = 3
+
+        test -z "$(sudo find /fc -name ''publishing-*'' -print -quit)"
+
+        '
+    - name: Firecracker packages
+      run: go test -tags firecracker -race -count=1 -p 1 -parallel 1 ./internal/runtime/firecracker/...
+    - name: Vet the runtime and the guest fixture
+      run: go vet -tags firecracker ./internal/runtime/firecracker/... ./internal/runtime/firecracker/testdata/native-publishing-guest
+    - name: Check guest and VM volume lifecycle
+      run: go test -race -count=1 ./internal/guestcontrol ./internal/runtime/directvm
+    if: github.repository == 'lilong555/fast-sandbox'
+  source:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/pool-restart
+    - name: Stage inputs
+      shell: bash
+      run: 'cp -r validation/pool-restart "$RUNNER_TEMP/checks"
+
+        cat "$RUNNER_TEMP/checks/refs.json"'
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 9025f42db97ed96ef89a30b67907d305084a3aed
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build manager and task executor
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 9025f42db97ed96ef89a30b67907d305084a3aed
+
+        git apply --index "$RUNNER_TEMP/checks/source.diff"
+
+        git diff --cached --check
+
+        test "$(git write-tree)" = 8482d2a381590edce980ccfb133257acb3aec7d1
+
+        git write-tree
+
+        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/manager" ./cmd/controller
+
+        mkdir -p "$RUNNER_TEMP/exec"
+
+        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/exec/task-executor" ./cmd/task-executor
+
+        cp "$RUNNER_TEMP/manager" "$RUNNER_TEMP/exec/"
+
+        docker build -t local/executor:probe "$RUNNER_TEMP/exec" -f - <<''DOCKER''
+
+        FROM busybox:1.37.0
+
+        COPY manager /usr/local/bin/manager
+
+        COPY task-executor /usr/local/bin/task-executor
+
+        DOCKER
+
+        go test -C kubernetes -race -count=1 ./internal/controller/recycle/...
+
+        '
+    - name: Start a single-node cluster
+      run: 'curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+
+        echo ''517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind'' | sha256sum -c -
+
+        chmod +x /tmp/kind
+
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+
+        kubectl create -f kubernetes/config/crd/bases/
+
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+
+        /tmp/kind load docker-image local/executor:probe
+
+        kubectl create -f kubernetes/config/rbac/role.yaml
+
+        kubectl create serviceaccount pool-controller
+
+        kubectl create clusterrolebinding pool-controller --clusterrole=manager-role --serviceaccount=default:pool-controller
+
+        kubectl run pool-manager --image=local/executor:probe --restart=Never --image-pull-policy=Never --env=POD_NAMESPACE=default
+        --overrides=''{"spec":{"serviceAccountName":"pool-controller"}}'' --command -- /usr/local/bin/manager --health-probe-bind-address=:18333
+
+        kubectl wait pod/pool-manager --for=condition=Ready --timeout=80s
+
+        kubectl logs pool-manager | tail -4
+
+        '
+    - name: Check task UIDs, container IDs, task output, queue safety and empty pools
+      run: python3 -u "$RUNNER_TEMP/checks/check.py"
+      env:
+        VARIANT: source
+    - name: Diagnostics
+      if: failure()
+      run: 'kubectl get pods,batchsandboxes,pools -o wide || true
+
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -20 || true
+
+        kubectl logs pool-manager | grep -Eiv ''password|secret|token|bearer|keydata|credential'' | tail -32 | cut -c1-360
+        || true
+
+        kubectl describe pod pool-manager | tail -16 || true'
+    - if: always()
+      name: Remove disposable cluster
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
+  pair:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/pool-restart
+    - name: Stage inputs
+      shell: bash
+      run: 'cp -r validation/pool-restart "$RUNNER_TEMP/checks"
+
+        cat "$RUNNER_TEMP/checks/refs.json"'
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 9025f42db97ed96ef89a30b67907d305084a3aed
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build manager and task executor
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 9025f42db97ed96ef89a30b67907d305084a3aed
+
+        git apply --index "$RUNNER_TEMP/checks/pair.diff"
+
+        git diff --cached --check
+
+        test "$(git write-tree)" = 0c96e25ed515e5873a861a93a1ee96158bef4f88
+
+        git write-tree
+
+        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/manager" ./cmd/controller
+
+        mkdir -p "$RUNNER_TEMP/exec"
+
+        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/exec/task-executor" ./cmd/task-executor
+
+        cp "$RUNNER_TEMP/manager" "$RUNNER_TEMP/exec/"
+
+        docker build -t local/executor:probe "$RUNNER_TEMP/exec" -f - <<''DOCKER''
+
+        FROM busybox:1.37.0
+
+        COPY manager /usr/local/bin/manager
+
+        COPY task-executor /usr/local/bin/task-executor
+
+        DOCKER
+
+        go test -C kubernetes -race -count=1 ./internal/controller/recycle/...
+
+        '
+    - name: Start a single-node cluster
+      run: 'curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+
+        echo ''517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind'' | sha256sum -c -
+
+        chmod +x /tmp/kind
+
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+
+        kubectl create -f kubernetes/config/crd/bases/
+
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+
+        /tmp/kind load docker-image local/executor:probe
+
+        kubectl create -f kubernetes/config/rbac/role.yaml
+
+        kubectl create serviceaccount pool-controller
+
+        kubectl create clusterrolebinding pool-controller --clusterrole=manager-role --serviceaccount=default:pool-controller
+
+        kubectl run pool-manager --image=local/executor:probe --restart=Never --image-pull-policy=Never --env=POD_NAMESPACE=default
+        --overrides=''{"spec":{"serviceAccountName":"pool-controller"}}'' --command -- /usr/local/bin/manager --health-probe-bind-address=:18333
+
+        kubectl wait pod/pool-manager --for=condition=Ready --timeout=80s
+
+        kubectl logs pool-manager | tail -4
+
+        '
+    - name: Check task UIDs, container IDs, task output, queue safety and empty pools
+      run: python3 -u "$RUNNER_TEMP/checks/check.py"
+      env:
+        VARIANT: pair
+    - name: Diagnostics
+      if: failure()
+      run: 'kubectl get pods,batchsandboxes,pools -o wide || true
+
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -20 || true
+
+        kubectl logs pool-manager | grep -Eiv ''password|secret|token|bearer|keydata|credential'' | tail -32 | cut -c1-360
+        || true
+
+        kubectl describe pod pool-manager | tail -16 || true'
+    - if: always()
+      name: Remove disposable cluster
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
+  sdk:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/head-providers
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/head-providers "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 9025f42db97ed96ef89a30b67907d305084a3aed
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: ${{ matrix.go }}
+        cache-dependency-path: sdks/sandbox/go/go.sum
+    - name: Test the Go SDK with PR 3589 alone on the updated transport
+      run: 'set -euo pipefail
+
+        git worktree add -q --detach "$RUNNER_TEMP/solo" HEAD
+
+        git -C "$RUNNER_TEMP/solo" apply --index "$RUNNER_TEMP/checks/solo.diff"
+
+        test "$(git -C "$RUNNER_TEMP/solo" write-tree)" = ea5b379046edcb32cded0fede69fb5d3e0dc338d
+
+        git -C "$RUNNER_TEMP/solo" write-tree
+
+        go test -C "$RUNNER_TEMP/solo/sdks/sandbox/go" -count=1 ./...
+
+        go vet -C "$RUNNER_TEMP/solo/sdks/sandbox/go" ./...
+
+        '
+    - name: Verify combined SDK tree, stream results, cancellation and background command exit
+      run: bash "$RUNNER_TEMP/checks/check.sh"
+      env:
+        GO_TARGET: ${{ matrix.go }}
+    strategy:
+      matrix:
+        go:
+        - 1.20.x
+        - 1.27.x
+      fail-fast: false
+  informer:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/head-providers
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/head-providers "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 9025f42db97ed96ef89a30b67907d305084a3aed
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build manager and task executor
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 9025f42db97ed96ef89a30b67907d305084a3aed
+
+        git apply --index "$RUNNER_TEMP/checks/pr.diff"
+
+        git diff --cached --check
+
+        test "$(git write-tree)" = 8482d2a381590edce980ccfb133257acb3aec7d1
+
+        git diff --cached --stat
+
+        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/manager" ./cmd/controller
+
+        mkdir -p "$RUNNER_TEMP/exec"
+
+        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/exec/task-executor" ./cmd/task-executor
+
+        cp "$RUNNER_TEMP/manager" "$RUNNER_TEMP/exec/"
+
+        docker build -t local/executor:probe "$RUNNER_TEMP/exec" -f - <<''DOCKER''
+
+        FROM busybox:1.37.0
+
+        COPY manager /usr/local/bin/manager
+
+        COPY task-executor /usr/local/bin/task-executor
+
+        DOCKER'
+    - uses: astral-sh/setup-uv@v7
+      with:
+        enable-cache: false
+    - name: Install locked server dependencies
+      run: 'cd server
+
+        uv sync --frozen --all-groups --python 3.10'
+    - name: Start a single-node cluster
+      run: 'curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+
+        echo ''517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind'' | sha256sum -c -
+
+        chmod +x /tmp/kind
+
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+
+        kubectl create -f kubernetes/config/crd/bases/
+
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+
+        /tmp/kind load docker-image local/executor:probe
+
+        kubectl create -f kubernetes/config/rbac/role.yaml
+
+        kubectl create serviceaccount pool-controller
+
+        kubectl create clusterrolebinding pool-controller --clusterrole=manager-role --serviceaccount=default:pool-controller
+
+        kubectl run pool-manager --image=local/executor:probe --restart=Never --image-pull-policy=Never --env=POD_NAMESPACE=default
+        --overrides=''{"spec":{"serviceAccountName":"pool-controller"}}'' --command -- /usr/local/bin/manager --health-probe-bind-address=:18333
+
+        kubectl wait pod/pool-manager --for=condition=Ready --timeout=80s
+
+        kubectl logs pool-manager | tail -4
+
+        '
+    - name: Read real workloads before and after edits and removal
+      run: 'cd server
+
+        export PYTHONPATH="$PWD"
+
+        .venv/bin/python -u "$RUNNER_TEMP/checks/source.py"'
+    - name: Diagnostics
+      if: failure()
+      run: 'kubectl get pods,batchsandboxes,pools -o wide || true
+
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -20 || true
+
+        kubectl logs pool-manager | grep -Eiv ''password|secret|token|bearer|keydata|credential'' | tail -32 | cut -c1-360
+        || true
+
+        kubectl describe pod pool-manager | tail -16 || true'
+    - if: always()
+      name: Remove disposable cluster
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
+  controller:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/pool-restart
+    - name: Stage inputs
+      shell: bash
+      run: 'cp -r validation/pool-restart "$RUNNER_TEMP/checks"
+
+        cat "$RUNNER_TEMP/checks/refs.json"'
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: 9025f42db97ed96ef89a30b67907d305084a3aed
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Run controller suites including envtest on PR 3542
+      run: 'set -euo pipefail
+
+        git apply --index "$RUNNER_TEMP/checks/source.diff"
+
+        test "$(git write-tree)" = 8482d2a381590edce980ccfb133257acb3aec7d1
+
+        git write-tree
+
+        cd kubernetes
+
+        export GOWORK=off
+
+        make setup-envtest
+
+        KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.33 --bin-dir "$PWD/bin" -p path)"
+
+        export KUBEBUILDER_ASSETS
+
+        test -x "$KUBEBUILDER_ASSETS/kube-apiserver"
+
+        go test -timeout 22m -count=1 $(go list ./... | grep -v ''/e2e'')
+
+        '
+  eino:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: TencentCloud/CubeSandbox
+        ref: 47a2b4b238c398b8f2993beeedb704fbe705a9bd
+        persist-credentials: false
+        fetch-depth: 250
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Verify the exact Eino commit and bilingual site on master
+      run: "set -euo pipefail\ntest \"$(git rev-parse HEAD)\" = 47a2b4b238c398b8f2993beeedb704fbe705a9bd\ngit fetch --no-tags\
+        \ --depth=250 https://github.com/TencentCloud/CubeSandbox.git 6731fa22bafca6124e671881687ca29104e6181a\ntest \"\
+        $(git rev-parse FETCH_HEAD)\" = 6731fa22bafca6124e671881687ca29104e6181a\ntest \"$(git rev-list --count HEAD..FETCH_HEAD)\"\
+        \ = 1\ngit diff --binary HEAD...FETCH_HEAD | git apply --index -\ngit diff --cached --check\ntest \"$(git write-tree)\"\
+        \ = 3d614728fbcfb2aba6656cc6acba58e3f21ff2a4\ngit write-tree\ngit diff --cached --stat\ncd docs\nnpm ci --no-fund\
+        \ --no-audit\nnpm run docs:test\nnpm run docs:build\ncd ..\nbash docs/scripts/check-crawler-discovery.sh\ncd docs/.vitepress/dist\n\
+        for prefix in guide zh/guide; do\n  test -s \"$prefix/integrations/eino.html\"\n  grep -Fq 'Eino' \"$prefix/integrations/eino.html\"\
+        \n  grep -Eq 'href=\"([^\"]*/)?eino([.]html)?\"' \"$prefix/integrations/index.html\"\n  grep -Fq \"/$prefix/integrations/eino\"\
+        \ sitemap.xml\n  grep -Fq \"/$prefix/integrations/eino.md\" llms.txt\n  echo \"EINO $prefix links, HTML and crawler\
+        \ indexes passed\"\ndone\n"
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.11
+        cache: false
+    - name: Build both Eino samples with documented dependencies and the master SDK
+      run: "set -euo pipefail\nroot=\"$PWD\"\nmkdir -p \"$RUNNER_TEMP/eino\"\npython3 - <<'PY'\nimport pathlib,os,re\ndef\
+        \ example(name):\n data=pathlib.Path('docs/'+name+'guide/integrations/eino.md').read_text()\n [program]=re.findall(r'`{3}go\\\
+        n(.*?)\\n`{3}',data,re.S)\n return program\nassert example('')==example('zh/')\npathlib.Path(os.environ['RUNNER_TEMP'],'eino','main.go').write_text(example('')+'\\\
+        n')\nPY\ngo test -C sdk/go -race -count=1 ./...\ncd \"$RUNNER_TEMP/eino\"\ngo mod init example.com/eino-cube\ngo\
+        \ get github.com/cloudwego/eino/components/tool/utils@v0.9.24 github.com/cloudwego/eino/compose@v0.9.24 github.com/tencentcloud/CubeSandbox/sdk/go@v0.9.1\n\
+        go build -o released .\ngo mod edit -replace=github.com/tencentcloud/CubeSandbox/sdk/go=\"$root/sdk/go\"\ngo build\
+        \ -o master .\ngo version -m ./released | grep -E 'cloudwego/eino[[:space:]]|CubeSandbox/sdk/go'\ngo version -m\
+        \ ./master | grep -E 'cloudwego/eino[[:space:]]|CubeSandbox/sdk/go'\necho 'EINO_GO_BOTH_OK'\n"
+'on':
+  push:
+    branches:
+    - validation/sandbox-sync-9025f42d-a

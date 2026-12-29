@@ -22,16 +22,16 @@ if ! command -v mkfs.xfs; then sudo apt-get -qq -o Acquire::Retries=3 update; su
 if ! grep -qw xfs /proc/filesystems; then sudo modprobe xfs || grep -q xfs /proc/filesystems;fi
 git init -q "$OSB"
 git -C "$OSB" remote add origin https://github.com/opensandbox-group/OpenSandbox.git
-git -C "$OSB" fetch -q --no-tags --depth 1 origin 816c77f9bdc630f0a41a07d9144ec4058d27e597
+git -C "$OSB" fetch -q --no-tags --depth 1 origin 9025f42db97ed96ef89a30b67907d305084a3aed
 git -C "$OSB" checkout --detach -q FETCH_HEAD
 git -C "$OSB" rev-parse HEAD |tee "$E/opensandbox"
-grep -Fx "commit: 4c574432be36a6e54ca966b3f50c1153b4fed04e" "$OSB/manifests/third-party/fast-sandbox.commit"
+grep -Fx "commit: 85f7ef8c4767503f8a1be1c4de3a1dedc76fe6fd" "$OSB/manifests/third-party/fast-sandbox.commit"
 git -C "$OSB" show HEAD:scripts/fast-sandbox-env/integration-env.sh >"$W/before.sh"
 git -C "$OSB" apply --index "$FIX"
 git -C "$OSB" diff --cached --check
 git -C "$OSB" diff --cached --stat
 git -C "$OSB" write-tree | tee "$E/tested-tree"
-test "$(cat "$E/tested-tree")" = d18f551f553784407fedcde93192f12a5c91618f
+test "$(cat "$E/tested-tree")" = 1d718f03c39af48c792baf8ec1782cfa3ad6415d
 python3 -B -m unittest discover -s "$OSB/scripts/fast-sandbox-env/tests" -p test_latency_evidence.py
 uv venv --python 3.12 "$W/venv"
 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_OPENSANDBOX=1.3.1 uv pip install --python "$W/venv/bin/python" "$OSB/cli" "$OSB/sdks/sandbox/python"
@@ -52,7 +52,7 @@ bash "$START" up >"$W/start.log" 2>&1 || {
   exit 1
 }
 git -C "$FSB_DIR" rev-parse HEAD |tee "$E/fast-sandbox"
-test "$(cat "$E/fast-sandbox")" = 4c574432be36a6e54ca966b3f50c1153b4fed04e
+test "$(cat "$E/fast-sandbox")" = 85f7ef8c4767503f8a1be1c4de3a1dedc76fe6fd
 df -h / /var/lib/fast-sandbox
 kubectl -n opensandbox-dataplane get sandboxpool -o custom-columns=NAME:.metadata.name,MAX:.spec.maxSandboxesPerPod
 kubectl -n opensandbox-dataplane get sandboxtemplate -o custom-columns=NAME:.metadata.name,STATUS:.status.phase
