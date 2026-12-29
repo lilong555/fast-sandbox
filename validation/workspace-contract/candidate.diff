@@ -1,0 +1,295 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 1b260c8..dfcc8ff 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -11,6 +11,11 @@ releases can be verified with `git log <prev-tag>..<tag> --oneline`.
+ 
+ ## [Unreleased]
+ 
++### Fixed — OpenSandbox command results and file uploads
++
++- OpenSandbox workspaces now read unprefixed JSON command events from execd
++  and send upload metadata as a JSON file part.
++
+ ### Added — Per-image detail in OpenAI Chat Completions
+ 
+ - `message.DataBlock.Detail` survives message JSON round trips. The default
+diff --git a/docs/opensandbox.md b/docs/opensandbox.md
+index 2ab2d5f..ae86467 100644
+--- a/docs/opensandbox.md
++++ b/docs/opensandbox.md
+@@ -1,7 +1,7 @@
+ # OpenSandbox workspace
+ 
+ `workspace.OpenSandboxWorkspace` uses the OpenSandbox lifecycle service and
+-its discovered execd service. It requires no SDK dependency and supports Go 1.25.
++its discovered execd service. It requires no SDK dependency.
+ 
+ ```go
+ ws, err := workspace.NewOpenSandboxWorkspace(workspace.OpenSandboxConfig{
+@@ -60,11 +60,13 @@ The lifecycle API receives `OPEN-SANDBOX-API-KEY`. Each operation discovers port
+ 44772 and forwards the returned endpoint headers to execd, without copying the
+ lifecycle API key. Endpoint URLs without a scheme inherit the lifecycle URL's
+ scheme. HTTP redirects are rejected to avoid forwarding credentials.
+-File uploads use multipart metadata and binary content; downloads return raw
+-bytes. Commands consume SSE output and require a terminal event. Nonzero
+-process exits are returned in `ExecResult.ExitCode`; transport, malformed-stream,
+-and process-start failures return errors. Older execd versions omit the success
+-exit code and encode nonzero exit codes in `error.evalue`; these are supported.
++File uploads send a JSON file named `metadata` followed by the binary `file`
++part. Downloads return raw bytes. Command streams accept both SSE `data:`
++fields and execd's unprefixed JSON objects, one per line. A terminal event
++is required in either format. Nonzero process exits are returned in
++`ExecResult.ExitCode`. Transport failures, malformed command events and process
++startup failures return errors. The adapter also supports older execd versions
++that omit the success exit code and encode nonzero exit codes in `error.evalue`.
+ 
+ Responses and accumulated command output are limited to 32 MiB. The shared SSE
+ reader rejects individual event lines over 1 MiB. There is no automatic readiness
+diff --git a/pkg/agentscope/internal/httpx/httpx_test.go b/pkg/agentscope/internal/httpx/httpx_test.go
+index 88ce861..0fd2d03 100644
+--- a/pkg/agentscope/internal/httpx/httpx_test.go
++++ b/pkg/agentscope/internal/httpx/httpx_test.go
+@@ -13,6 +13,28 @@ type testResp struct {
+ 	OK bool `json:"ok"`
+ }
+ 
++func TestDoSSERequestIgnoresBareJSONByDefault(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		w.Header().Set("Content-Type", "text/event-stream")
++		_, _ = w.Write([]byte("{\"ignored\":true}\n\ndata: first\ndata: second\n\n"))
++	}))
++	defer srv.Close()
++	events, err := DoSSERequest(t.Context(), srv.Client(), http.MethodGet, srv.URL, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var got []string
++	for event := range events {
++		if event.Err != nil {
++			t.Fatal(event.Err)
++		}
++		got = append(got, event.Data)
++	}
++	if len(got) != 1 || got[0] != "first\nsecond" {
++		t.Fatalf("unexpected events: %q", got)
++	}
++}
++
+ func TestDoJSONRequestSuccess(t *testing.T) {
+ 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		if r.Method != http.MethodPost {
+diff --git a/pkg/agentscope/internal/httpx/sse.go b/pkg/agentscope/internal/httpx/sse.go
+index 5b2c31e..68e96b6 100644
+--- a/pkg/agentscope/internal/httpx/sse.go
++++ b/pkg/agentscope/internal/httpx/sse.go
+@@ -8,6 +8,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net/http"
++	"slices"
+ 	"strings"
+ 
+ 	"github.com/sirupsen/logrus"
+@@ -21,6 +22,13 @@ type SSEEvent struct {
+ 	Err   error  // non-nil on a terminal stream failure (scanner/transport error)
+ }
+ 
++// SSEOption selects optional response framing for a streaming request.
++type SSEOption uint8
++
++// AcceptBareJSON also accepts a stream of one JSON object per line. The first
++// non-empty, non-comment line selects the framing for the entire response.
++const AcceptBareJSON SSEOption = 1
++
+ // DoSSERequest sends an HTTP request and returns a channel that yields parsed SSE events.
+ // The channel is closed when the stream ends (either normally or via context cancellation).
+ // The caller must consume all events from the channel to avoid goroutine leaks.
+@@ -31,6 +39,7 @@ func DoSSERequest(
+ 	url string,
+ 	reqBody any,
+ 	headers map[string]string,
++	options ...SSEOption,
+ ) (<-chan SSEEvent, error) {
+ 	if client == nil {
+ 		client = http.DefaultClient
+@@ -75,11 +84,11 @@ func DoSSERequest(
+ 	}
+ 
+ 	ch := make(chan SSEEvent, 16)
+-	go parseSSEStream(ctx, resp.Body, ch)
++	go parseSSEStream(ctx, resp.Body, ch, slices.Contains(options, AcceptBareJSON))
+ 	return ch, nil
+ }
+ 
+-func parseSSEStream(ctx context.Context, body io.ReadCloser, ch chan<- SSEEvent) {
++func parseSSEStream(ctx context.Context, body io.ReadCloser, ch chan<- SSEEvent, detectJSON bool) {
+ 	defer close(ch)
+ 	defer body.Close()
+ 
+@@ -89,6 +98,7 @@ func parseSSEStream(ctx context.Context, body io.ReadCloser, ch chan<- SSEEvent)
+ 
+ 	var event SSEEvent
+ 	var dataBuf strings.Builder
++	var bareJSON bool
+ 
+ 	for scanner.Scan() {
+ 		select {
+@@ -121,6 +131,19 @@ func parseSSEStream(ctx context.Context, body io.ReadCloser, ch chan<- SSEEvent)
+ 			continue
+ 		}
+ 
++		if detectJSON {
++			bareJSON = strings.HasPrefix(line, "{")
++			detectJSON = false
++		}
++		if bareJSON {
++			select {
++			case ch <- SSEEvent{Data: line}:
++			case <-ctx.Done():
++				return
++			}
++			continue
++		}
++
+ 		field, value := parseSSELine(line)
+ 		switch field {
+ 		case "event":
+diff --git a/pkg/agentscope/internal/httpx/sse_cancel_test.go b/pkg/agentscope/internal/httpx/sse_cancel_test.go
+index 179d295..cd0f81e 100644
+--- a/pkg/agentscope/internal/httpx/sse_cancel_test.go
++++ b/pkg/agentscope/internal/httpx/sse_cancel_test.go
+@@ -2,7 +2,6 @@ package httpx
+ 
+ import (
+ 	"context"
+-	"fmt"
+ 	"io"
+ 	"testing"
+ 	"time"
+@@ -14,19 +13,29 @@ import (
+ // blocked forever on `ch <- event`, leaking the goroutine and holding the
+ // response body/socket open on every canceled or abandoned stream.
+ func TestParseSSEStream_ExitsOnCancelWhenSendBlocked(t *testing.T) {
++	t.Run("SSE", func(t *testing.T) {
++		checkBlockedSSECancel(t, "data: hello\n\n", false)
++	})
++	t.Run("bare JSON", func(t *testing.T) {
++		checkBlockedSSECancel(t, "{\"type\":\"ping\"}\n\n", true)
++	})
++}
++
++func checkBlockedSSECancel(t *testing.T, frame string, detectJSON bool) {
++	t.Helper()
+ 	pr, pw := io.Pipe()
+ 	ch := make(chan SSEEvent) // unbuffered + no consumer => the first send blocks
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 
+ 	done := make(chan struct{})
+ 	go func() {
+-		parseSSEStream(ctx, pr, ch)
++		parseSSEStream(ctx, pr, ch, detectJSON)
+ 		close(done)
+ 	}()
+ 
+ 	// Feed one complete event so the parser reaches `ch <- event` and blocks
+ 	// (nothing is draining ch).
+-	go func() { _, _ = fmt.Fprint(pw, "data: hello\n\n") }()
++	go func() { _, _ = io.WriteString(pw, frame) }()
+ 	time.Sleep(50 * time.Millisecond)
+ 
+ 	cancel()
+diff --git a/pkg/agentscope/workspace/opensandbox.go b/pkg/agentscope/workspace/opensandbox.go
+index bbc2bb8..0134b3f 100644
+--- a/pkg/agentscope/workspace/opensandbox.go
++++ b/pkg/agentscope/workspace/opensandbox.go
+@@ -8,6 +8,7 @@ import (
+ 	"io"
+ 	"mime/multipart"
+ 	"net/http"
++	"net/textproto"
+ 	"net/url"
+ 	"path"
+ 	"strconv"
+@@ -166,7 +167,10 @@ func (w *OpenSandboxWorkspace) Execute(ctx context.Context, command string) (*Ex
+ 	}
+ 	headers["Content-Type"] = "application/json"
+ 	headers["Accept"] = "text/event-stream"
+-	events, err := httpx.DoSSERequest(ctx, w.client, http.MethodPost, endpoint+"/command", map[string]any{"command": command, "cwd": w.BasePath(), "background": false, "timeout": w.commandTimeout.Milliseconds()}, headers)
++	// execd labels bare JSON frames as text/event-stream. Other providers send SSE data fields.
++	events, err := httpx.DoSSERequest(ctx, w.client, http.MethodPost, endpoint+"/command", map[string]any{
++		"command": command, "cwd": w.BasePath(), "background": false, "timeout": w.commandTimeout.Milliseconds(),
++	}, headers, httpx.AcceptBareJSON)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("opensandbox: execute: %w", err)
+ 	}
+@@ -246,7 +250,15 @@ func (w *OpenSandboxWorkspace) WriteFile(ctx context.Context, p string, data []b
+ 	var buf bytes.Buffer
+ 	form := multipart.NewWriter(&buf)
+ 	metadata, _ := json.Marshal(map[string]any{"path": w.filePath(p), "mode": 644})
+-	if err := form.WriteField("metadata", string(metadata)); err != nil {
++	// execd reads metadata from MultipartForm.File alongside the content file.
++	header := make(textproto.MIMEHeader)
++	header.Set("Content-Disposition", `form-data; name="metadata"; filename="metadata"`)
++	header.Set("Content-Type", "application/json")
++	part, err := form.CreatePart(header)
++	if err != nil {
++		return err
++	}
++	if _, err = part.Write(metadata); err != nil {
+ 		return err
+ 	}
+ 	file, err := form.CreateFormFile("file", path.Base(p))
+diff --git a/pkg/agentscope/workspace/opensandbox_test.go b/pkg/agentscope/workspace/opensandbox_test.go
+index 406af75..d475fcc 100644
+--- a/pkg/agentscope/workspace/opensandbox_test.go
++++ b/pkg/agentscope/workspace/opensandbox_test.go
+@@ -216,6 +216,27 @@ func TestOpenSandboxFiles(t *testing.T) {
+ 	}
+ }
+ 
++func TestOpenSandboxUploadMetadataFile(t *testing.T) {
++	ws := openSandboxFixture(t, func(w http.ResponseWriter, r *http.Request) {
++		if err := r.ParseMultipartForm(1 << 20); err != nil {
++			t.Error(err)
++			return
++		}
++		// execd pairs multipart files by field name. A plain form value is invisible to it.
++		meta := r.MultipartForm.File["metadata"]
++		if len(meta) != 1 || len(r.MultipartForm.File["file"]) != 1 {
++			http.Error(w, "expected one metadata file and one content file", http.StatusBadRequest)
++			return
++		}
++		if got := meta[0].Header.Get("Content-Type"); got != "application/json" {
++			t.Errorf("metadata content type = %q", got)
++		}
++	})
++	if err := ws.WriteFile(t.Context(), "hello.bin", []byte{0, 255}); err != nil {
++		t.Fatal(err)
++	}
++}
++
+ func TestOpenSandboxExecute(t *testing.T) {
+ 	for _, tc := range []struct {
+ 		name, stream string
+@@ -223,6 +244,11 @@ func TestOpenSandboxExecute(t *testing.T) {
+ 		wantErr      bool
+ 	}{
+ 		{"success", "data: {\"type\":\"stdout\",\"text\":\"hello\\n\"}\n\ndata: {\"type\":\"stderr\",\"text\":\"warn\"}\n\ndata: {\"type\":\"execution_complete\",\"exit_code\":0}\n\n", 0, false},
++		{"execd success", "{\"type\":\"init\"}\n\n{\"type\":\"stdout\",\"text\":\"hello\\n\"}\n\n{\"type\":\"stderr\",\"text\":\"warn\"}\n\n{\"type\":\"execution_complete\",\"exit_code\":0}\n\n", 0, false},
++		{"execd nonzero", "{\"type\":\"stdout\",\"text\":\"ok\"}\r\n\r\n{\"type\":\"error\",\"error\":{\"ename\":\"CommandExecError\",\"exit_code\":7}}", 7, false},
++		{"execd incomplete", "{\"type\":\"stdout\",\"text\":\"partial\"}\n\n", 0, true},
++		{"execd malformed", "{broken}\n\n{\"type\":\"execution_complete\"}\n\n", 0, true},
++		{"multiline SSE", "data: {\"type\":\r\ndata: \"execution_complete\"}\r\n\r\n", 0, false},
+ 		{"old server", "data: {\"type\":\"execution_complete\"}\n\n", 0, false},
+ 		{"nonzero", "data: {\"type\":\"error\",\"error\":{\"ename\":\"CommandExecError\",\"evalue\":\"exit\",\"exit_code\":7}}\n\ndata: {\"type\":\"execution_complete\"}\n\n", 7, false},
+ 		{"old nonzero", "data: {\"type\":\"error\",\"error\":{\"ename\":\"CommandExecError\",\"evalue\":\"3\"}}\n\n", 3, false},
+@@ -264,7 +290,7 @@ func TestOpenSandboxExecute(t *testing.T) {
+ 			if result.ExitCode != tc.code {
+ 				t.Fatalf("exit = %d, want %d", result.ExitCode, tc.code)
+ 			}
+-			if tc.name == "success" && (result.Stdout != "hello\n" || result.Stderr != "warn") {
++			if (tc.name == "success" || tc.name == "execd success") && (result.Stdout != "hello\n" || result.Stderr != "warn") {
+ 				t.Fatalf("wrong output: %+v", result)
+ 			}
+ 		})

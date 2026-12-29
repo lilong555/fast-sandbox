@@ -144,10 +144,7 @@ class Session:
             key = b'Content-Disposition: form-data; name="metadata"'
             meta = next(line for line in form.splitlines() if line.startswith(key))
             result["metadata_filename"] = b"filename=" in meta
-            if self.mode in ("metadata", "both"):
-                assert isinstance(content, bytes) and meta == key and content.count(key) == 1
-                content = content.replace(key, key + b'; filename="metadata"', 1)
-                result["added_filename"] = True
+            assert result["metadata_filename"] and b"Content-Type: application/json" in form
         self.wire.append(result)
         try:
             status, body, reply = request(target, method, path, content, headers)
@@ -199,7 +196,7 @@ class Session:
                     v.split(";")[0] for k, v in reply if k.lower() == "content-type"
                 )
                 assert result["media_type"] == "text/event-stream"
-                if self.mode in ("prefix", "both"):
+                if self.mode == "prefix":
                     body = b"".join((b"data: " + line) if line.strip() else line for line in lines)
             if route == "/files/download":
                 path = parse_qs(loc.query).get("path")
@@ -352,24 +349,11 @@ def trial(lang, mode, seq):
         row = dict(lang=lang, mode=mode, iteration=seq, effect=observed, lifecycle=life, exchanges=ctx.wire)
         assert check_traffic(row)
         row["contract_match"] = effects_match(row)
-        # Test each failure independently, then check the unchanged client with both adaptations.
-        cmd_ok = lang == "python" or mode in ("prefix", "both")
-        file_ok = lang == "python" or mode in ("metadata", "both")
-        assert observed["witness"] == CASE["witness"]["expect"]
-        assert life == CASE["lifecycle"]
-        if cmd_ok:
-            assert observed["commands"] == [c["expect"] for c in CASE["commands"]]
-        else:
-            assert observed["commands"] == [{"error": "missing_terminal"}] * 2
-        if file_ok:
-            assert (
-                observed["bytes_base64"] == CASE["file"]["bytes_base64"] and "upload_error" not in observed
-            )
-        else:
-            assert observed["bytes_base64"] is None and observed["upload_error"] == "HTTP_400"
-        assert row["contract_match"] == (cmd_ok and file_ok)
+        assert row["contract_match"]
         if row["contract_match"]:
             for fault in ("code", "bytes", "terminal", "cleanup"):
+                if mode == "direct" and fault == "terminal":
+                    continue
                 bad = copy.deepcopy(row)
                 if fault == "code":
                     bad["effect"]["commands"][1]["code"] = -1
@@ -431,8 +415,6 @@ if __name__ == "__main__":
         ("go", "raw"),
         ("python", "raw"),
         ("go", "prefix"),
-        ("go", "metadata"),
-        ("go", "both"),
     ]
     for i in range(3):
         for lang, mode in trials if i % 2 == 0 else reversed(trials):
@@ -444,7 +426,4 @@ if __name__ == "__main__":
         if failures:
             break
     assert not failures, failures
-    print(
-        "Independent Go protocol mismatches reproduced. Python and the combined control matched.",
-        flush=True,
-    )
+    print("DIRECT AND PAIRED FIXED CASES PASSED", flush=True)

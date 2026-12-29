@@ -1,0 +1,294 @@
+name: AgentScope Go workspace regression, build, coverage and direct Docker trials
+'on':
+  push:
+    branches:
+    - validation/workspace-direct-57bd6a15-a
+permissions:
+  contents: read
+jobs:
+  live:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 23
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        path: checks
+        persist-credentials: false
+        sparse-checkout: validation/workspace-contract
+    - uses: actions/checkout@v6
+      with:
+        path: gowork
+        repository: agentscope-ai/agentscope-go
+        ref: 57bd6a15c41867afe9aa827113ff0f292a25f633
+        persist-credentials: false
+    - uses: actions/checkout@v6
+      with:
+        path: pywork
+        repository: agentscope-ai/agentscope
+        ref: 6cb7888688c9f967cb3578f6517d986464b6d2c4
+        persist-credentials: false
+    - uses: actions/checkout@v6
+      with:
+        path: provider
+        repository: opensandbox-group/OpenSandbox
+        ref: a40ba038c5385603d2f5a3ad5da99eacf4638225
+        persist-credentials: false
+    - name: Check consumer and reference source revisions
+      run: 'test "$(git -C gowork rev-parse HEAD)" = 57bd6a15c41867afe9aa827113ff0f292a25f633
+
+        test "$(git -C pywork rev-parse HEAD)" = 6cb7888688c9f967cb3578f6517d986464b6d2c4
+
+        test "$(git -C provider rev-parse HEAD)" = a40ba038c5385603d2f5a3ad5da99eacf4638225
+
+        cat checks/validation/workspace-contract/sources.json'
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.12
+        cache-dependency-path: gowork/go.sum
+    - name: Verify the precise proposed file tree
+      run: 'set -euo pipefail
+
+        cd gowork
+
+        test "$(git rev-parse HEAD)" = 57bd6a15c41867afe9aa827113ff0f292a25f633
+
+        git apply --index ../checks/validation/workspace-contract/candidate.diff
+
+        git diff --cached --check
+
+        git diff --cached --stat
+
+        test "$(git write-tree)" = 7521bb0b3fc8e12394f7a45d4c0e94844cbd524d
+
+        git write-tree'
+    - name: Build a standalone Go consumer and check existing workspace behavior
+      run: 'set -euo pipefail
+
+        go version
+
+        d="$PWD/checks/validation/workspace-contract"
+
+        cd gowork
+
+        go test -race -count=1 -run ''TestOpenSandbox'' ./pkg/agentscope/workspace
+
+        go build -o "$d/go-client" "$d/consumer.go"
+
+        git diff --exit-code'
+    - uses: astral-sh/setup-uv@v7
+      with:
+        enable-cache: false
+    - name: Install the Python consumer, SDK and reference server
+      run: 'set -euo pipefail
+
+        uv venv --python 3.12 "$RUNNER_TEMP/paired"
+
+        uv pip install --python "$RUNNER_TEMP/paired/bin/python" ./pywork ./provider/sdks/sandbox/python
+
+        "$RUNNER_TEMP/paired/bin/python" -c ''from agentscope.workspace import OpenSandboxBackend; from opensandbox import Sandbox; from opensandbox.config
+        import ConnectionConfig''
+
+        cd provider/server
+
+        uv sync --frozen --python 3.12 --no-dev'
+    - name: Run the shared case and verify API and container cleanup
+      run: bash checks/validation/workspace-contract/verify.sh
+  quality:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        path: checks
+        persist-credentials: false
+        sparse-checkout: validation/workspace-contract
+    - uses: actions/checkout@v6
+      with:
+        path: gowork
+        repository: agentscope-ai/agentscope-go
+        ref: 57bd6a15c41867afe9aa827113ff0f292a25f633
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.12
+        cache-dependency-path: gowork/go.sum
+    - name: Verify the precise proposed file tree
+      run: 'set -euo pipefail
+
+        cd gowork
+
+        test "$(git rev-parse HEAD)" = 57bd6a15c41867afe9aa827113ff0f292a25f633
+
+        git apply --index ../checks/validation/workspace-contract/candidate.diff
+
+        git diff --cached --check
+
+        git diff --cached --stat
+
+        test "$(git write-tree)" = 7521bb0b3fc8e12394f7a45d4c0e94844cbd524d
+
+        git write-tree'
+    - name: Build and vet the module and examples
+      run: 'set -euo pipefail
+
+        cd gowork
+
+        go version
+
+        go build ./...
+
+        go build ./examples/...
+
+        go mod tidy
+
+        git diff --exit-code -- go.mod go.sum
+
+        go vet ./...
+
+        python3 - <<''PYCODE''
+
+        from pathlib import Path
+
+        block=Path(''docs/opensandbox.md'').read_text().split(''```go\n'',1)[1].split(''```'',1)[0]
+
+        Path(''../doc.go'').write_text(''package main\nimport ("os"; "context"; "github.com/agentscope-ai/agentscope-go/v2/pkg/agentscope/workspace")\nfunc
+        example(ctx context.Context) error {\n''+block+''\n}\nfunc main(){}\n'')
+
+        PYCODE
+
+        go build -o "$RUNNER_TEMP/doc" ../doc.go
+
+        git diff --exit-code'
+    - name: Full Go race suite
+      run: "set -euo pipefail\ncd gowork\ngo test -race -count=1 ./... > \"$RUNNER_TEMP/race.log\" 2>&1 || {\n  grep -E '^--- FAIL:|^FAIL|^WARNING:\
+        \ DATA RACE|^panic:|^fatal error:' \"$RUNNER_TEMP/race.log\" |head -70 || true\n  grep -A8 -E '^--- FAIL' \"$RUNNER_TEMP/race.log\" |head -64\
+        \ |cut -c1-190 || true\n  exit 1\n}\nprintf \"RACE_OK \"\ngrep -c '^ok' \"$RUNNER_TEMP/race.log\"\ngit diff --exit-code"
+  lint:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        path: checks
+        persist-credentials: false
+        sparse-checkout: validation/workspace-contract
+    - uses: actions/checkout@v6
+      with:
+        path: gowork
+        repository: agentscope-ai/agentscope-go
+        ref: 57bd6a15c41867afe9aa827113ff0f292a25f633
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.12
+        cache-dependency-path: gowork/go.sum
+    - name: Verify the precise proposed file tree
+      run: 'set -euo pipefail
+
+        cd gowork
+
+        test "$(git rev-parse HEAD)" = 57bd6a15c41867afe9aa827113ff0f292a25f633
+
+        git apply --index ../checks/validation/workspace-contract/candidate.diff
+
+        git diff --cached --check
+
+        git diff --cached --stat
+
+        test "$(git write-tree)" = 7521bb0b3fc8e12394f7a45d4c0e94844cbd524d
+
+        git write-tree'
+    - name: Repository lint configuration
+      uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6
+      with:
+        working-directory: gowork
+        version: v2.14.0
+        args: ./...
+        skip-cache: true
+  coverage:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        path: checks
+        persist-credentials: false
+        sparse-checkout: validation/workspace-contract
+    - uses: actions/checkout@v6
+      with:
+        path: gowork
+        repository: agentscope-ai/agentscope-go
+        ref: 57bd6a15c41867afe9aa827113ff0f292a25f633
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.12
+        cache-dependency-path: gowork/go.sum
+    - name: Collect the baseline and reproduce all three regressions
+      run: 'set -euo pipefail
+
+        cd gowork
+
+        test "$(git rev-parse HEAD)" = 57bd6a15c41867afe9aa827113ff0f292a25f633
+
+        go version
+
+        go test -count=1 -coverprofile="$RUNNER_TEMP/base.out" ./pkg/agentscope/internal/httpx ./pkg/agentscope/workspace
+
+        git apply --index ../checks/validation/workspace-contract/repro.diff
+
+        test "$(git write-tree)" = 546a4416119bc938174b75127595db9d874f9d0a
+
+        rc=0
+
+        go test -count=1 -run ''^TestOpenSandbox(Execute|UploadMetadataFile)$'' ./pkg/agentscope/workspace > "$RUNNER_TEMP/red" 2>&1 || rc=$?
+
+        cat "$RUNNER_TEMP/red"
+
+        test "$rc" = 1
+
+        test "$(grep -c ''command stream ended without a terminal event'' "$RUNNER_TEMP/red")" = 2
+
+        grep -q ''expected one metadata file'' "$RUNNER_TEMP/red"
+
+        git apply -R --index ../checks/validation/workspace-contract/repro.diff
+
+        git diff --exit-code HEAD'
+    - name: Verify the precise proposed file tree
+      run: 'set -euo pipefail
+
+        cd gowork
+
+        test "$(git rev-parse HEAD)" = 57bd6a15c41867afe9aa827113ff0f292a25f633
+
+        git apply --index ../checks/validation/workspace-contract/candidate.diff
+
+        git diff --cached --check
+
+        git diff --cached --stat
+
+        test "$(git write-tree)" = 7521bb0b3fc8e12394f7a45d4c0e94844cbd524d
+
+        git write-tree'
+    - name: Compare changed-package coverage and rerun streaming checks
+      run: "set -euo pipefail\ncd gowork\ngo test -count=1 -coverprofile=\"$RUNNER_TEMP/fixed.out\" ./pkg/agentscope/internal/httpx ./pkg/agentscope/workspace\n\
+        for p in base fixed; do\n  echo \"FUNCTIONS $p\"\n  go tool cover -func=\"$RUNNER_TEMP/$p.out\" | grep -E '(/httpx/sse.go:|/opensandbox.go:)'\
+        \ |grep -E 'DoSSERequest|parseSSEStream|Execute|WriteFile'\ndone\npython3 - <<'PYCODE'\nimport os, json\nfrom pathlib import Path\nfor group\
+        \ in ('internal/httpx','workspace'):\n    def stats(variant):\n        lines = (Path(os.environ['RUNNER_TEMP'])/(variant+'.out')).read_text().splitlines()[1:]\n\
+        \        items = [tuple(map(int,line.rsplit(\" \",2)[1:])) for line in lines if '/pkg/agentscope/'+group+'/' in line]\n        total = sum(n\
+        \ for n,flag in items)\n        hit = sum(n for n,flag in items if flag)\n        return [hit,total,round(100*hit/total,4)]\n    before=stats('base')\n\
+        \    after=stats('fixed')\n    print('COVERAGE',json.dumps(dict(package=group,base=before,fixed=after)))\n    assert after[0]*before[1] >=\
+        \ before[0]*after[1]\nPYCODE\ngo test -race -count=5 -run 'TestOpenSandbox|TestDoSSERequest|TestParseSSEStream' ./pkg/agentscope/internal/httpx\
+        \ ./pkg/agentscope/workspace"
+    - name: Run the module coverage gate
+      run: 'set -euo pipefail
+
+        cd gowork
+
+        make cover-check
+
+        git diff --exit-code'
