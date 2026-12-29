@@ -1,0 +1,14 @@
+{
+  "gowork": {
+    "repo": "agentscope-ai/agentscope-go",
+    "revision": "57bd6a15c41867afe9aa827113ff0f292a25f633"
+  },
+  "pywork": {
+    "repo": "agentscope-ai/agentscope",
+    "revision": "6cb7888688c9f967cb3578f6517d986464b6d2c4"
+  },
+  "provider": {
+    "repo": "opensandbox-group/OpenSandbox",
+    "revision": "a40ba038c5385603d2f5a3ad5da99eacf4638225"
+  }
+}

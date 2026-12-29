@@ -1,0 +1,350 @@
+"""Observe two clients against a disposable, loopback-only OpenSandbox Docker runtime."""
+
+import contextlib
+import copy
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import urlsplit, parse_qs
+
+CASE = json.loads(Path("case.json").read_text())
+API = 18731
+KEY = os.environ["CASE_KEY"]
+AUTH = {"OPEN-SANDBOX-API-KEY": KEY}
+IGNORE = {
+    "host",
+    "connection",
+    "content-length",
+    "accept-encoding",
+    "transfer-encoding",
+    "proxy-connection",
+}
+END = {"error", "execution_complete"}
+
+
+def line_for(exc):
+    frame = exc.__traceback__
+    while frame.tb_next:
+        frame = frame.tb_next
+    return frame.tb_lineno
+
+
+def request(port, method, route, payload=None, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=40)
+    try:
+        conn.request(method, route, payload, headers or {}, encode_chunked=isinstance(payload, list))
+        response = conn.getresponse()
+        return (
+            response.status,
+            response.read(),
+            [(k, v) for k, v in response.getheaders() if k.lower() not in IGNORE | {"content-encoding"}],
+        )
+    finally:
+        conn.close()
+
+
+def endpoint(value):
+    parsed = urlsplit(value if "://" in value else "http://" + value)
+    assert parsed.scheme == "http" and parsed.hostname == "127.0.0.1" and parsed.port
+    assert parsed.path.rstrip("/") in ("", "/proxy/44772") and not parsed.query
+    return parsed.port, parsed.path.rstrip("/")
+
+
+def containers(sid):
+    lines = subprocess.check_output(
+        ["docker", "ps", "-aq", "--filter", "label=opensandbox.io/id=" + sid], text=True, timeout=10
+    ).splitlines()
+    return len(lines)
+
+
+class Session:
+    def __init__(self):
+        self.sid = None
+        self.wire = []
+        self.before = None
+        self.destination = None
+        self.errors = []
+
+    @property
+    def route(self):
+        assert self.sid and re.fullmatch("[a-zA-Z0-9-]{1,80}", self.sid)
+        return "/v1/sandboxes/" + self.sid
+
+    def ready(self):
+        until = time.monotonic() + 27
+        while time.monotonic() < until:
+            status, body, _ = request(API, "GET", self.route, headers=AUTH)
+            if status == 200:
+                info = json.loads(body)
+                assert info["id"] == self.sid
+                code, raw, _ = request(API, "GET", self.route + "/endpoints/44772", headers=AUTH)
+                if code == 200:
+                    ep = json.loads(raw)
+                    port, prefix = endpoint(ep["endpoint"])
+                    try:
+                        live, _, _ = request(port, "GET", prefix + "/ping", headers=ep.get("headers") or {})
+                    except (OSError, http.client.HTTPException):
+                        live = 0
+                    if 200 <= live < 300 and containers(self.sid):
+                        self.before = status
+                        return
+            time.sleep(0.15)
+        raise TimeoutError("readiness")
+
+    def after(self):
+        end = time.monotonic() + 25
+        while time.monotonic() < end:
+            status, _, _ = request(API, "GET", self.route, headers=AUTH)
+            n = containers(self.sid)
+            if status == 404 and n == 0:
+                return dict(before=self.before, after=status, remaining_containers=n)
+            time.sleep(0.25)
+        raise TimeoutError("cleanup")
+
+    def dispatch(self, plane, method, path, content, headers):
+        loc = urlsplit(path)
+        assert not loc.scheme and not loc.netloc
+        if plane == "lifecycle" and path == "/_ready" and method == "GET":
+            self.ready()
+            return 200, b"ready", []
+        if plane == "lifecycle":
+            assert path.startswith("/v1/sandboxes")
+            target = API
+            route = loc.path
+            if self.sid:
+                assert route == self.route or route.startswith(self.route + "/")
+                route = route.replace(self.sid, "{id}")
+            assert route in (
+                "/v1/sandboxes",
+                "/v1/sandboxes/{id}",
+                "/v1/sandboxes/{id}/endpoints/44772",
+                "/v1/sandboxes/{id}/endpoints/18080",
+            )
+        else:
+            target, prefix = self.destination
+            assert loc.path.startswith(prefix + "/")
+            route = loc.path[len(prefix) :]
+            assert route in ("/ping", "/files/download", "/files/upload", "/command")
+        result = dict(plane=plane, method=method, route=route)
+        if route == "/files/upload":
+            result["framing"] = "chunked" if isinstance(content, list) else "content-length"
+        self.wire.append(result)
+        status, body, reply = request(target, method, path, content, headers)
+        result["status"] = status
+        if 200 <= status < 300:
+            if route == "/v1/sandboxes" and method == "POST":
+                assert not self.sid
+                self.sid = json.loads(body)["id"]
+                assert self.route
+            if route.endswith("/endpoints/44772"):
+                obj = json.loads(body)
+                self.destination = endpoint(obj["endpoint"])
+                # Preserve the path. Only the test endpoint's loopback authority changes.
+                obj["endpoint"] = "127.0.0.1:" + str(self.data_port) + self.destination[1]
+                body = json.dumps(obj).encode()
+            if route == "/command":
+                req = json.loads(b"".join(content) if isinstance(content, list) else content)
+                result["op"] = (
+                    "exit7"
+                    if "printf sample" in req["command"]
+                    else ("cwd" if "$PWD" in req["command"] else "setup")
+                )
+                result["cwd_matches"] = req.get("cwd") == CASE["cwd"]
+                events = []
+                for line in body.splitlines():
+                    if line.startswith(b"data:"):
+                        item = json.loads(line[5:].strip())
+                        event = item.get("type")
+                        assert (
+                            event
+                            in {"init", "status", "stdout", "stderr", "ping", "execution_count", "result"}
+                            | END
+                        )
+                        events.append(event)
+                result["events"] = events
+            if route == "/files/download":
+                result["path_matches"] = parse_qs(loc.query).get("path") == [CASE["file"]["path"]]
+                result["size"] = len(body)
+        return status, body, reply
+
+
+def incoming(headers, source):
+    limit = 256 * 1024
+    encoding = headers.get("Transfer-Encoding", "").lower()
+    if not encoding:
+        size = int(headers.get("Content-Length", "0"))
+        if not 0 <= size <= limit:
+            raise ValueError("request length outside fixture limits")
+        data = source.read(size)
+        if len(data) != size:
+            raise ValueError("truncated body")
+        return data or None
+    if encoding != "chunked" or "Content-Length" in headers:
+        raise ValueError("unexpected framing")
+    chunks = []
+    while len(chunks) < 1024:
+        line = source.readline(32)
+        if not re.fullmatch(rb"[0-9a-fA-F]+\r\n", line):
+            raise ValueError("invalid chunk length")
+        size = int(line, 16)
+        if not size:
+            if source.read(2) != b"\r\n":
+                raise ValueError("unexpected trailers")
+            return chunks
+        if size > limit:
+            raise ValueError("request length outside fixture limits")
+        data = source.read(size)
+        if len(data) != size or source.read(2) != b"\r\n":
+            raise ValueError("truncated chunk")
+        chunks.append(data)
+        limit -= size
+    raise ValueError("too many chunks")
+
+
+@contextlib.contextmanager
+def relay(ctx, plane):
+    class Proxy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def handle_call(self):
+            try:
+                self.connection.settimeout(45)
+                headers = {k: v for k, v in self.headers.items() if k.lower() not in IGNORE}
+                data = incoming(self.headers, self.rfile)
+                code, body, out = ctx.dispatch(plane, self.command, self.path, data, headers)
+                self.send_response(code)
+                for h, v in out:
+                    if h.lower() not in {"server", "date"}:
+                        self.send_header(h, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception as exc:
+                ctx.errors.append([plane, type(exc).__name__, line_for(exc)])
+                self.send_error(502)
+
+        do_GET = do_POST = do_DELETE = handle_call
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as srv:
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield srv.server_port
+        finally:
+            srv.shutdown()
+            thread.join(5)
+
+
+def matches(row):
+    want = [c["expect"] for c in CASE["commands"]]
+    if row["effect"] != {"commands": want, "bytes_base64": CASE["file"]["bytes_base64"]}:
+        return False
+    if row["lifecycle"] != CASE["lifecycle"]:
+        return False
+    traffic = row["exchanges"]
+    for method, route in [
+        ("POST", "/v1/sandboxes"),
+        ("DELETE", "/v1/sandboxes/{id}"),
+        ("POST", "/files/upload"),
+        ("GET", "/files/download"),
+    ]:
+        hits = [x for x in traffic if x["route"] == route and x["method"] == method]
+        if len(hits) != 1 or not 200 <= hits[0]["status"] < 300:
+            return False
+        if route == "/files/download" and not hits[0]["path_matches"]:
+            return False
+    if not any(x["route"].endswith("/endpoints/44772") and x["status"] == 200 for x in traffic):
+        return False
+    for op in ["cwd", "exit7"]:
+        hits = [x for x in traffic if x.get("op") == op]
+        if len(hits) != 1 or not hits[0]["cwd_matches"] or not END.intersection(hits[0]["events"]):
+            return False
+    return True
+
+
+def trial(lang, seq):
+    ctx = Session()
+    child = None
+    finished = False
+    try:
+        with relay(ctx, "data") as ctx.data_port, relay(ctx, "lifecycle") as port:
+            env = dict(os.environ, CONTROL="127.0.0.1:" + str(port))
+            args = ["./go-client"] if lang == "go" else [sys.executable, "consumer.py"]
+            child = subprocess.run(args, env=env, capture_output=True, text=True, timeout=125)
+            if child.returncode:
+                raise RuntimeError("client failed")
+            observed = json.loads(child.stdout.strip().splitlines()[-1])
+            life = ctx.after()
+        # Expose only exercise output and normalized, whitelisted paths/event names.
+        assert not ctx.errors
+        row = dict(lang=lang, iteration=seq, effect=observed, lifecycle=life, exchanges=ctx.wire)
+        assert matches(row)
+        for fault in ("code", "bytes", "terminal", "cleanup"):
+            bad = copy.deepcopy(row)
+            if fault == "code":
+                bad["effect"]["commands"][1]["code"] = -1
+            if fault == "bytes":
+                bad["effect"]["bytes_base64"] = ""
+            if fault == "terminal":
+                for e in bad["exchanges"]:
+                    if e.get("op") == "exit7":
+                        e["events"] = [t for t in e["events"] if t not in END]
+            if fault == "cleanup":
+                bad["lifecycle"]["after"] = 200
+            assert not matches(bad)
+        print("PAIR", json.dumps(row, sort_keys=True), flush=True)
+        finished = True
+    finally:
+        if not finished:
+            try:
+                diag = {
+                    "lang": lang,
+                    "wire": ctx.wire,
+                    "errors": ctx.errors,
+                    "seen": bool(ctx.sid),
+                    "pre": ctx.before,
+                }
+                if child:
+                    diag["rc"] = child.returncode
+                    diag["stage"] = re.findall(r"^STAGE ([a-z_0-9]+)$", child.stderr, re.M)
+                    diag["classes"] = re.findall(
+                        r"^(?:[\w.]+\.)?(\w+(?:Error|Exception)): ", child.stderr, re.M
+                    )[-3:]
+                    diag["source_lines"] = re.findall(
+                        r'File ".*?/([\w_-]+\.py)", line (\d+)', child.stderr
+                    )[-5:]
+                    if child.returncode == 0:
+                        obj = json.loads(child.stdout.strip().splitlines()[-1])
+                        diag["observed"] = [
+                            (c["code"], len(c["stdout"]), len(c["stderr"])) for c in obj["commands"]
+                        ]
+                        diag["bytes_ok"] = obj["bytes_base64"] == CASE["file"]["bytes_base64"]
+                print("DIAG", json.dumps(diag), flush=True)
+            finally:
+                if ctx.sid:
+                    request(API, "DELETE", ctx.route, headers=AUTH)
+                    ctx.after()
+
+
+if __name__ == "__main__":
+    assert os.environ.get("GITHUB_ACTIONS") == "true"
+    results = []
+    for i in range(3):
+        for lang in ["go", "python"] if i % 2 == 0 else ["python", "go"]:
+            try:
+                trial(lang, i)
+            except Exception as exc:
+                print("CHECK", lang, i, type(exc).__name__, flush=True)
+                results.append(lang)
+        if results:
+            break
+    assert not results, results
+    print("COMMON steps passed, rejected four negative controls per run", flush=True)
