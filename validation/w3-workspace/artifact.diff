@@ -1,0 +1,112 @@
+diff --git a/pkg/agentscope/workspace/testdata/opensandbox/README.md b/pkg/agentscope/workspace/testdata/opensandbox/README.md
+new file mode 100644
+index 0000000..cbc2c36
+--- /dev/null
++++ b/pkg/agentscope/workspace/testdata/opensandbox/README.md
+@@ -0,0 +1,20 @@
++# OpenSandbox workspace conformance case
++
++[case.json](case.json) describes foreground commands and a binary file round trip in an attached workspace. [responses.json](responses.json) contains normalized execd responses and the capture revisions. Use the two files from the same commit.
++
++## Replay
++
++Select a sequence before the run. Go uses `direct`. Python uses `with_parent` because its upload calls `mkdir -p /tmp` internally. An entry with `via: "upload"` is that observed request, so the driver calls the upload once and lets the client issue the command.
++
++Run each entry in `cases` in a fresh session. Consume operation IDs in sequence, once each. Match a foreground script directly or as the script argument to `sh -c`, with the specified `cwd`. Endpoint discovery, health checks and HTTP body framing may vary. Serve the recorded commands over loopback without executing them.
++
++## Assertions
++
++- **Commands.** For `exact_per_stream`, concatenate text in arrival order within each stream. Compare stdout and stderr separately as exact UTF-8, preserving whitespace. Either stream can arrive first. Replay both `exec7` variants. Require one final event with the exact exit code, including 7 from `CommandExecError`.
++- **Files.** Decode `bytes_base64` before hashing. Require a JSON metadata file part with the specified path and mode, and a file part containing the input bytes. Compare SHA-256 hex digests of the upload and each download independently. Serve `witness_base64` for the witness and the uploaded bytes for the binary download.
++- **Truncation.** For `drop_terminal`, replay up to the selected command, omit its final event and finish the response normally. Require `missing_terminal` from that call. A timeout or inferred exit fails. Skip remaining work and proceed to deletion.
++- **Cleanup.** Require one successful delete in every case, including truncation.
++
++## Capture
++
++The [reference runs](https://github.com/lilong555/fast-sandbox/actions/runs/52468951519/job/162315720698) used OpenSandbox with execd 1.3.1 on Docker. Both commands appended to the witness file, which read back as `AB`. The second command emitted stdout first in one run and stderr first in the other. The streams retain the event order, output and terminal fields with fixed IDs and timestamps. The truncation cases are derived from these responses. Replay checks client behavior. The reference runs check actual writes and sandbox cleanup.
+diff --git a/pkg/agentscope/workspace/testdata/opensandbox/case.json b/pkg/agentscope/workspace/testdata/opensandbox/case.json
+new file mode 100644
+index 0000000..50c905b
+--- /dev/null
++++ b/pkg/agentscope/workspace/testdata/opensandbox/case.json
+@@ -0,0 +1,52 @@
++{
++  "version": 1,
++  "cwd": "/tmp",
++  "responses": "responses.json",
++  "order": "exact_per_stream",
++  "sequences": {
++    "direct": ["exec0", "exec7", "witness", "upload", "binary", "delete"],
++    "with_parent": ["exec0", "exec7", "witness", "mkdir", "upload", "binary", "delete"]
++  },
++  "operations": {
++    "exec0": {
++      "op": "exec",
++      "script": "printf A >> /tmp/fixture-executions; printf %s \"$PWD\"",
++      "expect": {"exit": 0, "stdout": "/tmp", "stderr": ""}
++    },
++    "exec7": {
++      "op": "exec",
++      "script": "printf B >> /tmp/fixture-executions; printf sample; printf note >&2; exit 7",
++      "expect": {"exit": 7, "stdout": "sample", "stderr": "note"}
++    },
++    "witness": {
++      "op": "download",
++      "path": "/tmp/fixture-executions",
++      "expect": {"sha256": "38164fbd17603d73f696b8b4d72664d735bb6a7c88577687fd2ae33fd6964153"}
++    },
++    "mkdir": {
++      "op": "exec",
++      "script": "mkdir -p /tmp",
++      "via": "upload",
++      "expect": {"exit": 0, "stdout": "", "stderr": ""}
++    },
++    "upload": {
++      "op": "upload",
++      "path": "/tmp/workspace + data.bin",
++      "bytes_base64": "AP9ZAQorw6kA",
++      "mode": 644,
++      "expect": {"sha256": "945bd1a66ca900fed2bd52c04c2c309d379a90a9ecb3d57a2cd5704e666d22fd"}
++    },
++    "binary": {
++      "op": "download",
++      "path": "/tmp/workspace + data.bin",
++      "expect": {"sha256": "945bd1a66ca900fed2bd52c04c2c309d379a90a9ecb3d57a2cd5704e666d22fd"}
++    },
++    "delete": {"op": "delete", "expect": {"status": 204}}
++  },
++  "cases": [
++    {"exec7": "stdout_first"},
++    {"exec7": "stderr_first"},
++    {"drop_terminal": "exec0", "expect_error": "missing_terminal"},
++    {"exec7": "stderr_first", "drop_terminal": "exec7", "expect_error": "missing_terminal"}
++  ]
++}
+diff --git a/pkg/agentscope/workspace/testdata/opensandbox/responses.json b/pkg/agentscope/workspace/testdata/opensandbox/responses.json
+new file mode 100644
+index 0000000..33667e0
+--- /dev/null
++++ b/pkg/agentscope/workspace/testdata/opensandbox/responses.json
+@@ -0,0 +1,22 @@
++{
++  "source": {
++    "job": "https://github.com/lilong555/fast-sandbox/actions/runs/52468951519/job/162315720698",
++    "revisions": {
++      "gowork": "5420d68bef85a46a5b3900fce547b95523f5a916",
++      "pywork": "6cb7888688c9f967cb3578f6517d986464b6d2c4",
++      "provider": "a40ba038c5385603d2f5a3ad5da99eacf4638225"
++    },
++    "images": [
++      "opensandbox/execd@sha256:773e18fdef801f446f084bda3ed38271731e79549abf27e505a3e8cc8915cda8",
++      "ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"
++    ]
++  },
++  "media_type": "text/event-stream",
++  "exec0": "{\"type\":\"init\",\"timestamp\":1700000000001,\"text\":\"fixture-command-1\"}\n\n{\"type\":\"ping\",\"timestamp\":1700000000002}\n\n{\"type\":\"stdout\",\"timestamp\":1700000000003,\"text\":\"/tmp\"}\n\n{\"type\":\"execution_complete\",\"timestamp\":1700000000004,\"exit_code\":0}\n\n",
++  "exec7": {
++    "stdout_first": "{\"type\":\"init\",\"timestamp\":1700000000001,\"text\":\"fixture-command-2\"}\n\n{\"type\":\"ping\",\"timestamp\":1700000000002}\n\n{\"type\":\"stdout\",\"timestamp\":1700000000003,\"text\":\"sample\"}\n\n{\"type\":\"stderr\",\"timestamp\":1700000000004,\"text\":\"note\"}\n\n{\"type\":\"error\",\"timestamp\":1700000000005,\"error\":{\"ename\":\"CommandExecError\",\"evalue\":\"7\",\"exit_code\":7}}\n\n",
++    "stderr_first": "{\"type\":\"init\",\"timestamp\":1700000000001,\"text\":\"fixture-command-2\"}\n\n{\"type\":\"ping\",\"timestamp\":1700000000002}\n\n{\"type\":\"stderr\",\"timestamp\":1700000000003,\"text\":\"note\"}\n\n{\"type\":\"stdout\",\"timestamp\":1700000000004,\"text\":\"sample\"}\n\n{\"type\":\"error\",\"timestamp\":1700000000005,\"error\":{\"ename\":\"CommandExecError\",\"evalue\":\"7\",\"exit_code\":7}}\n\n"
++  },
++  "mkdir": "{\"type\":\"init\",\"timestamp\":1700000000001,\"text\":\"fixture-command-3\"}\n\n{\"type\":\"ping\",\"timestamp\":1700000000002}\n\n{\"type\":\"execution_complete\",\"timestamp\":1700000000003,\"exit_code\":0}\n\n",
++  "witness_base64": "QUI="
++}
