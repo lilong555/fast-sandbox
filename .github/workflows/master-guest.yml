@@ -2,7 +2,7 @@ name: CubeMaster creation after lost HTTP responses and concurrent requests on a
 'on':
   push:
     branches:
-    - validation/master-guest-79493324-c
+    - validation/master-guest-79493324-d
 permissions:
   contents: read
   actions: read
@@ -48,3 +48,9 @@ jobs:
         bash "$RUNNER_TEMP/deploy.sh"'
     - name: Exercise single-worker creation and replay through four CubeMaster processes
       run: bash ../master-kvm/live.sh
+    strategy:
+      fail-fast: false
+      matrix:
+        sample:
+        - alpha
+        - beta
