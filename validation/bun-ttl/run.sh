@@ -19,7 +19,7 @@ else
 fi
 sudo apt-get -qq -o Acquire::Retries=3 update
 sudo apt-get install -qq -y libcap-ng-dev protobuf-compiler iproute2
-rustup toolchain install 1.96.1 --profile minimal --component rustfmt
+rustup toolchain install 1.96.1 --profile minimal --component rustfmt --component clippy
 curl -fLSs --retry 3 --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/bun.zip" "$(ref '.bun.assets[0].browser_download_url')"
 echo "$(ref '.bun.assets[0].digest|sub("^sha256:";"")')  $RUNNER_TEMP/bun.zip" |sha256sum -c -
 unzip -q "$RUNNER_TEMP/bun.zip" -d "$RUNNER_TEMP"
