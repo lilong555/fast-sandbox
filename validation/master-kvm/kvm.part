@@ -1,0 +1,227 @@
+import concurrent.futures as futures
+import http.client
+import http.server
+import threading
+
+PORTS = [8089, 18090, 18091, 18092]
+before = read_environment()
+assert not before
+protected = threading.Lock()
+owned = set()
+deleted = set()
+baseline = None
+
+
+def master(port, method, path, payload=None, headers=None):
+    assert port in PORTS
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=58)
+    try:
+        mark=time.monotonic()
+        conn.request(method,path,body=payload,headers=headers or {})
+        r=conn.getresponse()
+        data=r.read()
+        ms=round((time.monotonic()-mark)*1000,3)
+        if r.status!=200:
+            raise RuntimeError(("master HTTP", r.status, len(data)))
+        obj=json.loads(data)
+        code=obj["ret"]["ret_code"]
+        sid=obj.get("sandbox_id")
+        if method=="POST" and code==200:
+            assert sid and re.fullmatch(r"[a-zA-Z0-9_-]+",sid)
+            with protected:
+                owned.add(sid)
+        return code,sid,ms
+    finally:
+        conn.close()
+
+
+def create(tid,port,key,ttl=120,barrier=None):
+    req=dict(requestID=uuid.uuid4().hex,instance_type="cubebox",containers=[],timeout=ttl,network_type="tap",
+             annotations={"cube.master.appsnapshot.template.id":tid,"cube.master.appsnapshot.template.version":"v2"})
+    header={"Content-Type":"application/json"}
+    path="/cube/sandbox"
+    if key:
+        header.update({"Idempotency-Key":key,"X-Cube-Idempotency-Scope":"anonymous","X-Cube-Idempotency-Path":"/sandboxes"})
+        path+="/idempotent"
+    if barrier:
+        barrier.wait(timeout=7)
+    return master(port,"POST",path,json.dumps(req),header)
+
+
+def success(row):
+    code,sid,ms=row
+    if code!=200 or not sid:
+        raise RuntimeError(("create",code,ms))
+    return sid
+
+
+def wait_inventory(size):
+    for _ in range(80):
+        live=read_environment()-before
+        if len(live)==size:
+            return live
+        time.sleep(.25)
+    raise RuntimeError(("container count",len(live),size))
+
+
+def drop(sid):
+    assert sid in owned and sid not in deleted
+    code,_,ms=master(PORTS[0],"DELETE","/cube/sandbox/"+sid)
+    if code!=200:
+        raise RuntimeError(("delete",code))
+    assert removed(sid)
+    deleted.add(sid)
+    emit("deletion",number=len(deleted),confirmed=404,ms=ms)
+
+
+def collect(ids):
+    for sid in ids:
+        drop(sid)
+    wait_inventory(0)
+
+
+def live(sid):
+    assert sid in owned and sid not in deleted
+    sb=Sandbox.connect(sid,timeout=120,request_timeout=12)
+    assert sb.sandbox_id==sid
+    reply=sb.commands.run("printf ready",user="root",timeout=8,request_timeout=10)
+    assert reply.exit_code==0 and reply.stdout=="ready"
+    return sb
+
+
+def lost(tid,index,port,other):
+    recorded=[]
+    key="lost-"+uuid.uuid4().hex
+
+    class Lost(http.server.BaseHTTPRequestHandler):
+        def log_message(self,*args):
+            pass
+
+        def do_POST(self):
+            assert self.path=="/deliver"
+            recorded.append(create(tid,port,key))
+            self.close_connection=True
+
+    with http.server.HTTPServer(("127.0.0.1",0),Lost) as server:
+        server.timeout=65
+        worker=threading.Thread(target=server.handle_request,daemon=True)
+        worker.start()
+        caller=http.client.HTTPConnection("127.0.0.1",server.server_port,timeout=65)
+        try:
+            caller.request("POST","/deliver")
+            caller.getresponse()
+            raise RuntimeError("caller received a response")
+        except http.client.RemoteDisconnected:
+            pass
+        finally:
+            caller.close()
+            worker.join(70)
+            assert not worker.is_alive()
+    first,=recorded
+    sid=success(first)
+    assert sid not in deleted
+    initial=wait_inventory(baseline)
+    sandbox=live(sid)
+    sandbox.files.write("/tmp/token-proof",binary,user="root",request_timeout=10)
+    repeat=create(tid,other,key)
+    assert success(repeat)==sid
+    assert wait_inventory(baseline)==initial
+    second=live(sid)
+    assert bytes(second.files.read("/tmp/token-proof",format="bytes",user="root",request_timeout=12))==binary
+    wrong=create(tid,other,key,121)
+    assert wrong[0]==130650 and wait_inventory(baseline)==initial
+    collect([sid])
+    stale=create(tid,other,key)
+    assert success(stale)==sid
+    assert removed(sid) and wait_inventory(0)==set()
+    emit("response_lost",width=index,create_ms=first[2],replay_ms=repeat[2],same_identity=True,
+         content=True,mismatch=wrong[0],after_delete_code=stale[0],after_delete_get=404,remaining=0)
+
+
+def parallel(tid,width,mode,iteration):
+    n=12 if mode=="same" else 2
+    group=threading.Barrier(n)
+    shared="group-"+uuid.uuid4().hex
+    keys=[None if mode=="plain" else shared if mode=="same" else "independent-"+uuid.uuid4().hex for _ in range(n)]
+    ports=[PORTS[(i+iteration)%width] for i in range(n)]
+    with futures.ThreadPoolExecutor(max_workers=n) as pool:
+        tasks=[pool.submit(create,tid,p,k,120,group) for p,k in zip(ports,keys)]
+        answers=[task.result() for task in tasks]
+    codes=collections.Counter(c for c,s,ms in answers)
+    ids=[s for c,s,ms in answers if c==200]
+    count=1 if mode=="same" else 2
+    emit("created",width=width,iteration=iteration,mode=mode,clients=n,codes=codes,distinct=len(set(ids)),
+         milliseconds=[t[2] for t in answers])
+    assert set(codes)<={200,130651} and (mode=="same" or len(ids)==2)
+    assert len(set(ids))==count and not deleted.intersection(ids)
+    initial=wait_inventory(count*baseline)
+    for sid in sorted(set(ids)):
+        live(sid)
+    retries=[]
+    if mode!="plain":
+        for i,key in enumerate(keys[:count]):
+            replay=create(tid,PORTS[(i+iteration+1)%width],key)
+            assert success(replay)==ids[i]
+            retries.append(replay[2])
+        assert wait_inventory(count*baseline)==initial
+    collect(sorted(set(ids)))
+    emit("verified",width=width,mode=mode,iteration=iteration,commands=count,replay_ms=retries,remaining=0)
+
+
+def cleanup():
+    for sid in sorted(owned-deleted):
+        try:
+            drop(sid)
+        except Exception as ex:
+            emit("cleanup_exception",resource="guest",name=type(ex).__name__)
+            try:
+                Sandbox.kill(sid,request_timeout=10)
+                if removed(sid):
+                    deleted.add(sid)
+            except Exception:
+                emit("fallback_cleanup_exception")
+    for tid in list(templates):
+        try:
+            delete_template(tid)
+        except Exception as ex:
+            emit("cleanup_exception",resource="template",name=type(ex).__name__)
+    new=read_environment()-before
+    emit("cleanup",instances=len(owned-deleted),templates=len(templates),additional_containers=len(new))
+    assert not templates and owned==deleted and not new
+
+
+def run_live():
+    global baseline
+    emit("configuration",worker_count=1,active_masters=4,release=os.environ["CUBE_RELEASE"],
+         sdk=importlib.metadata.version("e2b"),base_image=image,guest_bytes=len(binary))
+    with build(1) as tid:
+        row=create(tid,PORTS[0],None)
+        sid=success(row)
+        live(sid)
+        baseline=len(read_environment()-before)
+        assert baseline>=1
+        emit("baseline",containers=baseline,create_ms=row[2])
+        collect([sid])
+        for width in (1,2,4):
+            lost(tid,width,PORTS[0],PORTS[width-1])
+            for iteration in range(2):
+                modes=["plain","unique"] if iteration==0 else ["unique","plain"]
+                for mode in [*modes,"same"]:
+                    parallel(tid,width,mode,iteration)
+        assert len(deleted)==34
+    emit("summary",sandboxes=len(owned),deleted=len(deleted),readbacks=3)
+
+
+try:
+    run_live()
+except Exception as ex:
+    if isinstance(ex,RuntimeError):
+        text=str(ex)
+        if "master HTTP" in text or text.startswith(("('create',","('delete',","('container count',")):
+            print("RESPONSE_STAGE",text[:100])
+    import traceback
+    for item in traceback.extract_tb(ex.__traceback__):
+        print("POINT",Path(item.filename).name,item.lineno,item.name)
+    raise RuntimeError(type(ex).__name__) from None
+finally:
+    cleanup()

@@ -1,0 +1,76 @@
+name: CubeMaster creation after lost HTTP responses and concurrent requests on a KVM worker
+'on':
+  push:
+    branches:
+    - validation/master-guest-79493324-a
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    if: github.repository == 'lilong555/fast-sandbox'
+    timeout-minutes: 36
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/master-kvm
+    - uses: actions/checkout@v6
+      with:
+        repository: TencentCloud/CubeSandbox
+        ref: 79493324ff2da5a01f84c66c6be23170eb1a8597
+        path: source
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.25.7
+        cache: false
+    - name: Build CubeMaster without the handler benchmark seams
+      run: bash validation/master-kvm/build.sh
+    - uses: actions/upload-artifact@v6
+      with:
+        name: master
+        path: ${{ runner.temp }}/master
+        retention-days: 2
+        if-no-files-found: error
+  snapshot:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 42
+    env:
+      CUBE_RELEASE: v0.9.1
+      TRIALS: '1'
+    defaults:
+      run:
+        working-directory: validation/cube-version
+        shell: bash
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: 'validation/cube-version
+
+          validation/master-kvm'
+    - uses: astral-sh/setup-uv@v7
+      with:
+        enable-cache: false
+    - uses: actions/download-artifact@v5
+      with:
+        name: guest-envd-musl
+        path: ${{ runner.temp }}/guest
+        repository: lilong555/fast-sandbox
+        run-id: '52590635490'
+        github-token: ${{ github.token }}
+    - uses: actions/download-artifact@v5
+      with:
+        name: master
+        path: ${{ runner.temp }}/master
+    - name: Verify and deploy the release to a single KVM worker with XFS
+      run: 'sed ''/^CUBE_PROXY_COREDNS_IMAGE=/a CUBE_PROXY_HTTPS_PORT=18443\nCUBEMASTER_HTTP_BIND=127.0.0.1'' install.sh > "$RUNNER_TEMP/deploy.sh"
+
+        bash "$RUNNER_TEMP/deploy.sh"'
+    - name: Exercise single-worker creation and replay through four CubeMaster processes
+      run: bash ../master-kvm/live.sh
+    needs:
+    - compile
