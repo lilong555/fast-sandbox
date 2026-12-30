@@ -27,8 +27,9 @@ run=swap(run,'def emit(', 'def error_code(', '''def emit(event, **info):
 
 ''')
 run=swap(run,"def trial():","def stop(proc):",Path("trial.part").read_text()+"\n\n")
-run=run.replace('"8Gi"', '"4Gi"').replace('"paired")','"timed")')
-run=run.replace('            ident = obj.get("id")','            gate(self.command, r.status, obj)\n            ident = obj.get("id")')
+run=run.replace('"8Gi"', '"4Gi"').replace('"paired")','"timed","timed30")')
+run=run.replace('            ident = obj.get("id")','            gate(self.command, r.status, obj, data)\n            ident = obj.get("id")')
+run=run.replace('if variant != "default":', 'if variant not in ("default", "timed30"):')
 run=run.replace('        phase = "cold"','        client_call(None)\n        phase = "cold"')
 run=run.replace('        print("CHECKED", json.dumps(rows), flush=True)','        emit("checked", creates=len(rows), unique=len(previous_crs))')
 run=run.replace('            print(json.dumps(row))','            row.pop("sandbox_id",None)\n            print("ADAPTER",json.dumps(row))')

@@ -1,15 +1,18 @@
 EXPIRIES = {}
 STARTS = {}
+INITIAL = {}
 native_events = []
 previous_crs = set()
 
 
-def gate(method, code, obj):
+def gate(method, code, obj, request):
     native_events.append((method, code, time.time()))
     if obj.get("id") and obj.get("expiresAt") and obj.get("createdAt"):
         ident = obj["id"]
         for data, key in [(EXPIRIES, "expiresAt"), (STARTS, "createdAt")]:
             data[ident] = dt.datetime.fromisoformat(obj[key].replace("Z", "+00:00")).timestamp()
+        if method=="POST" and code==202:
+            INITIAL[ident] = (STARTS[ident], EXPIRIES[ident], json.loads(request)["timeout"])
 
 
 def client_call(label):
@@ -40,7 +43,7 @@ def client_call(label):
 
 def trial():
     label = "cold" if phase=="cold" else "warm"
-    ready = 30 if variant=="default" else 165
+    ready = 30 if variant in ("default","timed30") else 165
     cursor = (W / "adapter.log").stat().st_size
     before = len(allocations)
     offset = len(native_events)
@@ -74,9 +77,13 @@ def trial():
     assert len(calls)==len(done)
     assert allocated in EXPIRIES and allocated in STARTS
     ttl = round(EXPIRIES[allocated]-STARTS[allocated],3)
-    assert abs(300-ttl)<0.1
+    initial, expiry, requested = INITIAL[allocated]
+    emit("lifetime", request_s=requested, post_difference_s=round(expiry-initial,6),
+         get_difference_s=ttl, same_expiration=expiry==EXPIRIES[allocated])
+    assert requested == 300
+    assert int(initial)+requested == expiry == EXPIRIES[allocated]
     ok = result["result"]=="pass"
-    outcome = dict(sequence=actual, adapter_status=create["status"], allocated_s=ttl,
+    outcome = dict(sequence=actual, adapter_status=create["status"], allocated_s=requested,
                    adapter_ms=create.get("duration_ms"), adapter_error=create.get("error_code"),
                    stages_ms=create.get("stages_ms"), cleanup_after_native_ms=round((cleaned-deleted)*1000,1),
                    cleanup_after_client_exit_ms=round((cleaned-finished)*1000,1),

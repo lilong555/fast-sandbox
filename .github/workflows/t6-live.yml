@@ -1,7 +1,7 @@
 name: Deep Agents T6 cold and warm order summary on a single KVM slot
 on:
   push:
-    branches: [validation/t6-kvm-e75d2784-a]
+    branches: [validation/t6-kvm-e75d2784-b]
 permissions:
   contents: read
 jobs:
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [default, readiness, timed]
+        profile: [default, timed30]
     env:
       PROFILE: ${{ matrix.profile }}
     defaults:

@@ -16,7 +16,7 @@ git -C "$src" checkout -q --detach "$base"
 expected=29920090fb7b1792cf2702bb29747c65da408395
 case "$PROFILE" in
     default|readiness) ;;
-    timed)
+    timed|timed30)
         git -C "$src" fetch -q --no-tags --depth=1 "$repo" "$timings" "$ancestor"
         git -C "$src" diff --binary "$ancestor" "$timings" | git -C "$src" apply --index
         expected=cb837f84bc7e2ff93f1f120b0143673b9c2d53c9
