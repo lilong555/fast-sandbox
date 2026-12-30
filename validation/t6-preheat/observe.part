@@ -1,0 +1,44 @@
+def pool_signal(tid):
+    pool = getcr("sandboxpools", "firecracker-egress-pool")
+    assert pool["spec"]["warmImages"] == [tid]
+    generation = pool["metadata"]["generation"]
+    status = pool["status"]
+    matching = [x for x in status.get("warmImages", []) if x.get("image") == tid]
+    assert len(matching) <= 1
+    image = matching[0] if matching else {}
+    conditions = {c["type"]: c["status"] for c in status["conditions"]}
+    return dict(
+        generation=generation, observed=image.get("observedGeneration"),
+        desired=image.get("desiredFastlets", 0), cached=image.get("cachedFastlets", 0),
+        pulling=image.get("pullingFastlets", 0), failed=image.get("failedFastlets", 0),
+        runtime=conditions.get("RuntimeReady"), infra=conditions.get("InfraReady"),
+        ready=status.get("readyPods", 0),
+    )
+
+
+def image_ready(s):
+    return (s["observed"] == s["generation"] and s["desired"] == s["cached"] == 1
+            and not s["failed"] and not s["pulling"] and s["ready"] == 1
+            and s["runtime"] == s["infra"] == "True")
+
+
+def observe_preheat(tid, manifest, stop_event, records):
+    previous = None
+    stamp = int((W/"pool-ready-ns").read_text())
+    while not stop_event.is_set():
+        signal = pool_signal(tid)
+        signal["manifest"] = sp.run(["sudo", "test", "-s", manifest]).returncode == 0
+        if signal != previous:
+            previous = signal
+            data = dict(signal, since_pool_ready=round((time.time_ns()-stamp)/1e9, 4))
+            emit("warm_status", **data)
+            records.append(data)
+        if image_ready(signal) and signal["manifest"]:
+            return
+        stop_event.wait(.45)
+
+
+def wait_for_image(observer, history):
+    observer.join(300)
+    if observer.is_alive() or not history or not image_ready(history[-1]) or not history[-1]["manifest"]:
+        raise RuntimeError("No matching cached template on the single ready Fastlet")
