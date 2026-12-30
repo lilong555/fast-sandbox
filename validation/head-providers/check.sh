@@ -3,14 +3,15 @@ set -euo pipefail
 git apply --index "$RUNNER_TEMP/checks/combined.diff"
 git diff --cached --check
 tree=$(git write-tree)
-test "$(git rev-parse "$tree":sdks/sandbox/go)" = 6bed10df17292bf37046d8e8d95a58cda0e160f5
-test "$tree" = 558c174bdb8d84814627aaf0122ae78758119116
-test "$(git rev-parse "$tree":components/execd)" = 3c466520179b04f250ee5cf703b8f19f6a6bfe38
+test "$(git rev-parse "$tree":sdks/sandbox/go)" = af4cedd9c163766811e84deaa4dc45f313ccff24
+test "$tree" = f3431154960d2e2806e1aef2291ca3710fad0faf
+test "$(git rev-parse "$tree":components/execd)" = ca81752a5457740cfb2b1d4248d876fa2ba1d9f2
 echo "SDK_COMBINATION $tree"
 git diff --cached --stat
 go version
 cd sdks/sandbox/go
 go test -count=1 ./...
+go test -count=1 -run "^TestWakeRetry_" -v .
 go test -count=8 -run '^(TestExecution_Text_SessionBlankLinesFromExecd|TestCodeExecutionStream|TestCodeInterpreter_ShellExitCode|TestSandboxBackgroundResultAcknowledgesStartup)' .
 go vet ./...
 go test -count=1 -v -run '^TestExecution_Text_(OverlongCommandLineFromExecd|SessionBlankLinesFromExecd)$' .

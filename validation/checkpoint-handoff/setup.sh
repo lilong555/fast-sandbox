@@ -22,16 +22,16 @@ if ! command -v mkfs.xfs; then sudo apt-get -qq -o Acquire::Retries=3 update; su
 if ! grep -qw xfs /proc/filesystems; then sudo modprobe xfs || grep -q xfs /proc/filesystems;fi
 git init -q "$OSB"
 git -C "$OSB" remote add origin https://github.com/opensandbox-group/OpenSandbox.git
-for attempt in 1 2 3; do git -C "$OSB" fetch -q --no-tags --depth 1 origin ebd63bef2f00903a5fb2655578b23d601ed850b8 && break; done
+for attempt in 1 2 3; do git -C "$OSB" fetch -q --no-tags --depth 1 origin cc7cb7c81c1129d1457476ae9283b232f98af67b && break; done
 git -C "$OSB" checkout --detach -q FETCH_HEAD
 git -C "$OSB" rev-parse HEAD |tee "$E/opensandbox"
-grep -Fx "commit: 6da66ee817b92520bd458900feaae77d25fc852e" "$OSB/manifests/third-party/fast-sandbox.commit"
+grep -Fx "commit: a44f95ba986f14dddc9fa0b7089334b8637c4b5d" "$OSB/manifests/third-party/fast-sandbox.commit"
 git -C "$OSB" show HEAD:scripts/fast-sandbox-env/integration-env.sh >"$W/before.sh"
 git -C "$OSB" apply --index "$FIX"
 git -C "$OSB" diff --cached --check
 git -C "$OSB" diff --cached --stat
 git -C "$OSB" write-tree | tee "$E/tested-tree"
-test "$(cat "$E/tested-tree")" = 95a0fbf69930ab83bb09e145ba33a7a4d9991143
+test "$(cat "$E/tested-tree")" = 0ce7403e5223adbd979f0dbe84de5c26c6ef9e20
 python3 -B -m unittest discover -s "$OSB/scripts/fast-sandbox-env/tests" -p test_latency_evidence.py
 uv venv --python 3.12 "$W/venv"
 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_OPENSANDBOX=1.3.1 uv pip install --python "$W/venv/bin/python" "$OSB/cli" "$OSB/sdks/sandbox/python"
@@ -52,7 +52,7 @@ bash "$START" up >"$W/start.log" 2>&1 || {
   exit 1
 }
 git -C "$FSB_DIR" rev-parse HEAD |tee "$E/fast-sandbox"
-test "$(cat "$E/fast-sandbox")" = 6da66ee817b92520bd458900feaae77d25fc852e
+test "$(cat "$E/fast-sandbox")" = a44f95ba986f14dddc9fa0b7089334b8637c4b5d
 df -h / /var/lib/fast-sandbox
 kubectl -n opensandbox-dataplane get sandboxpool -o custom-columns=NAME:.metadata.name,MAX:.spec.maxSandboxesPerPod
 kubectl -n opensandbox-dataplane get sandboxtemplate -o custom-columns=NAME:.metadata.name,STATUS:.status.phase
