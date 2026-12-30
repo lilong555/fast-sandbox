@@ -51,11 +51,27 @@ if [[ "$VARIANT" = paired || "$VARIANT" = peer ]];then
         echo "$(ref .join_sha256)  $d/join.diff" |sha256sum -c -
         git apply --index "$d/join.diff"
         test "$(git write-tree)" = "$(ref .paired)"
+        echo "JOIN_COMPATIBILITY $(git write-tree)"
+        echo "$(ref .setup_sha256)  $d/strict-tests.diff" |sha256sum -c -
+        git apply --index "$d/strict-tests.diff"
+        test "$(git write-tree)" = "$(ref .with_test_setup)"
         cargo test --locked -p microsandbox-network -- --test-threads=4 >"$RUNNER_TEMP/tests" 2>&1 || { tail -50 "$RUNNER_TEMP/tests"; exit 2; }
         grep 'test result:' "$RUNNER_TEMP/tests"
     else
         test "$(git write-tree)" = "$(ref .peer_only)"
     fi
+fi
+if [[ "$VARIANT" = solo ]];then
+  echo "TLS_DNS_PR $current"
+  cargo test --locked -p microsandbox-network -- --test-threads=4 >"$RUNNER_TEMP/tests" 2>&1 || { tail -60 "$RUNNER_TEMP/tests"; exit 2; }
+  grep 'test result:' "$RUNNER_TEMP/tests"
+fi
+if [[ "$VARIANT" = solo || "$VARIANT" = paired ]];then
+  cargo clippy --locked -p microsandbox-network --all-targets -- -D warnings >"$RUNNER_TEMP/lint" 2>&1 || { tail -50 "$RUNNER_TEMP/lint";exit 13; }
+  echo 'CLIPPY_PASSED'
+  cargo check --locked -p microsandbox-network --no-default-features --features intercept-identity
+  cargo fmt --check -p microsandbox-network
+  echo 'NETWORK_FMT_CHECK_OK'
 fi
 git diff --cached --check
 echo "VERIFIED_TREE $(git write-tree)"
@@ -78,7 +94,7 @@ bin=$(jq -r 'select(.reason=="compiler-artifact" and .executable!=null and .targ
 test -x "$bin"
 "$bin" --list |grep 'bun_client_reconnects'
 cases='short long'
-if [[ "$VARIANT" = solo || "$VARIANT" = paired || "$VARIANT" = peer ]];then cases+=' rotate';fi
+cases+=' rotate'
 if [[ "$VARIANT" = paired || "$VARIANT" = peer ]];then cases+=' rotategrace';fi
 for kind in $cases;do
     tmp=$(mktemp -d "$RUNNER_TEMP/cache.XXXXXXXX")

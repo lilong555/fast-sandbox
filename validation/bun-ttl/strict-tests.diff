@@ -1,0 +1,35 @@
+diff --git a/crates/network/lib/engine/dns/forwarder.rs b/crates/network/lib/engine/dns/forwarder.rs
+index df4f1cc28d826b2ecc43bc342a1c10809f750ddb..e2bf652ff7cd6475623b44f8f0b3439f62af87c4 100644
+--- a/crates/network/lib/engine/dns/forwarder.rs
++++ b/crates/network/lib/engine/dns/forwarder.rs
+@@ -2404,7 +2404,12 @@ mod tests {
+             let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+             let address = udp.local_addr().unwrap();
+             let tcp = tokio::net::TcpListener::bind(address).await.unwrap();
+-            let forwarder = forwarder_over(&[address]).await;
++            let mut forwarder = forwarder_over(&[address]).await;
++            Arc::get_mut(&mut forwarder).unwrap().shared = Arc::new(
++                SharedState::builder(4)
++                    .revalidation_grace(Duration::ZERO)
++                    .build(),
++            );
+             let shared = forwarder.shared.clone();
+             let target = Ipv4Addr::new(198, 51, 100, 23);
+             let server = tokio::spawn(async move {
+diff --git a/crates/network/lib/engine/tls/proxy.rs b/crates/network/lib/engine/tls/proxy.rs
+index 8bac431089ea9a02c31e8cea65bc78d78db31b4d..3fac10477a40d0dc360cabb5fae098d60f98daad 100644
+--- a/crates/network/lib/engine/tls/proxy.rs
++++ b/crates/network/lib/engine/tls/proxy.rs
+@@ -1101,7 +1101,11 @@ mod tests {
+                             .unwrap();
+                     }
+                 });
+-                let shared = Arc::new(SharedState::new(8));
++                let shared = Arc::new(
++                    SharedState::builder(8)
++                        .revalidation_grace(Duration::ZERO)
++                        .build(),
++                );
+                 shared.cache_resolved_hostname(
+                     "example.com",
+                     ResolvedHostnameFamily::Ipv4,

@@ -2,7 +2,7 @@ name: Guest DNS lifetime, Bun TCP reconnects and the TLS secret relay
 'on':
   push:
     branches:
-    - validation/guest-dns-ttl-a
+    - validation/guest-dns-ttl-b
 permissions:
   contents: read
 jobs:
@@ -21,10 +21,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-        - variant: tag
-          ref: 0d33a45a4f2aaea690da2aeef0d5b8a81317dbd0
+        - variant: main
+          ref: efb2f8d40d25db7ce7498a56cae6b3cd4f94c04f
+        - variant: solo
+          ref: efb2f8d40d25db7ce7498a56cae6b3cd4f94c04f
+        - variant: peer
+          ref: efb2f8d40d25db7ce7498a56cae6b3cd4f94c04f
         - variant: paired
-          ref: 2eb80f4043f273e0c46b5a0fe3fea5a5d2dc14d1
+          ref: efb2f8d40d25db7ce7498a56cae6b3cd4f94c04f
     steps:
     - uses: actions/checkout@v6
       with:
