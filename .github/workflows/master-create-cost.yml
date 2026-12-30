@@ -1,0 +1,44 @@
+name: Create coordination overhead across 1, 2 and 4 handler processes with a shared database
+'on':
+  push:
+    branches:
+    - validation/master-create-load-a
+permissions:
+  contents: read
+jobs:
+  measure:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 36
+    strategy:
+      fail-fast: false
+      matrix:
+        db:
+        - mysql
+        - postgres
+    env:
+      DIALECT: ${{ matrix.db }}
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/master-create-cost
+    - uses: actions/checkout@v6
+      with:
+        repository: TencentCloud/CubeSandbox
+        ref: 79493324ff2da5a01f84c66c6be23170eb1a8597
+        path: source
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.25.7
+        cache: false
+    - name: Run the original migration tests, then measure isolated CubeMaster handlers with bounded loopback node service
+      run: bash validation/master-create-cost/run.sh
+    - uses: actions/upload-artifact@v6
+      if: always()
+      with:
+        name: latencies-${{ matrix.db }}
+        path: ${{ runner.temp }}/data/
+        retention-days: 5
+        if-no-files-found: warn
