@@ -1,0 +1,102 @@
+name: Measure the first version-probe stdout read at CubeShim on fresh KVM templates
+'on':
+  push:
+    branches:
+    - validation/cube-guest-first-read-a
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    if: github.repository == 'lilong555/fast-sandbox'
+    timeout-minutes: 50
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/cube-first-read
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        path: source
+        repository: TencentCloud/CubeSandbox
+        ref: 2e20c5e33cfc72febb80987eec03efe5af328c34
+        sparse-checkout: 'CubeShim
+
+          hypervisor'
+    - name: Build a read-only observer against the v0.9.0 shim sources
+      run: bash validation/cube-first-read/build.sh
+    - uses: actions/upload-artifact@v6
+      with:
+        name: relay
+        path: ${{ runner.temp }}/relay
+        retention-days: 2
+        if-no-files-found: error
+  snapshot:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 42
+    env:
+      CUBE_RELEASE: v0.9.0
+      TRIALS: '24'
+      PATH_CASE: ${{ matrix.mode }}
+    defaults:
+      run:
+        working-directory: validation/cube-version
+        shell: bash
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: 'validation/cube-version
+
+          validation/cube-drain
+
+          validation/cube-first-read'
+    - uses: astral-sh/setup-uv@v7
+      with:
+        enable-cache: false
+    - uses: actions/download-artifact@v5
+      with:
+        name: guest-envd-musl
+        path: ${{ runner.temp }}/guest
+        repository: lilong555/fast-sandbox
+        run-id: '52590635490'
+        github-token: ${{ github.token }}
+    - uses: actions/download-artifact@v5
+      with:
+        name: version-observer
+        path: ${{ runner.temp }}/observer
+        repository: lilong555/fast-sandbox
+        run-id: '52594271061'
+        github-token: ${{ github.token }}
+      if: matrix.mode == 'drain'
+    - uses: actions/download-artifact@v5
+      with:
+        name: relay
+        path: ${{ runner.temp }}/relay
+    - name: Verify and deploy the release to a single KVM worker with XFS
+      run: 'sed ''/^CUBE_PROXY_COREDNS_IMAGE=/a CUBE_PROXY_HTTPS_PORT=18443'' install.sh > "$RUNNER_TEMP/deploy.sh"
+
+        bash "$RUNNER_TEMP/deploy.sh"'
+    - name: Check each AppSnapshot and exercise the SDK on every derived instance
+      run: bash ../cube-first-read/run.sh
+    - name: Check version collection and runtime cleanup
+      run: bash observe.sh
+      if: always()
+    - uses: actions/upload-artifact@v6
+      if: always()
+      with:
+        name: first-read-${{ matrix.mode }}
+        path: ${{ runner.temp }}/record
+        retention-days: 5
+        if-no-files-found: warn
+    needs:
+    - compile
+    strategy:
+      fail-fast: false
+      matrix:
+        mode:
+        - release
+        - drain
