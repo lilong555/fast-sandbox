@@ -1,0 +1,14 @@
+{
+  "base": "5319e4467cbac041e1359ff377f3e60b175c3eb3",
+  "source": "hypervisor/arch/src/x86_64/mod.rs",
+  "before": {
+    "tree": "0b6b2eaae213a9f174e090cf1e125fdcf976a44a",
+    "file": "958d6f58bbe6c6909d429d7c805ced5baaca00ce",
+    "sha256": "23c22fa3d101c82744fa859da005df57dc009d98f51dca4ce5b190d1180e8c7f"
+  },
+  "after": {
+    "tree": "026d4f1331abe990e6c16908856495bb2d570c26",
+    "file": "b0e5e24a76404043ff17cdba2d99ffd8091e77d2",
+    "sha256": "dfdf3285edbc635819591f95f8293bc5b3f7308805fbfb891a5d2fb976d1a134"
+  }
+}

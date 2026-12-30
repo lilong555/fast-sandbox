@@ -1,0 +1,37 @@
+diff --git a/hypervisor/arch/src/x86_64/mod.rs b/hypervisor/arch/src/x86_64/mod.rs
+index 07cf169f9b4ed209ad585c32a660c49658d40a3a..958d6f58bbe6c6909d429d7c805ced5baaca00ce 100644
+--- a/hypervisor/arch/src/x86_64/mod.rs
++++ b/hypervisor/arch/src/x86_64/mod.rs
+@@ -1262,6 +1262,32 @@ fn update_cpuid_sgx(
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn test_cpuid_topology_basic_limit() {
++        for max_leaf in [0x10, 0x1e, 0x1f, 0x20] {
++            let mut cpuid = vec![CpuIdEntry {
++                function: 0,
++                eax: max_leaf,
++                ..Default::default()
++            }];
++            update_cpuid_topology(&mut cpuid, 2, 4, 1);
++
++            let levels = |leaf| {
++                cpuid
++                    .iter()
++                    .filter(|e| e.function == leaf)
++                    .map(|e| (e.index, e.ebx))
++                    .collect::<Vec<_>>()
++            };
++            assert_eq!(levels(0xb), [(0, 2), (1, 8)]);
++            if max_leaf < 0x1f {
++                assert!(levels(0x1f).is_empty());
++            } else {
++                assert_eq!(levels(0x1f), [(0, 2), (1, 8), (2, 8)]);
++            }
++        }
++    }
++
+     #[test]
+     fn regions_lt_4gb() {
+         let regions = arch_memory_regions(1 << 29);

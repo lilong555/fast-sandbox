@@ -21,18 +21,21 @@ int main(void) {
     }
     close(kvm);
     assert(cpu->nent > 0 && cpu->nent <= capacity);
-    unsigned b = 0, f = 0, brand = 0;
+    unsigned b = 0, f = 0, brand = 0, basic = 0;
     for (unsigned i = 0; i < cpu->nent; ++i) {
         const struct kvm_cpuid_entry2 *e = &cpu->entries[i];
+        if (e->function == 0) basic = e->eax;
         if (e->function == 0xb && e->index < 2) b |= 1u << e->index;
         if (e->function == 0x1f && e->index < 3) f |= 1u << e->index;
         if (e->function >= 0x80000002 && e->function <= 0x80000004) ++brand;
     }
     const unsigned added = 5 - __builtin_popcount(b) - __builtin_popcount(f);
     const unsigned plain = cpu->nent + 3 - brand;
+    assert(basic);
+    const unsigned adjusted = plain + added - (basic < 0x1f ? 3 - __builtin_popcount(f) : 0);
     printf("TOPOLOGY {\"kvm\":%u,\"brand\":%u,\"mask_b\":%u,\"mask_1f\":%u,"
-           "\"added\":%u,\"plain\":%u,\"configured\":%u}\n",
-           cpu->nent, brand, b, f, added, plain, plain + added);
+           "\"added\":%u,\"plain\":%u,\"configured\":%u,\"max_basic\":%u,\"adjusted\":%u}\n",
+           cpu->nent, brand, b, f, added, plain, plain + added, basic, adjusted);
     free(cpu);
     return 0;
 }

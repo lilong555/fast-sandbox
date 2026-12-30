@@ -1,38 +1,16 @@
-name: CubeSandbox KVM CPU topology compatibility on Linux x86_64
-'on':
-  push:
-    branches:
-    - validation/cube-topology-5319e446-a
-permissions:
-  contents: read
+name: CubeSandbox KVM advertised topology limit, guest launch and restore
 jobs:
-  measure:
-    runs-on: ubuntu-24.04
-    if: github.repository == 'lilong555/fast-sandbox'
-    strategy:
-      fail-fast: false
-      matrix:
-        host:
-        - 1
-        - 2
-        - 3
-    timeout-minutes: 4
-    steps:
-    - &id001
-      uses: actions/checkout@v6
-      with:
-        persist-credentials: false
-        sparse-checkout: 'validation/cube-topology
-
-          validation/cube-overlay'
-    - name: Count KVM's supported entries and topology additions
-      run: bash validation/cube-topology/count.sh
   build:
     runs-on: ubuntu-24.04
     if: github.repository == 'lilong555/fast-sandbox'
     timeout-minutes: 50
     steps:
-    - *id001
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: 'validation/cube-topology
+
+          validation/cube-overlay'
     - uses: actions/checkout@v6
       with:
         persist-credentials: false
@@ -42,8 +20,8 @@ jobs:
         sparse-checkout: 'CubeShim
 
           hypervisor'
-    - name: Check the two dependency pairs on the pinned source
-      run: bash validation/cube-topology/build.sh d25891ccfc3dbbf3ab8d4fd29c202113d0c857ba 148651e3452e8bd876ec6d5a93d713b5b5c14ca22705757a225e875be96817ad
+    - name: Build the VMM with and without the topology limit and test the guest-facing CPU description
+      run: bash validation/cube-topology/limits.sh
     - uses: actions/upload-artifact@v6
       with:
         name: cpu-tools
@@ -58,3 +36,9 @@ jobs:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'
       RUSTUP_TOOLCHAIN: 1.77.2
+'on':
+  push:
+    branches:
+    - validation/cube-topology-5319e446-b
+permissions:
+  contents: read

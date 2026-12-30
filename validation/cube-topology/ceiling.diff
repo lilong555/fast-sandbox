@@ -1,0 +1,50 @@
+diff --git a/hypervisor/arch/src/x86_64/mod.rs b/hypervisor/arch/src/x86_64/mod.rs
+index 07cf169f9b4ed209ad585c32a660c49658d40a3a..b0e5e24a76404043ff17cdba2d99ffd8091e77d2 100644
+--- a/hypervisor/arch/src/x86_64/mod.rs
++++ b/hypervisor/arch/src/x86_64/mod.rs
+@@ -1177,6 +1177,12 @@ fn update_cpuid_topology(
+     );
+     CpuidPatch::set_cpuid_reg(cpuid, 0xb, Some(1), CpuidReg::ECX, 2 << 8);
+ 
++    // CPUID.0:EAX bounds the basic leaves visible to the guest. Adding
++    // unadvertised subleaves can overflow the KVM CPUID entry buffer.
++    if cpuid.iter().any(|e| e.function == 0 && e.eax < 0x1f) {
++        return;
++    }
++
+     // CPU Topology leaf 0x1f
+     CpuidPatch::set_cpuid_reg(cpuid, 0x1f, Some(0), CpuidReg::EAX, thread_width);
+     CpuidPatch::set_cpuid_reg(
+@@ -1262,6 +1268,32 @@ fn update_cpuid_sgx(
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn test_cpuid_topology_basic_limit() {
++        for max_leaf in [0x10, 0x1e, 0x1f, 0x20] {
++            let mut cpuid = vec![CpuIdEntry {
++                function: 0,
++                eax: max_leaf,
++                ..Default::default()
++            }];
++            update_cpuid_topology(&mut cpuid, 2, 4, 1);
++
++            let levels = |leaf| {
++                cpuid
++                    .iter()
++                    .filter(|e| e.function == leaf)
++                    .map(|e| (e.index, e.ebx))
++                    .collect::<Vec<_>>()
++            };
++            assert_eq!(levels(0xb), [(0, 2), (1, 8)]);
++            if max_leaf < 0x1f {
++                assert!(levels(0x1f).is_empty());
++            } else {
++                assert_eq!(levels(0x1f), [(0, 2), (1, 8), (2, 8)]);
++            }
++        }
++    }
++
+     #[test]
+     fn regions_lt_4gb() {
+         let regions = arch_memory_regions(1 << 29);
