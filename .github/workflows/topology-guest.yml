@@ -1,0 +1,36 @@
+name: Check CubeSandbox vCPU topology in KVM with a pinned workload
+'on':
+  push:
+    branches:
+    - validation/topology-guest-5319e446-a
+permissions:
+  contents: read
+  actions: read
+jobs:
+  guests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    if: github.repository == 'lilong555/fast-sandbox'
+    strategy:
+      fail-fast: false
+      matrix:
+        case:
+        - 1
+        - 2
+        - 3
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: 'validation/cube-overlay
+
+          validation/cube-topology'
+    - uses: actions/download-artifact@v5
+      with:
+        name: cpu-tools
+        path: ${{ runner.temp }}/tools
+        repository: lilong555/fast-sandbox
+        run-id: '52760144068'
+        github-token: ${{ github.token }}
+    - name: Boot stock and candidate guests and verify snapshot interoperability
+      run: bash validation/cube-topology/vm.sh
