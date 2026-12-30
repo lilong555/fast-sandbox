@@ -1,0 +1,24 @@
+{
+  "previous": "8aa38cbe4561a1358fa2e085eb572d3f937077af",
+  "base": "b140048b69b04833d935743ab80e19709c719137",
+  "pulls": {
+    "2571": "57d4e4a0334e3811486d03be2116fa0036eb4a96",
+    "2646": "4626f2cbff2c7742d9091a043abfe82c1dbc33b0"
+  },
+  "pr_base": "691ad4110ceb31a18d7d161a6effc1a24dce224c",
+  "own_base": "fc1fc8199862513e767d72be0546c323184c8038",
+  "trees": {
+    "solo": "001a9eb304ebf9908c94046fd89817966227d4f3",
+    "pair": "b423653962d339ec2751bcaa9e4f3894415db37f",
+    "combined": "8f99c9d00d91dd9514ac4c99cbca8212d03798cc"
+  },
+  "isolated": "12b573103c03014b753748d1bdf6265b6d9720f7",
+  "overlap": [
+    "extensions/controllers/sandboxwarmpool_controller.go"
+  ],
+  "sha256": {
+    "solo.diff": "6a3de6f2363b4c9b68cf7f1b8a7d2e0ce20be1bc22a4b6cb46e35372d4873d42",
+    "rollout.diff": "754e8578c7371b399f5b8ff104b9d1ee5ab1f963ddcf2cdf6c5dc20edfa7e346",
+    "orphans.diff": "bd87fa9de96fc8c7fb8d53eb568d7729be136dadb4493c949c61cbd938bb3b13"
+  }
+}
