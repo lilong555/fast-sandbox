@@ -5,6 +5,7 @@ test "$RUNNER_ENVIRONMENT" = github-hosted
 test -c /dev/kvm
 test "$CUBE_RELEASE" = v0.9.1
 unset GH_TOKEN GITHUB_TOKEN
+lscpu | grep -E "Vendor ID:|Model name:"
 ( cd "$RUNNER_TEMP/master" && sha256sum -c master.sha256 )
 root=/usr/local/services/cubetoolbox
 bin="$root/CubeMaster/bin/cubemaster"
@@ -103,6 +104,7 @@ for k in 1 2 3; do
 done
 echo FOUR_IDENTICAL_BINARY_PROCESSES
 cd "$GITHUB_WORKSPACE/validation/cube-version"
+echo "bbf99c001e202261a1ba19d86d89544fa0b3bf58f9cf733eb92581de8b7d8b27  $RUNNER_TEMP/master/cubemaster" | sha256sum -c -
 python3 ../master-kvm/prepare.py
 bash run.sh
 test -z "$(sudo "$cli" containerd-ctr containers list -q)"
