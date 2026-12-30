@@ -2,69 +2,11 @@ name: Order guest WaitProcess, terminal cleanup, removal and first ReadStdout on
 'on':
   push:
     branches:
-    - validation/cube-rpc-sequence-a
+    - validation/cube-rpc-sequence-b
 permissions:
   contents: read
   actions: read
 jobs:
-  shim:
-    runs-on: ubuntu-24.04
-    if: github.repository == 'lilong555/fast-sandbox'
-    timeout-minutes: 50
-    steps:
-    - uses: actions/checkout@v6
-      with:
-        persist-credentials: false
-        sparse-checkout: 'validation/cube-first-read
-
-          validation/cube-rpc-clock'
-    - uses: actions/checkout@v6
-      with:
-        persist-credentials: false
-        path: source
-        repository: TencentCloud/CubeSandbox
-        ref: 2e20c5e33cfc72febb80987eec03efe5af328c34
-        sparse-checkout: 'CubeShim
-
-          hypervisor'
-    - name: Keep only numeric event tickets for the first lookup failure
-      run: bash validation/cube-rpc-clock/build-shim.sh
-    - uses: actions/upload-artifact@v6
-      with:
-        name: relay
-        path: ${{ runner.temp }}/relay
-        retention-days: 2
-        if-no-files-found: error
-  guest:
-    runs-on: ubuntu-24.04
-    if: github.repository == 'lilong555/fast-sandbox'
-    timeout-minutes: 50
-    steps:
-    - uses: actions/checkout@v6
-      with:
-        persist-credentials: false
-        sparse-checkout: 'validation/cube-first-read
-
-          validation/cube-rpc-clock'
-    - uses: actions/checkout@v6
-      with:
-        persist-credentials: false
-        path: source
-        repository: TencentCloud/CubeSandbox
-        ref: 2e20c5e33cfc72febb80987eec03efe5af328c34
-        sparse-checkout: 'agent
-
-          CubeShim/scripts
-
-          deploy/one-click'
-    - name: Package a guest that tags internal probe lookup errors with event order
-      run: bash validation/cube-rpc-clock/build-agent.sh
-    - uses: actions/upload-artifact@v6
-      with:
-        name: agent-probe
-        path: ${{ runner.temp }}/agent-probe
-        retention-days: 2
-        if-no-files-found: error
   snapshot:
     if: github.repository == 'lilong555/fast-sandbox'
     runs-on: ubuntu-24.04
@@ -110,10 +52,16 @@ jobs:
       with:
         name: relay
         path: ${{ runner.temp }}/relay
+        run-id: '52647533413'
+        repository: lilong555/fast-sandbox
+        github-token: ${{ github.token }}
     - uses: actions/download-artifact@v5
       with:
         name: agent-probe
         path: ${{ runner.temp }}/agent-probe
+        run-id: '52647533413'
+        repository: lilong555/fast-sandbox
+        github-token: ${{ github.token }}
     - name: Verify and deploy the release to a single KVM worker with XFS
       run: 'lscpu | grep -E "Vendor ID:|Model name:|Hypervisor vendor:|Virtualization type:"
 
@@ -122,8 +70,10 @@ jobs:
         sed ''/^CUBE_PROXY_COREDNS_IMAGE=/a CUBE_PROXY_HTTPS_PORT=18443'' install.sh > "$RUNNER_TEMP/deploy.sh"
 
         bash "$RUNNER_TEMP/deploy.sh"'
-    - name: Match guest order and first read to the final template version
+    - name: Build 24 independent templates and compare read result with version metadata before any restore
       run: 'sed -i ''s/safe\[-3:\])\[:480\]/safe[-3:])[:1024]/'' exercise.py
+
+        python3 ../cube-rpc-clock/probe-only.py
 
         git diff -- exercise.py
 
@@ -138,12 +88,10 @@ jobs:
         path: ${{ runner.temp }}/record
         retention-days: 5
         if-no-files-found: warn
-    needs:
-    - shim
-    - guest
     strategy:
       fail-fast: false
       matrix:
         mode:
         - release
         - drain
+    name: Template builds (${{ matrix.mode }})
