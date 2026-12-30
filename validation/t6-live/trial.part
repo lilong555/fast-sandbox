@@ -1,0 +1,99 @@
+EXPIRIES = {}
+STARTS = {}
+native_events = []
+previous_crs = set()
+
+
+def gate(method, code, obj):
+    native_events.append((method, code, time.time()))
+    if obj.get("id") and obj.get("expiresAt") and obj.get("createdAt"):
+        ident = obj["id"]
+        for data, key in [(EXPIRIES, "expiresAt"), (STARTS, "createdAt")]:
+            data[ident] = dt.datetime.fromisoformat(obj[key].replace("Z", "+00:00")).timestamp()
+
+
+def client_call(label):
+    env = {
+        "HOME": str(W),
+        "PATH": os.environ["PATH"],
+        "LANG": "C.UTF-8",
+        "T6_API_KEY": os.environ["SHIM_API_KEY"],
+        "T6_TEMPLATE": "base",
+        "T6_API_URL": "http://127.0.0.1:24981/compat/e2b",
+        "T6_ROUTER_URL": "http://127.0.0.1:24982",
+        "T6_WORKDIR": "/home/ubuntu",
+        "NO_PROXY": "127.0.0.1,localhost,::1",
+    }
+    exe = W.parent / "client" / "bin" / "python"
+    result = sp.run([exe, "orders.py", *(["--run", label] if label else [])],
+                    cwd=W.parent / "t6-client", env=env, capture_output=True, timeout=245)
+    if not result.stdout.strip():
+        raise RuntimeError("client output missing")
+    doc = json.loads(result.stdout)
+    assert doc["scenario"]=="T6" and doc["versions"]["e2b"]=="2.62.1"
+    assert (result.returncode, doc["result"]) in [(0,"ready"),(0,"pass"),(1,"fail")]
+    if not label:
+        assert doc["result"]=="ready"
+        emit("preflight", versions=doc["versions"])
+    return doc
+
+
+def trial():
+    label = "cold" if phase=="cold" else "warm"
+    ready = 30 if variant=="default" else 165
+    cursor = (W / "adapter.log").stat().st_size
+    before = len(allocations)
+    offset = len(native_events)
+    key = hashlib.sha256(template_file.read_text().encode()).hexdigest()
+    present = sp.run(["sudo","test","-s",state_root / "images" / key / "manifest.json"]).returncode == 0
+    assert present == (label=="warm")
+    emit("state", cached=present, sdk_request_s=60, readiness_s=ready, lifetime_s=300, retries=0)
+    result = None
+    try:
+        result = client_call(label)
+        finished = time.time()
+        emit("client", **{k:result[k] for k in ("versions","started_utc","state","result","ms","command_exit","delete","summary","failure","delete_failure") if k in result})
+    finally:
+        assert len(allocations)==before+1
+        allocated = allocations[-1]
+        check_gone(allocated)
+    cleaned = time.time()
+    rows = native_events[offset:]
+    assert [s for m,s,_ in rows if m=="POST"]==[202]
+    deleted, = [t for m,s,t in rows if m=="DELETE" and s==204]
+    assert sum(m=="DELETE" for m,_,_ in rows)==1
+    assert allocated in cr_uids and cr_uids[allocated] not in previous_crs
+    previous_crs.add(cr_uids[allocated])
+    raw=(W / "adapter.log").read_bytes()[cursor:].decode()
+    calls = [(m, int(t)/1e9) for m,t in re.findall(r"T6_CALL (\w+) (\d+)", raw)]
+    done = [(m, int(t)/1e9) for m,t in re.findall(r"T6_DONE (\w+) (\d+)", raw)]
+    start = dt.datetime.fromisoformat(result["started_utc"]).timestamp()
+    create_end = start + result["ms"]["create"]/1000
+    create = [e for e in parse_logs() if e["operation"]=="create"][-1]
+    actual = [m for m,t in calls]
+    assert len(calls)==len(done)
+    assert allocated in EXPIRIES and allocated in STARTS
+    ttl = round(EXPIRIES[allocated]-STARTS[allocated],3)
+    assert abs(300-ttl)<0.1
+    ok = result["result"]=="pass"
+    outcome = dict(sequence=actual, adapter_status=create["status"], allocated_s=ttl,
+                   adapter_ms=create.get("duration_ms"), adapter_error=create.get("error_code"),
+                   stages_ms=create.get("stages_ms"), cleanup_after_native_ms=round((cleaned-deleted)*1000,1),
+                   cleanup_after_client_exit_ms=round((cleaned-finished)*1000,1),
+                   native_creates=1, native_deletes=1, new_cr=True, sdk_id_matched=False)
+    if result.get("id_sha256_16"):
+        assert hashlib.sha256(allocated.encode()).hexdigest()[:16]==result["id_sha256_16"]
+        outcome.update(sdk_id_matched=True, remaining_s=round(EXPIRIES[allocated]-create_end,3),
+                       remaining_before_first_request_s=round(EXPIRIES[allocated]-calls[1][1],3) if len(calls)>1 else None)
+    emit("measured", **outcome)
+    if ok:
+        assert result["command_exit"]==0 and result["delete"]=="acknowledged"
+        assert result["summary"]==dict(paid_orders=2,total_cents=1275)
+        assert result["state"]==label and outcome["sdk_id_matched"] and create["status"]==201
+        assert actual==["create","stat","upload","command","stat","download","delete"]
+        assert abs(calls[1][1]-create_end)<1
+    else:
+        assert label=="cold" and create["status"]==503 and result["delete"]=="no_handle"
+        assert result["failure"]["step"]=="create" and actual==["create"]
+        assert create.get("native_delete") in ("accepted","confirmed","absent")
+    return ok

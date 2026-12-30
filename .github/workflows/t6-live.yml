@@ -1,0 +1,46 @@
+name: Deep Agents T6 cold and warm order summary on a single KVM slot
+on:
+  push:
+    branches: [validation/t6-kvm-e75d2784-a]
+permissions:
+  contents: read
+jobs:
+  t6:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [default, readiness, timed]
+    env:
+      PROFILE: ${{ matrix.profile }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: validation/t6-live
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            validation/t6-live
+            validation/cold-budgets
+      - uses: actions/setup-go@v6
+        with:
+          go-version: 1.26.11
+          cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Verify published T6 client and its local fixture
+        run: bash client.sh
+      - name: Compile loopback lab entrypoint with shared admission and run Go race suite
+        run: bash build.sh
+      - name: Build envd-only template and start single-node Fast Sandbox
+        run: |
+          python3 prepare.py
+          bash boots.sh
+      - name: Measure cold and warm workflow and confirm native reclamation
+        if: always()
+        run: bash probe.sh
