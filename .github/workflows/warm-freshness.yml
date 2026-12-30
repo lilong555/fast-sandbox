@@ -1,0 +1,96 @@
+name: WarmPool status immediately after an external template edit
+'on':
+  push:
+    branches:
+    - validation/warm-freshness-57d4e4a0-a
+permissions:
+  contents: read
+jobs:
+  stock:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/warm-freshness
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/warm-freshness "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: kubernetes-sigs/agent-sandbox
+        ref: 57d4e4a0334e3811486d03be2116fa0036eb4a96
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.27.4
+        cache: false
+    - name: Build the unmodified WarmPool controller at 57d4e4a0
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 57d4e4a0334e3811486d03be2116fa0036eb4a96
+
+        test "$(git write-tree)" = 12b573103c03014b753748d1bdf6265b6d9720f7
+
+        git rev-parse HEAD HEAD^{tree}
+
+        go build -o "$RUNNER_TEMP/pool" ./cmd/agent-sandbox-controller
+
+        git diff --exit-code HEAD'
+    - name: Start a single-node cluster
+      run: 'curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+
+        echo ''517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind'' | sha256sum -c -
+
+        chmod +x /tmp/kind
+
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+
+        kubectl create -f k8s/crds/
+
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+
+        docker pull --quiet busybox:1.37.0
+
+        /tmp/kind load docker-image busybox:1.37.0
+
+        sleep 35'
+    - name: Check freshness, serving versions, status preconditions and cleanup
+      run: 'set -euo pipefail
+
+        kubectl proxy --address=127.0.0.1 --port=18009 >"$RUNNER_TEMP/proxy.log" 2>&1 &
+
+        proxy=$!
+
+        trap ''kill "$proxy" 2>/dev/null || true'' EXIT
+
+        curl --retry-connrefused --retry 6 -fsS http://127.0.0.1:18009/version
+
+        python3 -u "$RUNNER_TEMP/checks/probe.py" | tee "$RUNNER_TEMP/observed.jsonl"
+
+        '
+    - uses: actions/upload-artifact@v6
+      if: always()
+      with:
+        name: observed-${{ matrix.replica }}
+        path: ${{ runner.temp }}/observed.jsonl
+        if-no-files-found: warn
+        retention-days: 3
+    - name: Diagnostics
+      if: failure()
+      run: 'kubectl get sandboxwarmpools,sandboxtemplates,sandboxclaims,sandboxes,pods -A |tail -30 || true
+
+        kubectl get events -A --sort-by=.metadata.creationTimestamp |tail -15 || true'
+    - if: always()
+      name: Remove disposable cluster
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
+    strategy:
+      fail-fast: false
+      matrix:
+        replica:
+        - 1
+        - 2
