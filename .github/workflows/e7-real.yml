@@ -1,7 +1,7 @@
 name: E7 warm SDK batches and route refresh while deleting a neighbor
 on:
   push:
-    branches: [validation/e7-workload-cc7cb7c8-a]
+    branches: [validation/e7-workload-cc7cb7c8-b]
 permissions:
   contents: read
 jobs:
@@ -9,12 +9,17 @@ jobs:
     if: github.repository == 'lilong555/fast-sandbox'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        slots: [32, 40]
     defaults:
       run:
         working-directory: validation/t6-live
         shell: bash
     env:
       PROFILE: readiness
+      E7_SLOTS: ${{ matrix.slots }}
     steps:
       - uses: actions/checkout@v6
         with:

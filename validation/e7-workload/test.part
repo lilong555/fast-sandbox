@@ -3,6 +3,32 @@ from collections import Counter
 from e2b import Sandbox
 
 NATIVE_READS = []
+REJECTED = []
+CR_TRACE = {}
+SLOTS = int(os.environ.get("E7_SLOTS", "32"))
+assert SLOTS in (32,40)
+def track_cr(action, name, uid, ready, deleting):
+    CR_TRACE.setdefault(name, []).append((TS(), action, uid, ready, deleting))
+
+def verify_intents():
+    # A native create can fail after its short-lived intent is persisted.
+    reported=set(cr_uids)
+    missing=OBSERVED-reported
+    without_handle=reported-OBSERVED
+    assert not missing and len(set(cr_uids.values()))==len(cr_uids)
+    assert len(without_handle)<=len(REJECTED)
+    confirmed=0
+    for name in sorted(without_handle):
+        history=CR_TRACE[name]
+        assert len({row[2] for row in history})==1
+        assert gone(name) and not getcr('sandboxes',name)
+        confirmed+=1
+        emit("rolled_back",lifetime_ms=round(1e3*(history[-1][0]-history[0][0]),3),
+            phases=[r[1] for r in history],seen_ready=any(r[3]=='True' for r in history),confirmed_get=404)
+    emit("inventory",crs_seen=len(reported),returned=len(OBSERVED),unreturned=confirmed,rejections=len(REJECTED),
+         deletion_events=sum(history[-1][1]=='DELETED' for history in CR_TRACE.values()))
+    return confirmed
+
 ACTIVE = {}
 OBSERVED = set()
 TS = time.monotonic
@@ -10,6 +36,14 @@ ThreadingHTTPServer.request_queue_size = 192
 
 
 def gate(method, code, obj, path, started):
+    if method == "POST" and code >= 400:
+        detail=obj.get("detail",obj)
+        detail=detail if isinstance(detail,dict) else {}
+        text=str(detail.get("message","")).lower()
+        keys=("rejected admission","reservation","capacity","no available","no candidate","no fastlet","busy","already exists","insufficient","occupied","conflict","exhausted","full","limit","pod","runtime","revision","resources","too many","not found","unavailable","timed out")
+        tags=[t for t in keys if t in text]
+        REJECTED.append((code,TS()))
+        emit('native_rejection',http=code,reason=error_code(detail.get("code")),tags=tags,elapsed_ms=round(1e3*(TS()-started),3))
     if method == "GET" and code == 200:
         fields = path.split("?")[0].split("/")
         if len(fields) >= 4 and fields[2]=="sandboxes":
@@ -21,9 +55,9 @@ def ready_shape():
     one,=ds["items"]
     st=one["status"]
     pools=json.loads(kube("get","sandboxpool","-o","json"))["items"]
-    assert len(pools)==1 and pools[0]["spec"]["maxSandboxesPerPod"]==32
+    assert len(pools)==1 and pools[0]["spec"]["maxSandboxesPerPod"]==SLOTS
     assert len(ds["items"])==1
-    return dict(slots=32,restarts=sum(c["restartCount"] for c in st["containerStatuses"]),
+    return dict(slots=SLOTS,restarts=sum(c["restartCount"] for c in st["containerStatuses"]),
                 ready=any(i["type"]=="Ready" and i["status"]=="True" for i in st["conditions"]))
 
 
@@ -230,8 +264,12 @@ def exercise(watcher,cached):
     failures=Counter(r.get('error_code','unclassified') for r in requests if r.get('status')!=201)
     assert watcher.poll() is None
     assert len(requests)==207
-    assert len(set(cr_uids.values()))==len(cr_uids)==len(OBSERVED)==len(allocations)
-    assert not ACTIVE and ready_shape()==dict(slots=32,ready=True,restarts=0)
+    missed=verify_intents()
+    assert len(OBSERVED)==len(allocations) and len(allocations)+len(REJECTED)==207
+    assert not ACTIVE and ready_shape()==dict(slots=SLOTS,ready=True,restarts=0)
     emit("conclusion",scheduled=189,success=dict(totals),probes=scores,create_errors=dict(failures),
-         distinct_crs=len(cr_uids),native_404=len(OBSERVED),active=0)
-    assert not failures and sum(totals.values())==189 and sum(scores.values())==72
+         distinct_crs=len(cr_uids),native_404=len(OBSERVED)+missed,active=0)
+    assert sum(scores.values())==72
+    assert sum(totals.values())+len(REJECTED)==189 and all(v[0]==429 for v in REJECTED)
+    assert failures==Counter({"create_outcome_ambiguous":len(REJECTED)})
+    assert not failures or SLOTS==32

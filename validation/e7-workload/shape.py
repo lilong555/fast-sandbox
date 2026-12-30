@@ -1,6 +1,7 @@
 """Prepare the pinned private KVM entrypoint for the warm E7 workload."""
 from pathlib import Path
 import subprocess as sp
+import os
 
 run=Path("run.py").read_text()
 part=Path("../e7-workload/test.part").read_text()
@@ -28,11 +29,15 @@ run=run.replace('"T6"','"E7"').replace('mode="timed" if timed else "split"','mod
 run=run.replace('if event not in ("native","cr")','if event not in ("native","cr","native_error")')
 run=run.replace('"4Gi"', '"2Gi"')
 assert 'gate(self.command, r.status, obj, self.path, start)' in run
+run=run.replace("        cr_uids[name] = uid","        track_cr(action, name, uid, ready, deleting)"+chr(10)+"        cr_uids[name] = uid")
+assert run.count("track_cr(")==2
 compile(run,"run.py","exec")
 Path("run.py").write_text(run)
 boot=Path("boots.sh").read_text()
 assert boot.count("MAX_SANDBOXES_PER_POD=1 ")==1
-boot=boot.replace("MAX_SANDBOXES_PER_POD=1 ", "XFS_SIZE=168G MAX_SANDBOXES_PER_POD=32 ")
+size=int(os.environ["E7_SLOTS"])
+assert size in (32,40)
+boot=boot.replace("MAX_SANDBOXES_PER_POD=1 ", f"XFS_SIZE=192G MAX_SANDBOXES_PER_POD={size} ")
 boot=boot.replace('export GOTOOLCHAIN=go1.26.11','export GOTOOLCHAIN=go1.26.11')
 sp.run(['bash','-n'],input=boot,text=True,check=True)
 Path('boots.sh').write_text(boot)
