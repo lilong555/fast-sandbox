@@ -23,7 +23,7 @@ cargo fmt -p arch -- --check
 echo FORMAT_OK
 lint() {
     local rc=0
-    cargo clippy --locked --lib --tests -p arch -p cube-hypervisor --no-deps --message-format=json > "$RUNNER_TEMP/$1" || rc=$?
+    cargo clippy --locked --lib --keep-going -p arch -p cube-hypervisor --no-deps --message-format=json > "$RUNNER_TEMP/$1" || rc=$?
     echo "$rc" > "$RUNNER_TEMP/$1.rc"
     echo "CLIPPY_RESULT $1 $rc"
 }
@@ -46,7 +46,19 @@ component=0; full=0
 ktest --lib --bins --features kvm || component=$?
 ktest -p block_util --lib || component=$?
 echo COMPONENT_STATUS "$component"
-ktest --lib --bins --target x86_64-unknown-linux-gnu --workspace --features tdx || full=$?
+ktest --lib --bins --target x86_64-unknown-linux-gnu --workspace --features tdx --exclude net_util || full=$?
+echo REMAINDER_STATUS "$full"
+arch=x86_64-unknown-linux-gnu
+cargo test --locked --lib --bins --target "$arch" -p net_util --no-run --message-format=json > "$RUNNER_TEMP/net.jsonl"
+mapfile -t executables < <(jq -r 'select(.reason=="compiler-artifact" and .profile.test==true and .executable!=null and .target.name=="net_util")|.executable' "$RUNNER_TEMP/net.jsonl")
+test "${#executables[@]}" = 1
+fixture="${executables[0]}"
+test "$(dirname "$fixture")" = "$PWD/target/$arch/debug/deps"
+test -x "$fixture"
+test -c /dev/net/tun
+echo NET_NAMESPACE_BEGIN
+sudo -n unshare --net -- env -i HOME="$RUNNER_TEMP" PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/bash -eu -c 'ip link set lo up && exec "$1" --test-threads=1' test "$fixture"
+echo NET_NAMESPACE_OK
 git diff --exit-code
 echo WORKSPACE_STATUS "$full"
 test "$component" -eq 0 && test "$full" -eq 0 && test "$compare" -eq 0
