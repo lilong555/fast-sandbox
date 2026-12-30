@@ -82,8 +82,14 @@ begin = s.index('        phase = "cold"')
 end = s.index('        emit(\\n            "cache_state",'.replace("\\n", "\n"), begin)
 s = (
     s[:begin]
-    + """        if gate_choice == "cached":
-            wait_for_image(monitor,status_history)
+    + """        def confirm_via_api():
+            report = json.loads(sp.check_output(
+                [sys.executable,"../t6-preheat/wait_template.py",NS,"firecracker-egress-pool",tid],
+                text=True,timeout=320))
+            assert report["cached"]
+            emit("api_cache_gate", **report)
+        if gate_choice == "cached":
+            confirm_via_api()
         phase="first"
         dart()
         signal = pool_signal(tid)
@@ -95,6 +101,8 @@ s = (
         first_ok = trial()
         dart()
         emit("after_attempt", result=first_ok, cached=cached())
+        if gate_choice == "pool":
+            confirm_via_api()
         wait_for_image(monitor,status_history)
         assert image_ready(pool_signal(tid)) and cached()
 """

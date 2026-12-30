@@ -2,7 +2,7 @@ name: KVM T6 first create with asynchronous template preheat
 'on':
   push:
     branches:
-    - validation/t6-preheat-cc7cb7c8-a
+    - validation/t6-preheat-cc7cb7c8-b
 permissions:
   contents: read
 jobs:
@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         profile:
-        - default
+        - timed30
         gate:
         - pool
         - cached
@@ -44,7 +44,11 @@ jobs:
       with:
         python-version: '3.12'
     - name: Verify published T6 client and its local fixture
-      run: bash client.sh
+      run: '(cd ../t6-preheat && python3 -B -m unittest -v)
+
+        bash client.sh
+
+        '
     - name: Compile loopback lab entrypoint with shared admission and run Go race suite
       run: bash build.sh
     - name: Build envd-only template and start single-node Fast Sandbox
