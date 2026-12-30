@@ -2,37 +2,11 @@ name: Measure the first version-probe stdout read at CubeShim on fresh KVM templ
 'on':
   push:
     branches:
-    - validation/cube-guest-first-read-a
+    - validation/cube-guest-first-read-b
 permissions:
   contents: read
   actions: read
 jobs:
-  compile:
-    runs-on: ubuntu-24.04
-    if: github.repository == 'lilong555/fast-sandbox'
-    timeout-minutes: 50
-    steps:
-    - uses: actions/checkout@v6
-      with:
-        persist-credentials: false
-        sparse-checkout: validation/cube-first-read
-    - uses: actions/checkout@v6
-      with:
-        persist-credentials: false
-        path: source
-        repository: TencentCloud/CubeSandbox
-        ref: 2e20c5e33cfc72febb80987eec03efe5af328c34
-        sparse-checkout: 'CubeShim
-
-          hypervisor'
-    - name: Build a read-only observer against the v0.9.0 shim sources
-      run: bash validation/cube-first-read/build.sh
-    - uses: actions/upload-artifact@v6
-      with:
-        name: relay
-        path: ${{ runner.temp }}/relay
-        retention-days: 2
-        if-no-files-found: error
   snapshot:
     if: github.repository == 'lilong555/fast-sandbox'
     runs-on: ubuntu-24.04
@@ -76,12 +50,25 @@ jobs:
       with:
         name: relay
         path: ${{ runner.temp }}/relay
+        repository: lilong555/fast-sandbox
+        run-id: '52644590286'
+        github-token: ${{ github.token }}
     - name: Verify and deploy the release to a single KVM worker with XFS
-      run: 'sed ''/^CUBE_PROXY_COREDNS_IMAGE=/a CUBE_PROXY_HTTPS_PORT=18443'' install.sh > "$RUNNER_TEMP/deploy.sh"
+      run: 'lscpu | grep -E "Vendor ID:|Model name:|Hypervisor vendor:|Virtualization type:"
+
+        uname -rm
+
+        sed ''/^CUBE_PROXY_COREDNS_IMAGE=/a CUBE_PROXY_HTTPS_PORT=18443'' install.sh > "$RUNNER_TEMP/deploy.sh"
 
         bash "$RUNNER_TEMP/deploy.sh"'
     - name: Check each AppSnapshot and exercise the SDK on every derived instance
-      run: bash ../cube-first-read/run.sh
+      run: 'sha256sum ../cube-version/exercise.py
+
+        sed -i ''s/safe\[-3:\])\[:480\]/safe[-3:])[:1024]/'' exercise.py
+
+        git diff -- exercise.py
+
+        bash ../cube-first-read/run.sh'
     - name: Check version collection and runtime cleanup
       run: bash observe.sh
       if: always()
@@ -92,11 +79,8 @@ jobs:
         path: ${{ runner.temp }}/record
         retention-days: 5
         if-no-files-found: warn
-    needs:
-    - compile
     strategy:
       fail-fast: false
       matrix:
         mode:
-        - release
         - drain
