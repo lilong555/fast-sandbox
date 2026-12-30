@@ -2,7 +2,7 @@ name: CubeMaster creation after lost HTTP responses and concurrent requests on a
 'on':
   push:
     branches:
-    - validation/master-guest-79493324-b
+    - validation/master-guest-79493324-c
 permissions:
   contents: read
   actions: read
@@ -43,14 +43,8 @@ jobs:
         github-token: ${{ github.token }}
         run-id: '52756212822'
     - name: Verify and deploy the release to a single KVM worker with XFS
-      run: 'sed ''/^CUBE_PROXY_COREDNS_IMAGE=/a CUBE_PROXY_HTTPS_PORT=18443\nCUBEMASTER_HTTP_BIND=127.0.0.1'' install.sh > "$RUNNER_TEMP/deploy.sh"
+      run: 'sed ''/^CUBE_PROXY_COREDNS_IMAGE=/a CUBE_PROXY_HTTPS_PORT=18443'' install.sh > "$RUNNER_TEMP/deploy.sh"
 
         bash "$RUNNER_TEMP/deploy.sh"'
     - name: Exercise single-worker creation and replay through four CubeMaster processes
       run: bash ../master-kvm/live.sh
-    strategy:
-      fail-fast: false
-      matrix:
-        sample:
-        - alpha
-        - beta
