@@ -1,0 +1,58 @@
+name: OpenSandbox fixture handoff from AgentScope Go to Python
+on:
+  push:
+    branches: [validation/w3-pair-8957712c-a]
+permissions:
+  contents: read
+jobs:
+  replay:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: checks
+          persist-credentials: false
+          sparse-checkout: |
+            validation/w3-sharing
+            validation/w3-workspace
+      - uses: actions/checkout@v6
+        with:
+          path: upstream
+          repository: agentscope-ai/agentscope-go
+          ref: 8957712c2762bd5436059389c00dd0303a6ae810
+          persist-credentials: false
+          sparse-checkout: pkg/agentscope/workspace/testdata/opensandbox
+      - uses: actions/checkout@v6
+        with:
+          path: gowork
+          repository: agentscope-ai/agentscope-go
+          ref: 4db2e0d275f0b4ad0d36bc8bebb8bd5f7cad9701
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          path: pywork
+          repository: agentscope-ai/agentscope
+          ref: 818e574b50e29e6336da88c00e70a3e049cb0e19
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: 1.26.12
+          cache: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Install Python 3.11 dependencies and verify all three source commits
+        run: |
+          set -euo pipefail
+          for dir in upstream gowork pywork;do git -C "$dir" rev-parse HEAD;done
+          test "$(git -C upstream rev-parse HEAD)" = 8957712c2762bd5436059389c00dd0303a6ae810
+          test "$(git -C gowork rev-parse HEAD^{tree})" = 2e696ed6ac8bc480982c5facf67936d1a4b29ffc
+          test "$(git -C pywork rev-parse HEAD^{tree})" = f3739b000ccaacdc37c125a8e2dc19d26a96b144
+          go version
+          uv venv --python 3.11 "$RUNNER_TEMP/py"
+          uv pip install --python "$RUNNER_TEMP/py/bin/python" './pywork[workspace-opensandbox]' opensandbox==1.3.2 pytest
+          uv pip check --python "$RUNNER_TEMP/py/bin/python"
+      - name: Export two blobs, verify the copy, and replay from separate directories with only loopback enabled
+        run: bash checks/validation/w3-sharing/isolated.sh

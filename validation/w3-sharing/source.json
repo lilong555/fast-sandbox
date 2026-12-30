@@ -1,0 +1,9 @@
+{
+  "repository": "agentscope-ai/agentscope-go",
+  "commit": "8957712c2762bd5436059389c00dd0303a6ae810",
+  "path": "pkg/agentscope/workspace/testdata/opensandbox",
+  "sha256": {
+    "case.json": "931debbe2fe4ee0d0f6d781be70e4902adb7bfbc3a63bbce8a2556095ea4cc6a",
+    "responses.json": "bf047ca52da361e104f0f803934d9c43595279ba251c744a62bc18bfef102ebd"
+  }
+}
