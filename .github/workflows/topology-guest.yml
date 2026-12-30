@@ -2,29 +2,49 @@ name: Check CubeSandbox vCPU topology in KVM with a pinned workload
 'on':
   push:
     branches:
-    - validation/topology-guest-5319e446-a
+    - validation/topology-guest-5319e446-b
 permissions:
   contents: read
   actions: read
 jobs:
   guests:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 14
     if: github.repository == 'lilong555/fast-sandbox'
-    strategy:
-      fail-fast: false
-      matrix:
-        case:
-        - 1
-        - 2
-        - 3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 42
+    env:
+      CUBE_RELEASE: v0.9.1
+      TRIALS: '1'
+    defaults:
+      run:
+        working-directory: validation/cube-version
+        shell: bash
     steps:
     - uses: actions/checkout@v6
       with:
         persist-credentials: false
-        sparse-checkout: 'validation/cube-overlay
+        sparse-checkout: 'validation/cube-version
 
           validation/cube-topology'
+    - name: Read the guest CPU limits before provisioning
+      id: shape
+      env:
+        CASE_NUMBER: ${{ matrix.case }}
+      run: "set -euo pipefail\ncd \"$GITHUB_WORKSPACE\"\nbash validation/cube-topology/count.sh | tee \"$RUNNER_TEMP/cpu\"\
+        \nsed -n 's/^TOPOLOGY //p' \"$RUNNER_TEMP/cpu\" > \"$RUNNER_TEMP/shape.json\"\njq -e '.kvm > 0 and .adjusted > 0'\
+        \ \"$RUNNER_TEMP/shape.json\"\nif test \"$CASE_NUMBER\" = 1 || jq -e '.configured>80' \"$RUNNER_TEMP/shape.json\"\
+        ; then\n    echo run=yes >> \"$GITHUB_OUTPUT\"\nelse\n    echo run=no >> \"$GITHUB_OUTPUT\"\nfi"
+    - uses: astral-sh/setup-uv@v7
+      with:
+        enable-cache: false
+      if: steps.shape.outputs.run == 'yes'
+    - uses: actions/download-artifact@v5
+      with:
+        name: guest-envd-musl
+        path: ${{ runner.temp }}/guest
+        repository: lilong555/fast-sandbox
+        run-id: '52590635490'
+        github-token: ${{ github.token }}
+      if: steps.shape.outputs.run == 'yes'
     - uses: actions/download-artifact@v5
       with:
         name: cpu-tools
@@ -32,5 +52,19 @@ jobs:
         repository: lilong555/fast-sandbox
         run-id: '52760144068'
         github-token: ${{ github.token }}
-    - name: Boot stock and candidate guests and verify snapshot interoperability
-      run: bash validation/cube-topology/vm.sh
+      if: steps.shape.outputs.run == 'yes'
+    - name: Verify and deploy the release to a single KVM worker with XFS
+      run: 'sed ''/^CUBE_PROXY_COREDNS_IMAGE=/a CUBE_PROXY_HTTPS_PORT=18443'' install.sh > "$RUNNER_TEMP/deploy.sh"
+
+        bash "$RUNNER_TEMP/deploy.sh"'
+      if: steps.shape.outputs.run == 'yes'
+    - name: Compare template builds and guest commands on the two pinned shims
+      run: bash ../cube-topology/shim.sh
+      if: steps.shape.outputs.run == 'yes'
+    strategy:
+      fail-fast: false
+      matrix:
+        case:
+        - 1
+        - 2
+        - 3

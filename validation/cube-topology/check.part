@@ -1,0 +1,86 @@
+class CpuIdFailure(Exception):
+    pass
+
+
+temp = Path(os.environ["RUNNER_TEMP"])
+counts=json.loads((temp/"shape.json").read_text())
+over=counts["configured"]>80
+assert counts["adjusted"]<=80 and counts["kvm"]<=80
+target="/usr/local/services/cubetoolbox/cube-shim/bin/containerd-shim-cube-rs"
+before=read_environment()
+assert not before
+verified=0
+rejected=0
+
+
+def run_instance(tid, index):
+    global verified
+    sb=Sandbox.create(template=tid,timeout=120,request_timeout=50)
+    sid=sb.sandbox_id
+    assert sid and sid not in instances
+    instances.add(sid)
+    try:
+        live=sb.commands.run("getconf _NPROCESSORS_ONLN",user="root",request_timeout=15,timeout=10)
+        assert live.exit_code==0 and int(live.stdout.strip())==cpus
+        path="/tmp/run-check"
+        content=binary+bytes([index,cpus])
+        sb.files.write(path,content,user="root",request_timeout=12)
+        actual=bytes(sb.files.read(path,format="bytes",user="root",request_timeout=10))
+        assert actual==content
+        verified+=1
+        emit("guest",role=role,cpus=cpus,index=index,bytes=len(actual),sha256=hashlib.sha256(actual).hexdigest())
+    finally:
+        sb.kill(request_timeout=20)
+        assert removed(sid)
+        instances.remove(sid)
+        emit("guest_removed",role=role,cpus=cpus,index=index,confirmed=404)
+
+
+def empty():
+    for _ in range(50):
+        if not read_environment() and not instances and not templates:
+            return
+        time.sleep(.2)
+    raise RuntimeError("retained guest")
+
+
+def rollout():
+    global cpus,role,rejected
+    order=[("stock",1),("candidate",1),("candidate",2),("stock",2)]
+    if over:order=[("release",1)]+order+[("release",1)]
+    emit("matrix",expected_capacity_failure=over,release=os.environ["CUBE_RELEASE"],base_image=image,client=importlib.metadata.version("e2b"),order=order)
+    for i,(role,cpus) in enumerate(order,1):
+        empty()
+        source=temp/"tools"/("original" if role=="release" else "shim-"+role)
+        sp.run(["sudo","install","-m","0755",str(source),target],check=True)
+        sp.run(["sudo","cmp",str(source),target],check=True)
+        mark=time.monotonic()
+        emit("trial",index=i,role=role,cpus=cpus)
+        try:
+            with build(i) as tid:
+                emit("built",index=i,role=role,cpus=cpus,seconds=round(time.monotonic()-mark,3))
+                run_instance(tid,1)
+                run_instance(tid,2)
+        except CpuIdFailure:
+            rejected+=1
+            emit("cpuid_error",index=i,role=role,cpus=cpus,seconds=round(time.monotonic()-mark,3))
+            assert role!="candidate" and over
+        empty()
+        emit("trial_removed",index=i,additional_containers=0,templates=0,instances=0)
+    assert rejected==(4 if over else 0) and verified==(4 if over else 8)
+    emit("summary",guests=verified,rejections=rejected)
+
+
+try:
+    rollout()
+finally:
+    for sid in list(instances):
+        try:
+            Sandbox.kill(sid,request_timeout=20)
+            if removed(sid):instances.remove(sid)
+        except Exception:emit('cleanup_exception')
+    for tid in list(templates):
+        try: delete_template(tid)
+        except Exception:emit('cleanup_exception')
+    empty()
+    emit('cleanup',instances=len(instances),templates=len(templates),additional_containers=len(read_environment()))
