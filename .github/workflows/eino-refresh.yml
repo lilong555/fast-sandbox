@@ -1,0 +1,42 @@
+name: Build the Eino client with the current bilingual site and Go SDK
+'on':
+  push:
+    branches:
+    - validation/eino-merge-5319e446-a
+permissions:
+  contents: read
+jobs:
+  eino:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        fetch-depth: 1
+        persist-credentials: false
+        ref: 5319e4467cbac041e1359ff377f3e60b175c3eb3
+        repository: TencentCloud/CubeSandbox
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Verify the exact Eino commit and bilingual site on master
+      run: "set -euo pipefail\ntest \"$(git rev-parse HEAD)\" = 5319e4467cbac041e1359ff377f3e60b175c3eb3\ngit -c http.version=HTTP/1.1 fetch --no-tags\
+        \ --depth=2 https://github.com/TencentCloud/CubeSandbox.git 6731fa22bafca6124e671881687ca29104e6181a\ntest \"$(git rev-parse FETCH_HEAD)\"\
+        \ = 6731fa22bafca6124e671881687ca29104e6181a\ntest \"$(git rev-parse FETCH_HEAD^)\" = 0a246027afc9c2ebabff3724640b3369b93733f5\ngit diff\
+        \ --binary FETCH_HEAD^ FETCH_HEAD | git apply --index -\ngit diff --cached --check\ntest \"$(git write-tree)\" = 670853e8d8931a21481cd6784e46187d9f89b28b\n\
+        git write-tree\ngit diff --cached --stat\ncd docs\nnpm ci --no-fund --no-audit\nnpm run docs:test\nnpm run docs:build\ncd ..\nbash docs/scripts/check-crawler-discovery.sh\n\
+        cd docs/.vitepress/dist\nfor prefix in guide zh/guide; do\n  test -s \"$prefix/integrations/eino.html\"\n  grep -Fq 'Eino' \"$prefix/integrations/eino.html\"\
+        \n  grep -Eq 'href=\"([^\"]*/)?eino([.]html)?\"' \"$prefix/integrations/index.html\"\n  grep -Fq \"/$prefix/integrations/eino\" sitemap.xml\n\
+        \  grep -Fq \"/$prefix/integrations/eino.md\" llms.txt\n  echo \"EINO $prefix links, HTML and crawler indexes passed\"\ndone\n"
+    - uses: actions/setup-go@v6
+      with:
+        cache: false
+        go-version: 1.26.11
+    - name: Build both Eino samples with documented dependencies and the master SDK
+      run: "set -euo pipefail\nroot=\"$PWD\"\nmkdir -p \"$RUNNER_TEMP/eino\"\npython3 - <<'PY'\nimport pathlib,os,re\ndef example(name):\n data=pathlib.Path('docs/'+name+'guide/integrations/eino.md').read_text()\n\
+        \ [program]=re.findall(r'`{3}go\\n(.*?)\\n`{3}',data,re.S)\n return program\nassert example('')==example('zh/')\npathlib.Path(os.environ['RUNNER_TEMP'],'eino','main.go').write_text(example('')+'\\\
+        n')\nPY\ngo test -C sdk/go -race -count=1 ./...\ncd \"$RUNNER_TEMP/eino\"\ngo mod init example.com/eino-cube\ngo get github.com/cloudwego/eino/components/tool/utils@v0.9.24\
+        \ github.com/cloudwego/eino/compose@v0.9.24 github.com/tencentcloud/CubeSandbox/sdk/go@v0.9.1\ngo build -o released .\ngo mod edit -replace=github.com/tencentcloud/CubeSandbox/sdk/go=\"\
+        $root/sdk/go\"\ngo build -o master .\ngo version -m ./released | grep -E 'cloudwego/eino[[:space:]]|CubeSandbox/sdk/go'\ngo version -m\
+        \ ./master | grep -E 'cloudwego/eino[[:space:]]|CubeSandbox/sdk/go'\necho 'EINO_GO_BOTH_OK'\n"
+    timeout-minutes: 20
