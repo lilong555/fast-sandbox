@@ -1,0 +1,84 @@
+diff --git a/CubeShim/Cargo.lock b/CubeShim/Cargo.lock
+index 4dc82b0..5287595 100644
+--- a/CubeShim/Cargo.lock
++++ b/CubeShim/Cargo.lock
+@@ -1438,9 +1438,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "kvm-bindings"
+-version = "0.8.1"
++version = "0.11.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a82e7e8725a39a0015e511a46cc1f7d90cecc180db1610c4d0d4339a9e48bd21"
++checksum = "3b13baf7bdfda2e10bcb109fcb099ef40cff82374eb6b7cdcf4695bdec4e522c"
+ dependencies = [
+  "serde",
+  "vmm-sys-util",
+@@ -1449,9 +1449,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "kvm-ioctls"
+-version = "0.17.0"
++version = "0.20.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "bedae2ca4a531bebe311abaf9691f5cc14eaa21475243caa2e39c43bb872947d"
++checksum = "3f9120f23310f01dd7b4fbb4ae1fd4eae3e09a7aa5b77038b08a6b37099d8ef4"
+ dependencies = [
+  "bitflags 2.7.0",
+  "kvm-bindings",
+diff --git a/CubeShim/shim/Cargo.toml b/CubeShim/shim/Cargo.toml
+index 7d9659e..5c530c6 100644
+--- a/CubeShim/shim/Cargo.toml
++++ b/CubeShim/shim/Cargo.toml
+@@ -37,7 +37,7 @@ libc = "=0.2.158"
+ protobuf = "=3.7.2"
+ chrono = "=0.4.38"
+ uuid = { version = "1.0", features = ["v4"] }
+-kvm-bindings = "=0.8.1"
++kvm-bindings = "=0.11.1"
+ home = { workspace = true }
+ hyper = { version = "1", features = ["full"] }
+ hyper-util = { version = "0.1", features = ["full"] }
+diff --git a/hypervisor/Cargo.lock b/hypervisor/Cargo.lock
+index b6e69a3..c102f21 100644
+--- a/hypervisor/Cargo.lock
++++ b/hypervisor/Cargo.lock
+@@ -908,9 +908,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "kvm-bindings"
+-version = "0.8.1"
++version = "0.11.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a82e7e8725a39a0015e511a46cc1f7d90cecc180db1610c4d0d4339a9e48bd21"
++checksum = "3b13baf7bdfda2e10bcb109fcb099ef40cff82374eb6b7cdcf4695bdec4e522c"
+ dependencies = [
+  "serde",
+  "vmm-sys-util",
+@@ -919,9 +919,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "kvm-ioctls"
+-version = "0.17.0"
++version = "0.20.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "bedae2ca4a531bebe311abaf9691f5cc14eaa21475243caa2e39c43bb872947d"
++checksum = "3f9120f23310f01dd7b4fbb4ae1fd4eae3e09a7aa5b77038b08a6b37099d8ef4"
+ dependencies = [
+  "bitflags 2.6.0",
+  "kvm-bindings",
+diff --git a/hypervisor/hypervisor/Cargo.toml b/hypervisor/hypervisor/Cargo.toml
+index e995f0c..ae04319 100644
+--- a/hypervisor/hypervisor/Cargo.toml
++++ b/hypervisor/hypervisor/Cargo.toml
+@@ -16,8 +16,8 @@ byteorder = "1.4.3"
+ thiserror = "1.0.37"
+ libc = "0.2.137"
+ log = "0.4.17"
+-kvm-bindings = { version = "0.8.1", features = ["serde"], optional = true }
+-kvm-ioctls = { version = "0.17.0", optional = true }
++kvm-bindings = { version = "0.11.1", features = ["serde"], optional = true }
++kvm-ioctls = { version = "0.20.0", optional = true }
+ mshv-bindings = { git = "https://github.com/rust-vmm/mshv", tag = "v0.2.0", features = ["with-serde", "fam-wrappers"], optional = true }
+ mshv-ioctls = { git = "https://github.com/rust-vmm/mshv", tag = "v0.2.0", optional = true }
+ serde = { version = "1.0.147", features = ["rc", "derive"] }
