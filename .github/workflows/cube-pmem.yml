@@ -1,0 +1,40 @@
+name: CubeSandbox virtio-pmem file sync across cold boot and two snapshot generations
+'on':
+  push:
+    branches:
+    - validation/cube-pmem-5f4d7c7b-a
+permissions:
+  contents: read
+jobs:
+  kvm:
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        path: checks
+        sparse-checkout: 'validation/cube-overlay
+
+          validation/cube-topology
+
+          validation/cube-pmem'
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        repository: TencentCloud/CubeSandbox
+        ref: 5319e4467cbac041e1359ff377f3e60b175c3eb3
+        path: source
+        sparse-checkout: hypervisor
+    - name: Compare restore and pause syncs with guest data and a file-backed PMEM device
+      run: bash checks/validation/cube-pmem/build.sh
+    env:
+      RUSTUP_TOOLCHAIN: 1.77.2
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: '4'
+      CARGO_NET_RETRY: '4'
+    runs-on: ubuntu-24.04
+    if: github.repository == 'lilong555/fast-sandbox'
+    timeout-minutes: 25

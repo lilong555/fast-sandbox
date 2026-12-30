@@ -1,0 +1,15 @@
+{
+  "stock": "5319e4467cbac041e1359ff377f3e60b175c3eb3",
+  "pmem": "5f4d7c7bef6ddd8d4b9c26b261aee620eed6c390",
+  "stock_tree": "e4b0043e0dd38208813918815cb67cd833370690",
+  "pmem_tree": "f0177088b086b41c80e3532bbdaef0da8d4840f2",
+  "joint": "a2fad8af48e5c8255b5bbedf7006f2273c6c02b8",
+  "cpu": {
+    "tree": "026d4f1331abe990e6c16908856495bb2d570c26",
+    "file": "b0e5e24a76404043ff17cdba2d99ffd8091e77d2",
+    "sha256": "dfdf3285edbc635819591f95f8293bc5b3f7308805fbfb891a5d2fb976d1a134"
+  },
+  "file": "hypervisor/virtio-devices/src/pmem.rs",
+  "stock_blob": "5aa9aa41a7cc4f33402e0df6bc70ff382cf5fc5d",
+  "pmem_blob": "a29349db4ce42460edcba368826220428e409468"
+}
