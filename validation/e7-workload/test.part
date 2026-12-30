@@ -1,0 +1,237 @@
+import concurrent.futures as futures
+from collections import Counter
+from e2b import Sandbox
+
+NATIVE_READS = []
+ACTIVE = {}
+OBSERVED = set()
+TS = time.monotonic
+ThreadingHTTPServer.request_queue_size = 192
+
+
+def gate(method, code, obj, path, started):
+    if method == "GET" and code == 200:
+        fields = path.split("?")[0].split("/")
+        if len(fields) >= 4 and fields[2]=="sandboxes":
+            NATIVE_READS.append((fields[3],started,TS()))
+
+
+def ready_shape():
+    ds=json.loads(kube("get","pods","-l","app=sandbox-fastlet","-o","json"))
+    one,=ds["items"]
+    st=one["status"]
+    pools=json.loads(kube("get","sandboxpool","-o","json"))["items"]
+    assert len(pools)==1 and pools[0]["spec"]["maxSandboxesPerPod"]==32
+    assert len(ds["items"])==1
+    return dict(slots=32,restarts=sum(c["restartCount"] for c in st["containerStatuses"]),
+                ready=any(i["type"]=="Ready" and i["status"]=="True" for i in st["conditions"]))
+
+
+def create():
+    sb=Sandbox.create(template="base",api_key=os.environ["SHIM_API_KEY"],
+        api_url="http://127.0.0.1:24981/compat/e2b",sandbox_url="http://127.0.0.1:24982",
+        http_version="1.1", retries=0, timeout=300, request_timeout=60, debug=False)
+    with lock:
+        ACTIVE[sb.sandbox_id]=sb
+    return sb
+
+
+def close(sb):
+    assert sb.kill(retries=0)
+    with lock:
+        ACTIVE.pop(sb.sandbox_id)
+
+
+def command(sb):
+    cmd=sb.commands.run("id -un",timeout=15)
+    assert cmd.exit_code==0 and cmd.stdout.strip()=="ubuntu"
+
+
+def batch(n):
+    latch=threading.Barrier(n)
+    before=len(allocations)
+    start=TS()
+    def unit(i):
+        marker="茶-é-"+uuid.uuid4().hex+"-"+str(i)
+        fn="/home/ubuntu/parallel.txt"
+        record={"phase":"create","ok":False}
+        sb=None
+        latch.wait(20)
+        now=TS()
+        try:
+            sb=create()
+            record.update(created=TS(),phase="command")
+            command(sb)
+            record["phase"]="write"
+            sb.files.write(fn,marker)
+            record['phase']='read'
+            assert sb.files.read(fn)==marker
+            record['phase']='overwrite'
+            sb.files.write(fn,'短')
+            assert sb.files.read(fn)=='短'
+            record["ok"]=True
+        except Exception as exc:
+            record["error"]=type(exc).__name__
+        finally:
+            if sb:
+                try:
+                    close(sb)
+                except Exception as exc:
+                    record.update(ok=False,phase='delete',error=type(exc).__name__)
+            record.update(start=now,end=TS())
+        return record
+    with futures.ThreadPoolExecutor(max_workers=n) as pool:
+        results=list(pool.map(unit,range(n)))
+    fresh=allocations[before:]
+    latencies=[round((r["created"]-r["start"])*1000,2) for r in results if "created" in r]
+    done=sum(r['ok'] for r in results)
+    errs=Counter(x['phase']+':'+x['error'] for x in results if not x['ok'])
+    emit("batch",scheduled=n,complete=done,created=len(latencies),unique_allocations=len(set(fresh)),
+         errors=dict(errs),elapsed_ms=round((TS()-start)*1e3,2),
+         spread_ms=round((max(x['start'] for x in results)-min(x['start'] for x in results))*1000,3),
+         create_ms=latencies)
+    assert len(set(fresh))==len(fresh)
+    assert OBSERVED.isdisjoint(fresh)
+    OBSERVED.update(fresh)
+    if ACTIVE:
+        for v in list(ACTIVE.values()):
+            close(v)
+    settle(fresh)
+    return done
+
+
+def gone(ident):
+    return call("GET","sandboxes/"+ident)[0]==404
+
+
+def settle(group):
+    assert not ACTIVE
+    start=TS()
+    pending=list(group)
+    while TS()-start<150:
+        if pending:
+            with futures.ThreadPoolExecutor(max_workers=5) as pool:
+                pending=[i for i,g in zip(pending,pool.map(gone,pending)) if not g]
+        remaining=len(json.loads(kube("get","sandboxes.sandbox.fast.io","-o","json"))["items"])
+        if not pending and not remaining:
+            if group:
+                check_gone(group[0])
+            else:
+                assert sp.run(["pgrep","-x","firecracker"],stdout=sp.DEVNULL).returncode==1
+            assert all(e in cr_uids for e in group)
+            shape=ready_shape()
+            if shape['ready'] and not shape['restarts']:
+                emit("settled",after_ms=round((TS()-start)*1e3,1),native_404=len(group),crs=remaining,**shape)
+                return
+        time.sleep(.35)
+    raise RuntimeError("batch did not settle")
+
+
+def wave(keepers,markers,scenario,iteration):
+    target=create()
+    start=TS()
+    if scenario=='fresh':
+        time.sleep(2.25)
+        with futures.ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda s:s.files.read('/home/ubuntu/signal.txt'),keepers))
+    else:
+        time.sleep(2.35)
+    immediate=scenario!='serial'
+    latch=threading.Barrier(8+int(immediate))
+    reads=len(NATIVE_READS)
+    guard={}
+    def finish():
+        if immediate:latch.wait(timeout=8)
+        guard['lo']=TS()
+        close(target)
+        guard['hi']=TS()
+    def test(i):
+        sb=keepers[i]
+        op='read' if (i+iteration)%2==0 else 'command'
+        latch.wait(timeout=8)
+        t=TS()
+        err=None
+        try:
+            if op=='read':
+                assert sb.files.read('/home/ubuntu/signal.txt')==markers[i]
+            else:
+                command(sb)
+        except Exception as ex:
+            err=type(ex).__name__
+        return op,t,TS(),err,sb.sandbox_id
+    with futures.ThreadPoolExecutor(max_workers=9) as pool:
+        handle=pool.submit(finish) if immediate else None
+        measurements=list(pool.map(test,range(8)))
+        if handle:handle.result()
+        else:finish()
+    assert not (target.sandbox_id in ACTIVE) and len(ACTIVE)==8
+    operations={op:sum(1 for name,_,_,err,_ in measurements if name==op and err is None) for op in ('read','command')}
+    overlap=sum(t<guard['hi'] and stop>guard['lo'] for op,t,stop,err,_ in measurements)
+    lookups=sum(any(x==sid and first<stop and last>t for x,first,last in NATIVE_READS[reads:]) for op,t,stop,err,sid in measurements)
+    emit("wave",profile=scenario,index=iteration,success=operations,scheduled=8,
+         overlap=overlap,with_native_read=lookups,ms=[round((stop-t)*1000,2) for _,t,stop,_,_ in measurements],
+         errors=[err for _,_,_,err,_ in measurements if err],
+         kill_ms=round((guard['hi']-guard['lo'])*1000,2),duration_s=round(TS()-start,3))
+    for _ in range(80):
+        if gone(target.sandbox_id) and not getcr('sandboxes',target.sandbox_id):
+            break
+        time.sleep(.25)
+    else:raise RuntimeError("neighbor retained")
+    return sum(operations.values())
+
+
+def interference():
+    before=len(allocations)
+    keepers=[]
+    marks=[]
+    scores=Counter()
+    try:
+        for i in range(8):
+            sb=create()
+            keepers.append(sb)
+            token='在用-'+uuid.uuid4().hex
+            sb.files.write('/home/ubuntu/signal.txt',token)
+            assert sb.files.read('/home/ubuntu/signal.txt')==token
+            marks.append(token)
+        schedule=['expired','fresh','serial']
+        for i in range(3):
+            for phase_name in schedule[i:]+schedule[:i]:
+                scores[phase_name]+=wave(keepers,marks,phase_name,i)
+        for i,sb in enumerate(keepers):
+            command(sb)
+            assert sb.files.read('/home/ubuntu/signal.txt')==marks[i]
+    finally:
+        for sb in list(ACTIVE.values()):
+            close(sb)
+    group=allocations[before:]
+    assert len(set(group))==len(group)==17 and OBSERVED.isdisjoint(group)
+    OBSERVED.update(group)
+    settle(group)
+    return dict(scores)
+
+
+def exercise(watcher,cached):
+    global phase
+    assert not cached()
+    emit("capacity",**ready_shape())
+    phase='prepare'
+    assert batch(1)==1
+    assert cached()
+    emit("primed",cached=cached())
+    totals=Counter()
+    phase='warm'
+    for scale in (1,2,4,8,16,32):
+        for _ in range(3):
+            assert cached()
+            totals[scale]+=batch(scale)
+    phase='neighbors'
+    scores=interference()
+    requests=[r for r in parse_logs() if r.get('operation')=='create']
+    failures=Counter(r.get('error_code','unclassified') for r in requests if r.get('status')!=201)
+    assert watcher.poll() is None
+    assert len(requests)==207
+    assert len(set(cr_uids.values()))==len(cr_uids)==len(OBSERVED)==len(allocations)
+    assert not ACTIVE and ready_shape()==dict(slots=32,ready=True,restarts=0)
+    emit("conclusion",scheduled=189,success=dict(totals),probes=scores,create_errors=dict(failures),
+         distinct_crs=len(cr_uids),native_404=len(OBSERVED),active=0)
+    assert not failures and sum(totals.values())==189 and sum(scores.values())==72
