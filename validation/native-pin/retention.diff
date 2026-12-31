@@ -1,0 +1,55 @@
+diff --git a/internal/runtime/firecracker/rootfs_native_e2e_test.go b/internal/runtime/firecracker/rootfs_native_e2e_test.go
+index 8b2cf8f3444bba07b31519885fc8ae58bb864054..f151e856967a8128c4d9d018f305186da464d44b 100644
+--- a/internal/runtime/firecracker/rootfs_native_e2e_test.go
++++ b/internal/runtime/firecracker/rootfs_native_e2e_test.go
+@@ -56,7 +56,7 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
+ 	require.True(t, autoQualification, "set FSB_TEST_AUTO_QUALIFICATION=1 and mount an empty production StateRoot")
+ 	vmmDir := os.Getenv("FC_VMM_DIR")
+ 	require.Equal(t, "/opt/fast-sandbox/firecracker", vmmDir)
+-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
++	ctx, cancel := context.WithTimeout(t.Context(), 14*time.Minute)
+ 	defer cancel()
+ 	root, err := os.MkdirTemp(filepath.Dir(seed), "ns3-")
+ 	require.NoError(t, err)
+@@ -352,6 +352,32 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
+ 		require.NoError(t, err)
+ 		require.Equal(t, 2, journal.record.Version)
+ 		require.Equal(t, captureRecovered, journal.record.Phase)
++		if cycle == 1 {
++			// Run without the control-plane acknowledgement. The live template's
++			// post-publish timer should release the staging pin on its own.
++			start := time.Now()
++			require.DirExists(t, journal.record.Staging)
++			require.FileExists(t, filepath.Join(journal.record.Staging, ".publish-task.json"))
++			var last time.Duration
++			for {
++				_, statErr := os.Stat(journal.record.Staging)
++				at := time.Since(start)
++				if os.IsNotExist(statErr) {
++					t.Logf("NO_ACK cleanup last_present=%.3fs first_absent=%.3fs", last.Seconds(), at.Seconds())
++					require.Greater(t, last, 590*time.Second)
++					break
++				}
++				require.NoError(t, statErr)
++				require.Less(t, at, 640*time.Second)
++				if int(at.Seconds()/60) != int(last.Seconds()/60) {
++					t.Logf("NO_ACK staging_present=%.3fs", at.Seconds())
++				}
++				last = at
++				time.Sleep(500 * time.Millisecond)
++			}
++		}
++		_, err = manager.DeleteSnapshot(ctx, &fastletapi.DeleteSnapshotRequest{Identity: snap.Identity})
++		require.NoError(t, err)
+ 		require.NoDirExists(t, journal.record.Staging)
+ 		require.NoError(t, pull.PullImage(ctx, stateRoot, ref))
+ 		payload, err := os.ReadFile(cachedManifestPath(stateRoot, ref))
+@@ -556,7 +582,7 @@ func verifyNativeFullLayout(t *testing.T, ctx context.Context, fcCfg runtimecata
+ 	size, assumedSpillDirect, assumedDiff, memBytes, err := dumpFootprintForCaptureWithDiff(fcCfg.StateRoot, "", plan, os.Stat, engine.spillPrecheckCapacity, nil)
+ 	require.NoError(t, err, "native cold boot must satisfy the Full/checkpoint capacity gate")
+ 	require.Positive(t, size)
+-	require.NoError(t, engine.dumpFullSnapshotWindow(ctx, &plan, source, "", source.APIAddress, false, size, memBytes, assumedSpillDirect, assumedDiff, nil))
++	require.NoError(t, engine.dumpFullSnapshotWindow(ctx, &plan, source, source.PID, 0, "", source.APIAddress, false, size, memBytes, assumedSpillDirect, assumedDiff, nil))
+ 
+ 	cache := filepath.Dir(cachedManifestPath(fcCfg.StateRoot, "full-layout"))
+ 	require.NoError(t, os.MkdirAll(cache, 0o700))
