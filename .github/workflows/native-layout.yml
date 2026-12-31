@@ -2,13 +2,13 @@ name: Tagged native snapshot build and full layout recovery
 'on':
   push:
     branches:
-    - validation/native-layout-c9f39581-a
+    - validation/native-layout-c9f39581-b
 permissions:
   contents: read
 jobs:
   layout:
     runs-on: ubuntu-24.04
-    timeout-minutes: 29
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@v6
       with:
@@ -88,7 +88,7 @@ jobs:
 
         git diff --cached --stat
 
-        test "$(git write-tree)" = d6a4c1baa2f23e1b2a88bcaa40f5433567ab1682
+        test "$(git write-tree)" = de83b5d4e59114fe07c526d1009c48342e5fcea0
 
         git write-tree
 
@@ -126,6 +126,14 @@ jobs:
         \ -x firecracker || true)\"\necho NATIVE_GUESTS_CLEAN\nLAB\ngrep -F 'Full dump restored with source_present=true'\
         \ layout.log\ngrep -F 'Full dump restored with source_present=false' layout.log\ngrep -F 'cycle=1 boot_counter=2 native\
         \ RootfsOnly published and pulled' layout.log\ngrep -F -- '--- PASS: TestNativeRootfsFastletChainE2E (' layout.log\n"
+    - name: Verify successful and failed terminal acknowledgements
+      run: 'set -euo pipefail
+
+        go test -race -count=1 -tags firecracker ./internal/fastlet/sandbox ./internal/controlplane/reconciler -run ''Test.*(Snapshot|PublishingPin|TerminalAck)''
+        -v | tee "$RUNNER_TEMP/snapshot-test.log"
+
+        grep -F -- ''--- PASS: TestDeleteSnapshotWaitsForTerminalThenCleansArtifacts'' "$RUNNER_TEMP/snapshot-test.log"'
+      if: always() && !cancelled() && steps.fix.outcome == 'success'
     - name: Firecracker packages
       run: go test -tags firecracker -race -count=1 -p 1 -parallel 1 ./internal/runtime/firecracker/...
       if: always() && !cancelled() && steps.fix.outcome == 'success'
@@ -142,7 +150,7 @@ jobs:
 
         git apply --index "$RUNNER_TEMP/native-pin/combined.diff"
 
-        test "$(git write-tree)" = f8c376bd9917c57b93bf8ce7097fec8e23396a80
+        test "$(git write-tree)" = 59ffa25ddfd52b5d3d25d99a7cca0207ce7c1e36
 
         git write-tree
 

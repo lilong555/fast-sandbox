@@ -1,8 +1,18 @@
 diff --git a/internal/runtime/firecracker/rootfs_native_e2e_test.go b/internal/runtime/firecracker/rootfs_native_e2e_test.go
-index 8b2cf8f3444bba07b31519885fc8ae58bb864054..4c53f47e6556050fe3e96af519ba444eb15bf081 100644
+index 8b2cf8f3444bba07b31519885fc8ae58bb864054..ea7715a7ebf31b5dce14c2e1ae97532d5ee5f792 100644
 --- a/internal/runtime/firecracker/rootfs_native_e2e_test.go
 +++ b/internal/runtime/firecracker/rootfs_native_e2e_test.go
-@@ -556,7 +556,7 @@ func verifyNativeFullLayout(t *testing.T, ctx context.Context, fcCfg runtimecata
+@@ -352,6 +352,9 @@ func TestNativeRootfsFastletChainE2E(t *testing.T) {
+ 		require.NoError(t, err)
+ 		require.Equal(t, 2, journal.record.Version)
+ 		require.Equal(t, captureRecovered, journal.record.Phase)
++		// Acknowledge publication as the controller does to release the local staging pin.
++		_, err = manager.DeleteSnapshot(ctx, &fastletapi.DeleteSnapshotRequest{Identity: snap.Identity})
++		require.NoError(t, err)
+ 		require.NoDirExists(t, journal.record.Staging)
+ 		require.NoError(t, pull.PullImage(ctx, stateRoot, ref))
+ 		payload, err := os.ReadFile(cachedManifestPath(stateRoot, ref))
+@@ -556,7 +559,7 @@ func verifyNativeFullLayout(t *testing.T, ctx context.Context, fcCfg runtimecata
  	size, assumedSpillDirect, assumedDiff, memBytes, err := dumpFootprintForCaptureWithDiff(fcCfg.StateRoot, "", plan, os.Stat, engine.spillPrecheckCapacity, nil)
  	require.NoError(t, err, "native cold boot must satisfy the Full/checkpoint capacity gate")
  	require.Positive(t, size)
