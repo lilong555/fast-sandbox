@@ -1,0 +1,227 @@
+from e2b import Sandbox
+
+CR_EVENTS = {}
+ACTIVE = set()
+TRACKED = set()
+END = {}
+PATH = "/home/ubuntu/lifecycle.txt"
+now = time.monotonic
+
+
+def ms(t):
+    return round(t * 1000, 2)
+
+
+def track(action, name, uid, runtime, ready, deleting):
+    CR_EVENTS.setdefault(name, []).append((now(), action, uid, runtime, ready, deleting))
+
+
+def capacity():
+    pods = json.loads(kube("get", "pods", "-l", "app=sandbox-fastlet", "-o", "json"))["items"]
+    pod, = pods
+    assert sum(x["restartCount"] for x in pod["status"]["containerStatuses"]) == 0
+    assert any(c["type"] == "Ready" and c["status"] == "True" for c in pod["status"]["conditions"])
+    pool, = json.loads(kube("get", "sandboxpool", "-o", "json"))["items"]
+    assert pool["spec"]["maxSandboxesPerPod"] == 2
+    assert pool["status"]["readyPods"] == 1
+    return pod["metadata"]["uid"]
+
+
+def create(ttl=300):
+    before = len(allocations)
+    start = now()
+    sb = Sandbox.create(
+        template="base", api_key=os.environ["SHIM_API_KEY"],
+        api_url="http://127.0.0.1:24981/compat/e2b", sandbox_url="http://127.0.0.1:24982",
+        http_version="1.1", retries=0, timeout=ttl, request_timeout=60, debug=False,
+    )
+    elapsed = ms(now() - start)
+    name = sb.sandbox_id
+    assert allocations[before:] == [name] and name not in TRACKED
+    TRACKED.add(name)
+    ACTIVE.add(name)
+    init, expiry, lifetime = INITIAL[name]
+    assert lifetime == ttl and int(init) + ttl == expiry
+    # Convert the native UTC expiry to the host's monotonic time once, before measuring.
+    END[name] = now() + (expiry - time.time())
+    assert expiry == EXPIRIES[name] and END[name] - now() > ttl - 32
+    verify_live(sb, True)
+    return sb, elapsed
+
+
+def verify_live(sb, fresh=False):
+    value = "test-" + hashlib.sha256(sb.sandbox_id.encode()).hexdigest()[:12]
+    user = sb.commands.run("id -un", timeout=12)
+    assert user.exit_code == 0 and user.stdout.strip() == "ubuntu"
+    if fresh:
+        sb.files.write(PATH, value + " / full content")
+        assert sb.files.read(PATH) == value + " / full content"
+        sb.files.write(PATH, value)
+    assert sb.files.read(PATH) == value
+
+
+def called(name, how):
+    if how == "sdk":
+        ok = name.kill(retries=0)
+        assert ok
+        return 204
+    assert name.sandbox_id in ACTIVE and name.sandbox_id in allocations
+    code, _ = call("DELETE", "sandboxes/" + name.sandbox_id)
+    assert code == 204
+    return code
+
+
+def wait_deleted(name, mark):
+    deadline = now() + 120
+    while now() < deadline:
+        state, _ = call("GET", "sandboxes/" + name)
+        row = CR_EVENTS.get(name, [])
+        if state == 404 and row and row[-1][1] == "DELETED" and not getcr("sandboxes", name):
+            assert len({e[2] for e in row}) == 1
+            ACTIVE.discard(name)
+            return dict(native=404, event_deleted_ms=ms(row[-1][0] - mark), confirmed_ms=ms(now() - mark))
+        time.sleep(0.15)
+    raise TimeoutError("native removal")
+
+
+def wait_expired(name, mark):
+    terminal, release = None, None
+    states = []
+    while now() < mark + 100:
+        code, obj = call("GET", "sandboxes/" + name)
+        view = (obj.get("status") or {}).get("state") if code == 200 else str(code)
+        if not states or states[-1][0] != view:
+            states.append([view, ms(now() - mark)])
+        if terminal is None and (view == "Terminated" or code == 404):
+            terminal = ms(now() - mark)
+        cr = getcr("sandboxes", name)
+        if not cr:
+            release = ms(now() - mark)
+            return dict(states=states, terminal_ms=terminal, unassigned_ms=release, retained=False)
+        status = cr.get("status") or {}
+        stopped = status.get("runtime", {}).get("state") == "Stopped"
+        unassigned = not status.get("placement", {}).get("fastletName")
+        if stopped and unassigned and release is None:
+            release = ms(now() - mark)
+        if release is not None and terminal is not None:
+            return dict(states=states, terminal_ms=terminal, unassigned_ms=release, retained=True)
+        time.sleep(0.23)
+    emit("retirement_failed", states=states, stopped=stopped, unassigned=unassigned)
+    raise TimeoutError("runtime remained assigned after expiration")
+
+
+class Stream:
+    def __init__(self, sb):
+        self.sb = sb
+        self.ticks = []
+        self.ready = threading.Event()
+        self.done = threading.Event()
+        self.finish = self.error = None
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def on_data(self, fragment):
+        if fragment.strip():
+            self.ticks.append(now())
+            self.ready.set()
+
+    def run(self):
+        try:
+            command = "for i in $(seq 1 450); do echo tick; sleep 0.2; done"
+            result = self.sb.commands.run(command, timeout=100, on_stdout=self.on_data)
+            self.error = "exit_" + str(result.exit_code)
+        except Exception as exc:
+            self.error = type(exc).__name__
+        finally:
+            self.finish = now()
+            self.done.set()
+
+    def start(self):
+        self.thread.start()
+        assert self.ready.wait(10), self.error
+        assert not self.done.is_set()
+
+    def observe(self, marker):
+        assert self.done.wait(15), "stream deadline exceeded"
+        self.thread.join(2)
+        assert self.error != "exit_0" and not self.thread.is_alive()
+        return dict(stream_ms=ms(self.finish - marker), last_stdout_ms=ms(self.ticks[-1] - marker),
+                    chunks=len(self.ticks), stream_result=self.error,
+                    already_streaming_ms=ms(marker - self.ticks[0]))
+
+
+def trial_end(mode, offset, sentinel, index):
+    ttl = 60 if mode == "ttl" else 300
+    target, cost = create(ttl)
+    name = target.sandbox_id
+    verify_live(sentinel)
+    stream = Stream(target)
+    stream.start()
+    native_end = END[name]
+    expiry = None
+    if mode == "ttl":
+        mark = native_end
+        time.sleep(max(0, mark - now()))
+        elapsed = None
+    else:
+        time.sleep(offset)
+        assert not stream.done.is_set()
+        sent = now()
+        assert called(target, mode) == 204
+        mark = now()
+        elapsed = ms(mark - sent)
+    flow = stream.observe(mark)
+    verify_live(sentinel)
+    emit("stream", mode=mode, index=index, create_ms=cost, delete_ack_ms=elapsed, **flow)
+    if mode == "ttl":
+        expiry = wait_expired(name, mark)
+        emit("expired", index=index, **expiry)
+        # Test reuse while the expired object's API entry is still retained.
+    else:
+        gone = wait_deleted(name, mark)
+    started = now()
+    spare, again = create()
+    if expiry:
+        still_retained = bool(getcr("sandboxes", name))
+        if still_retained:
+            assert called(target, "native") == 204
+        gone = wait_deleted(name, mark)
+        expiry["retained_during_next_guest"] = still_retained
+    assert spare.sandbox_id != name
+    assert called(spare, "sdk") == 204
+    wait_deleted(spare.sandbox_id, now())
+    verify_live(sentinel)
+    emit("released", mode=mode, index=index, create_next_ms=again, cleanup=gone, expiry=expiry,
+         next_attempt_ms=ms(started - mark), sentinel_ok=True, active=len(ACTIVE))
+    assert ACTIVE == {sentinel.sandbox_id}
+
+
+def measure(watcher, cached):
+    global phase
+    assert variant == "default" and watcher.poll() is None
+    generation = capacity()
+    assert cached()
+    phase = "control"
+    sentinel, cost = create(900)
+    emit("control", live=True, create_ms=cost, slots=2, ttl=900)
+    for i in range(3):
+        order = ["sdk", "native", "ttl"]
+        for mode in order[i:] + order[:i]:
+            phase = mode + str(i + 1)
+            trial_end(mode, (0.05, 0.40, 0.78)[i], sentinel, i + 1)
+            assert generation == capacity() and cached() and watcher.poll() is None
+    phase = "final"
+    verify_live(sentinel)
+    assert called(sentinel, "sdk") == 204
+    wait_deleted(sentinel.sandbox_id, now())
+    check_gone(sentinel.sandbox_id)
+    rows = parse_logs()
+    creates = [x for x in rows if x["operation"] == "create"]
+    kills = [x for x in rows if x["operation"] == "delete"]
+    assert len(creates) == len(TRACKED) == len(allocations) == 19
+    assert len(kills) == 13 and all(x["status"] == 204 for x in kills)
+    assert all(x["status"] == 201 for x in creates)
+    assert not ACTIVE and len(set(cr_uids.values())) == len(CR_EVENTS) == 19
+    assert not json.loads(kube("get", "sandboxes.sandbox.fast.io", "-o", "json"))["items"]
+    assert all(CR_EVENTS[n][-1][1] == "DELETED" for n in TRACKED)
+    emit("checked", slots=2, sentinel_ok=True, unchanged_fastlet=capacity() == generation,
+         new_crs=19, sdk_kills=13, native_404=19, cr_removed=19, live=0, watcher=watcher.poll() is None)
