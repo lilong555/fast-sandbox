@@ -1,6 +1,41 @@
 from e2b import Sandbox
 
 CR_EVENTS = {}
+READS = []
+
+
+def note_get(path, began, end, status, obj):
+    match = re.fullmatch(r"/v1/sandboxes/([^/?]+)(/endpoints/[0-9]+)?", path.split("?")[0])
+    if match:
+        name, suffix = match.groups()
+        method = "endpoint" if suffix else "sandbox"
+        state = obj.get("status")
+        label = state.get("state") if isinstance(state, dict) else None
+        READS.append((name, method, began, end, status, label))
+
+
+def native_sample(start, mark, target, neighbor, mode, index, width):
+    series = list(READS)
+    lo, hi = start + 8, start + 38
+    def observed(name):
+        return [(method, began, end, code, state)
+                for sid, method, began, end, code, state in series if sid == name]
+    active = observed(target)
+    waits = [[method, ms(began-mark), ms(end-mark), code, state]
+             for method, began, end, code, state in active if began >= mark-1.5]
+    data = dict(mode=mode, index=index, streams=width, tail=waits)
+    if mode == "ttl":
+        assert mark > hi and start < lo
+        interval = [r for r in active if lo <= r[1] < hi]
+        idle = [r for r in observed(neighbor) if lo <= r[1] < hi]
+        samples = {method: [ms(end-began) for kind, began, end, _, _ in interval if kind == method]
+                   for method in ("endpoint", "sandbox")}
+        assert all(code == 200 for _, _, _, code, _ in interval)
+        assert samples["endpoint"] and samples["sandbox"]
+        data.update(measured_s=30, idle_reads=len(idle), active_ms=samples,
+                    remaining_at_start_ms=ms(mark-start))
+    emit("observed", **data)
+
 ACTIVE = set()
 TRACKED = set()
 END = {}
@@ -126,7 +161,7 @@ class Stream:
 
     def run(self):
         try:
-            command = "for i in $(seq 1 450); do echo tick; sleep 0.2; done"
+            command = "echo started && exec sleep 90"
             result = self.sb.commands.run(command, timeout=100, on_stdout=self.on_data)
             self.error = "exit_" + str(result.exit_code)
         except Exception as exc:
@@ -154,8 +189,12 @@ def trial_end(mode, offset, sentinel, index):
     target, cost = create(ttl)
     name = target.sandbox_id
     verify_live(sentinel)
-    stream = Stream(target)
-    stream.start()
+    width = (1, 4, 8)[index-1]
+    group = [Stream(target) for _ in range(width)]
+    for worker in group:
+        worker.start()
+    start = now()
+    assert all(not worker.done.is_set() for worker in group)
     native_end = END[name]
     expiry = None
     if mode == "ttl":
@@ -164,14 +203,16 @@ def trial_end(mode, offset, sentinel, index):
         elapsed = None
     else:
         time.sleep(offset)
-        assert not stream.done.is_set()
+        assert all(not worker.done.is_set() for worker in group)
         sent = now()
         assert called(target, mode) == 204
         mark = now()
         elapsed = ms(mark - sent)
-    flow = stream.observe(mark)
+    flows = [worker.observe(mark) for worker in group]
+    assert all(f["chunks"] == 1 for f in flows)
+    native_sample(start, mark, name, sentinel.sandbox_id, mode, index, width)
     verify_live(sentinel)
-    emit("stream", mode=mode, index=index, create_ms=cost, delete_ack_ms=elapsed, **flow)
+    emit("stream", mode=mode, index=index, create_ms=cost, delete_ack_ms=elapsed, flows=flows)
     if mode == "ttl":
         expiry = wait_expired(name, mark)
         emit("expired", index=index, **expiry)

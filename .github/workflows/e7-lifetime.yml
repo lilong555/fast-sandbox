@@ -2,7 +2,7 @@ name: KVM lifecycle, stream closure and reuse on two warm Fast Sandbox slots
 'on':
   push:
     branches:
-    - validation/e7-lifetime-cc7cb7c8-a
+    - validation/e7-lifetime-cc7cb7c8-b
 permissions:
   contents: read
 jobs:
