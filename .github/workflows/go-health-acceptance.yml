@@ -1,0 +1,77 @@
+name: Go code completion after the CodeInterpreter readiness change
+'on':
+  push:
+    branches:
+    - validation/go-health-b4a1f9ea-a
+permissions:
+  contents: read
+jobs:
+  sdk:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: 'validation/dated-checks
+
+          validation/head-providers'
+    - name: Stage inputs
+      shell: bash
+      run: 'cp -r validation/dated-checks "$RUNNER_TEMP/checks"
+
+        cp validation/head-providers/receipt_test.go "$RUNNER_TEMP/checks/"
+
+        sed -i "s/7b5a31123f6e1e850a66117d8cb7f0826c9b09e8/73a710039572a13cd31f9595400b8069238a9370/g; s/039822d277da4ec4ab525faabb9998b1a44ecb1f/0d6d8464b8b2cda23fc8a68d5ef67ac549b94c1e/g"
+        "$RUNNER_TEMP/checks/check.sh"
+
+        '
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: b4a1f9eaba62be47e82d7669f1afecd72973a1e5
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: ${{ matrix.go }}
+        cache-dependency-path: sdks/sandbox/go/go.sum
+    - name: 'Check stream completion and CodeInterpreter readiness after #4303'
+      run: 'set -euo pipefail
+
+        git worktree add -q --detach "$RUNNER_TEMP/solo" HEAD
+
+        git -C "$RUNNER_TEMP/solo" apply --index "$RUNNER_TEMP/checks/solo.diff"
+
+        test "$(git -C "$RUNNER_TEMP/solo" write-tree)" = ba27b0a1a20b49d5b8c9f55c9cc3878351b7b88a
+
+        git -C "$RUNNER_TEMP/solo" write-tree
+
+        go test -C "$RUNNER_TEMP/solo/sdks/sandbox/go" -count=1 ./...
+
+        go vet -C "$RUNNER_TEMP/solo/sdks/sandbox/go" ./...
+
+
+        git -C "$RUNNER_TEMP/solo" diff --cached --check
+
+        cd "$RUNNER_TEMP/solo/sdks/sandbox/go"
+
+        test -z "$(gofmt -l code_stream_completion_test.go sandbox_exec.go)"
+
+        go test -count=12 -run "^Test(CodeExecutionStream|CodeInterpreter_ShellExitCode)" .
+
+        if [[ "$GO_TARGET" = "1.27.x" ]];then go test -race -count=1 ./...; fi
+
+        '
+      env:
+        GO_TARGET: ${{ matrix.go }}
+    - name: Add PR 3923 for Go and exercise live execd acknowledgements and interruptions
+      run: bash "$RUNNER_TEMP/checks/check.sh"
+      env:
+        GO_TARGET: ${{ matrix.go }}
+    strategy:
+      matrix:
+        go:
+        - 1.20.x
+        - 1.27.x
+      fail-fast: false
