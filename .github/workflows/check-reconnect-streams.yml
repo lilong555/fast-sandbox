@@ -1,0 +1,212 @@
+name: Go code streams and Microsandbox reconnects on current upstreams
+'on':
+  push:
+    branches:
+    - validation/sandbox-refresh-d9a3fe2a-a
+permissions:
+  contents: read
+jobs:
+  sdk:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: 'validation/dated-checks
+
+          validation/head-providers'
+    - name: Stage inputs
+      shell: bash
+      run: 'cp -r validation/dated-checks "$RUNNER_TEMP/checks"
+
+        cp validation/head-providers/receipt_test.go "$RUNNER_TEMP/checks/"'
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: d9a3fe2af25265d397c430cd1c3262d411653925
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: ${{ matrix.go }}
+        cache-dependency-path: sdks/sandbox/go/go.sum
+    - name: Test the Go SDK with PR 3589 alone on the updated transport
+      run: 'set -euo pipefail
+
+        git worktree add -q --detach "$RUNNER_TEMP/solo" HEAD
+
+        git -C "$RUNNER_TEMP/solo" apply --index "$RUNNER_TEMP/checks/solo.diff"
+
+        test "$(git -C "$RUNNER_TEMP/solo" write-tree)" = d7c05a3f0843cc6cbf81012413908bbe38215d74
+
+        git -C "$RUNNER_TEMP/solo" write-tree
+
+        go test -C "$RUNNER_TEMP/solo/sdks/sandbox/go" -count=1 ./...
+
+        go vet -C "$RUNNER_TEMP/solo/sdks/sandbox/go" ./...
+
+
+        git -C "$RUNNER_TEMP/solo" diff --cached --check
+
+        cd "$RUNNER_TEMP/solo/sdks/sandbox/go"
+
+        test -z "$(gofmt -l code_stream_completion_test.go sandbox_exec.go)"
+
+        go test -count=12 -run "^Test(CodeExecutionStream|CodeInterpreter_ShellExitCode)" .
+
+        if [[ "$GO_TARGET" = "1.27.x" ]];then go test -race -count=1 ./...; fi
+
+        '
+      env:
+        GO_TARGET: ${{ matrix.go }}
+    - name: Add PR 3923 for Go and exercise live execd acknowledgements and interruptions
+      run: bash "$RUNNER_TEMP/checks/check.sh"
+      env:
+        GO_TARGET: ${{ matrix.go }}
+    strategy:
+      matrix:
+        go:
+        - 1.20.x
+        - 1.27.x
+      fail-fast: false
+  network:
+    if: github.repository == 'lilong555/fast-sandbox'
+    timeout-minutes: 38
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '5'
+      RUSTUP_TOOLCHAIN: 1.96.1
+      VARIANT: solo
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: 'validation/bun-ttl
+
+          validation/dated-checks'
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        repository: superradcompany/microsandbox
+        path: source
+        ref: 3ca410cc481fe934f69c072aa8737be3933128f5
+    - name: Check inputs and prepare independent guest DNS fixture
+      run: "set -euo pipefail\ntest \"$GITHUB_REPOSITORY\" = \"lilong555/fast-sandbox\"\ntest \"$RUNNER_ENVIRONMENT\" = \"github-hosted\"\
+        \ncat > validation/bun-ttl/refs.json <<'END_INPUT'\n{\n  \"base\": \"3ca410cc481fe934f69c072aa8737be3933128f5\",\n  \"base_tree\"\
+        : \"e53b325829b648fa88f41156fab63ded3dd33427\",\n  \"pr\": \"9a1b8e208eeeaa4af01527e6faaa487799b95449\",\n  \"solo\": \"75806e035605b0121c3753ed744044ee70e76877\"\
+        ,\n  \"original_sha256\": \"4ecee91ab2753100e62cc4dfc4176944c411a22938aafd8f56a910bf294ab9b2\",\n  \"bun\": {\n    \"assets\"\
+        : [\n      {\n        \"browser_download_url\": \"https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-x64.zip\"\
+        ,\n        \"digest\": \"sha256:a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e\",\n        \"name\": \"bun-linux-x64.zip\"\
+        \n      }\n    ],\n    \"tag_name\": \"bun-v1.5.0\"\n  }\n}\nEND_INPUT\nsed -i '/^sudo apt-get /d; /^rustup toolchain install\
+        \ /d' validation/bun-ttl/run.sh\nbash -n validation/bun-ttl/run.sh\ncp validation/dated-checks/reconnect.diff validation/2313.diff\n"
+    - name: Prepare native headers with bounded retries
+      run: 'set -euo pipefail
+
+        sudo timeout 150 apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=18 -o Acquire::https::Timeout=18 update -qq
+
+        sudo timeout 130 apt-get -o Acquire::Retries=2 -qq install -y libcap-ng-dev protobuf-compiler iproute2'
+    - name: Install Rust 1.96.1
+      run: 'set -euo pipefail
+
+        timeout 180 rustup toolchain install 1.96.1 --profile minimal --component rustfmt --component clippy
+
+        rustc --version'
+    - name: Network tests, feature builds, Clippy, and Bun with isolated network and mounts
+      run: 'set -euo pipefail
+
+        bash validation/bun-ttl/run.sh
+
+        git -C source restore --worktree -- crates/network/lib/engine/tls/proxy.rs
+
+        git -C source diff --exit-code
+
+        test "$(git -C source write-tree)" = 75806e035605b0121c3753ed744044ee70e76877
+
+        git -C source write-tree'
+    - name: Verify HTTP/1.1 and HTTP/2 values on reused and reopened sessions
+      run: "set -euo pipefail\nset -euo pipefail\ncat > \"$RUNNER_TEMP/requests.rs\" <<'RS'\nstruct RotationSession {\n    guest: rustls::ClientConnection,\n\
+        \    send: mpsc::Sender<Bytes>,\n    receive: mpsc::Receiver<Bytes>,\n    upstream: tokio_rustls::server::TlsStream<TcpStream>,\n\
+        \    relay: tokio::task::JoinHandle<io::Result<()>>,\n}\n\nimpl RotationSession {\n    async fn open(state: Arc<TlsState>, via_connect:\
+        \ bool) -> Self {\n        let listener = TcpListener::bind(\"127.0.0.1:0\").await.unwrap();\n        let address = listener.local_addr().unwrap();\n\
+        \        let server = tokio::spawn(async move {\n            let stream = accept_with_deadline(listener).await.unwrap();\n \
+        \           TlsAcceptor::from(upstream_server_config())\n                .accept(stream)\n                .await\n         \
+        \       .unwrap()\n        });\n        let shared = Arc::new(SharedState::new(8));\n        let guest_dst: SocketAddr = \"\
+        203.0.113.10:443\".parse().unwrap();\n        shared.cache_resolved_hostname(\n            \"example.com\",\n            crate::netstack::shared::ResolvedHostnameFamily::Ipv4,\n\
+        \            [guest_dst.ip()],\n            Duration::from_secs(60),\n        );\n        let mut guest = guest_client(&state);\n\
+        \        let (send, from_guest) = mpsc::channel(8);\n        let (to_guest, mut receive) = mpsc::channel(8);\n        send_client_tls_output(&mut\
+        \ guest, &send).await;\n        let relay = tokio::spawn(intercept_relay(\n            guest_dst,\n            UpstreamTcpTarget::direct(address),\n\
+        \            \"example.com\",\n            via_connect,\n            true,\n            Vec::new(),\n            from_guest,\n\
+        \            to_guest,\n            shared,\n            state,\n            Arc::new(ProxyConnectState::new()),\n         \
+        \   None,\n            None,\n            tokio::sync::watch::channel(None).1,\n        ));\n        complete_relay_handshake(&mut\
+        \ guest, &send, &mut receive).await;\n        Self {\n            guest,\n            send,\n            receive,\n        \
+        \    upstream: server.await.unwrap(),\n            relay,\n        }\n    }\n\n    async fn request(&mut self, rotated: bool)\
+        \ {\n        let req = b\"GET / HTTP/1.1\\r\\nHost: example.com\\r\\nAuthorization: Bearer $MSB_KEY\\r\\n\\r\\n\";\n       \
+        \ self.guest.writer().write_all(req).unwrap();\n        send_client_tls_output(&mut self.guest, &self.send).await;\n       \
+        \ let mut headers = Vec::new();\n        while !headers.ends_with(b\"\\r\\n\\r\\n\") {\n            assert!(headers.len() <\
+        \ 4096);\n            headers.push(self.upstream.read_u8().await.unwrap());\n        }\n        let expected = if rotated {\n\
+        \            \"rotated-fixture\"\n        } else {\n            \"real-secret-value\"\n        };\n        let header = format!(\"\
+        Authorization: Bearer {expected}\");\n        assert!(\n            std::str::from_utf8(&headers)\n                .unwrap()\n\
+        \                .lines()\n                .any(|line| line == header)\n        );\n        let reply = b\"HTTP/1.1 200 OK\\\
+        r\\nContent-Length: 0\\r\\n\\r\\n\";\n        self.upstream.write_all(reply).await.unwrap();\n        self.upstream.flush().await.unwrap();\n\
+        \        let mut received = Vec::new();\n        while received.len() < reply.len() {\n            let bytes = self.receive.recv().await.unwrap();\n\
+        \            self.guest.read_tls(&mut bytes.as_ref()).unwrap();\n            self.guest.process_new_packets().unwrap();\n  \
+        \          let mut buf = [0; 512];\n            while let Ok(n) = self.guest.reader().read(&mut buf) {\n                if n\
+        \ == 0 {\n                    break;\n                }\n                received.extend_from_slice(&buf[..n]);\n          \
+        \  }\n        }\n        assert_eq!(received, reply);\n    }\n\n    async fn close(mut self) {\n        self.upstream.shutdown().await.unwrap();\n\
+        \        self.relay.await.unwrap().unwrap();\n    }\n}\n\n#[tokio::test]\nasync fn live_rotation_keep_alive() {\n    let _ =\
+        \ rustls::crypto::ring::default_provider().install_default();\n    for via_connect in [false, true] {\n        tokio::time::timeout(Duration::from_secs(25),\
+        \ async {\n                let state = test_tls_state(host_bound_secret_config());\n                let mut existing = RotationSession::open(state.clone(),\
+        \ via_connect).await;\n                existing.request(false).await;\n                state.secrets.rotate_value(\"API_KEY\"\
+        , \"rotated-fixture\".into()).unwrap();\n                let start = std::time::Instant::now();\n                let mut fresh\
+        \ = RotationSession::open(state.clone(), via_connect).await;\n                fresh.request(true).await;\n                println!(\"\
+        via_connect={via_connect} first new connection used the rotated value at {:?}\", start.elapsed());\n                for poll\
+        \ in 1..=4 {\n                    tokio::time::sleep(Duration::from_secs(2)).await;\n                    existing.request(false).await;\n\
+        \                    fresh.request(true).await;\n                    println!(\"via_connect={via_connect} poll={poll} reused=previous\
+        \ fresh=rotated elapsed={:?}\", start.elapsed());\n                }\n                existing.close().await;\n            \
+        \    fresh.close().await;\n                let mut reopened = RotationSession::open(state, via_connect).await;\n           \
+        \     reopened.request(true).await;\n                reopened.close().await;\n                println!(\"via_connect={via_connect}\
+        \ reconnected=rotated\");\n            }).await.expect(\"TLS rotation timed out\");\n    }\n}\n\nimpl RotationSession {\n  \
+        \  async fn h2_request(&mut self, stream: u32, rotated: bool) {\n        const PREFACE: &[u8] = b\"PRI * HTTP/2.0\\r\\n\\r\\\
+        nSM\\r\\n\\r\\n\";\n        const SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];\n        let mut request = Vec::new();\n\
+        \        if stream == 1 {\n            request.extend_from_slice(PREFACE);\n            request.extend_from_slice(&SETTINGS);\n\
+        \        }\n        let fields: [(&[u8], &[u8]); 5] = [\n            (b\":method\", b\"GET\"),\n            (b\":scheme\", b\"\
+        https\"),\n            (b\":authority\", b\"example.com\"),\n            (b\":path\", b\"/\"),\n            (b\"authorization\"\
+        , b\"Bearer $MSB_KEY\"),\n        ];\n        let mut encoder = httlib_hpack::Encoder::with_dynamic_size(4096);\n        let\
+        \ mut payload = Vec::new();\n        for (key, value) in fields {\n            encoder.encode((key.to_vec(), value.to_vec(),\
+        \ httlib_hpack::Encoder::NEVER_INDEXED), &mut payload).unwrap();\n        }\n        assert!(payload.len() < 256);\n       \
+        \ request.extend_from_slice(&[0, 0, payload.len() as u8, 1, 5]);\n        request.extend_from_slice(&stream.to_be_bytes());\n\
+        \        request.extend_from_slice(&payload);\n        self.guest.writer().write_all(&request).unwrap();\n        send_client_tls_output(&mut\
+        \ self.guest, &self.send).await;\n        if stream == 1 {\n            let mut prefix = vec![0; PREFACE.len() + SETTINGS.len()];\n\
+        \            self.upstream.read_exact(&mut prefix).await.unwrap();\n            assert_eq!(&prefix[..PREFACE.len()], PREFACE);\n\
+        \            assert_eq!(&prefix[PREFACE.len()..], &SETTINGS);\n        }\n        let mut header = [0u8; 9];\n        self.upstream.read_exact(&mut\
+        \ header).await.unwrap();\n        assert_eq!(header[3], 1);\n        assert_eq!(header[4] & 5, 5);\n        assert_eq!(header[5..],\
+        \ stream.to_be_bytes());\n        let len = u32::from_be_bytes([0, header[0], header[1], header[2]]);\n        assert!(len <\
+        \ 4096);\n        let mut block = vec![0; len as usize];\n        self.upstream.read_exact(&mut block).await.unwrap();\n   \
+        \     let mut fields = Vec::new();\n        httlib_hpack::Decoder::with_dynamic_size(4096).decode(&mut block, &mut fields).unwrap();\n\
+        \        let expected = if rotated { \"Bearer rotated-fixture\" } else { \"Bearer real-secret-value\" };\n        let auth:\
+        \ Vec<_> = fields.iter().filter(|(name, _, _)| name == b\"authorization\").collect();\n        assert_eq!(auth.len(), 1);\n\
+        \        assert!(auth[0].1.as_slice() == expected.as_bytes());\n    }\n}\n\n#[tokio::test]\nasync fn live_rotation_http2_streams()\
+        \ {\n    let _ = rustls::crypto::ring::default_provider().install_default();\n    for via_connect in [false, true] {\n     \
+        \   tokio::time::timeout(Duration::from_secs(30), async {\n            let state = test_tls_state(host_bound_secret_config());\n\
+        \            let mut reused = RotationSession::open(state.clone(), via_connect).await;\n            reused.h2_request(1, false).await;\n\
+        \            state.secrets.rotate_value(\"API_KEY\", \"rotated-fixture\".into()).unwrap();\n            let start = std::time::Instant::now();\n\
+        \            let mut fresh = RotationSession::open(state.clone(), via_connect).await;\n            fresh.h2_request(1, true).await;\n\
+        \            for stream in [3, 5, 7, 9] {\n                tokio::time::sleep(Duration::from_secs(2)).await;\n             \
+        \   reused.h2_request(stream, false).await;\n                fresh.h2_request(stream, true).await;\n                println!(\"\
+        h2 via_connect={via_connect} stream={stream} reused=previous fresh=rotated elapsed={:?}\", start.elapsed());\n            }\n\
+        \            reused.close().await;\n            fresh.close().await;\n            let mut reopened = RotationSession::open(state,\
+        \ via_connect).await;\n            reopened.h2_request(1, true).await;\n            reopened.close().await;\n            println!(\"\
+        h2 via_connect={via_connect} reconnected=rotated\");\n        }).await.expect(\"TLS relay did not finish\");\n    }\n}\nRS\n\
+        rustfmt --edition 2024 \"$RUNNER_TEMP/requests.rs\"\npython3 - <<'PY'\nimport os, textwrap\nfrom pathlib import Path\npath =\
+        \ Path('crates/network/lib/engine/tls/proxy.rs')\ncontents = path.read_text()\nanchor = '    #[tokio::test]\\n    async fn strict_intercept_uses_the_winning_allow_rule()'\n\
+        assert contents.count(anchor) == 1\nrequests = Path(os.environ['RUNNER_TEMP'], 'requests.rs').read_text()\npath.write_text(contents.replace(anchor,\
+        \ textwrap.indent(requests, '    ') + '\\n' + anchor))\nPY\ngit diff --check\ncargo test --locked -p microsandbox-network --lib\
+        \ -- live_rotation_keep_alive live_rotation_http2_streams rotate_swaps_value_for_future_loads --nocapture | tee \"$RUNNER_TEMP/rotation.log\"\
+        \ntest \"$(grep -c 'h2 via_connect=.*reused=previous fresh=rotated' \"$RUNNER_TEMP/rotation.log\")\" = 8\ntest \"$(grep -c 'via_connect=.*poll=.*reused=previous\
+        \ fresh=rotated' \"$RUNNER_TEMP/rotation.log\")\" = 8\ntest \"$(grep -c 'reconnected=rotated' \"$RUNNER_TEMP/rotation.log\"\
+        )\" = 4\n"
+      working-directory: source

@@ -1,0 +1,322 @@
+diff --git a/docs/sdks/go.md b/docs/sdks/go.md
+index 45c6a9e3b5543cda5391b3eb9ca5492e7e3cea13..4d9fa1fda52a5f007f9cf8ab10015a5daa29aa84 100644
+--- a/docs/sdks/go.md
++++ b/docs/sdks/go.md
+@@ -173,6 +173,8 @@ Set `CancelOnDisconnect: true` on `RunCommandRequest` to cancel a foreground com
+ 
+ `CodeInterpreter.Execute` and `ExecuteInContext` do not take request options. To cancel a foreground code run on disconnect, call `ExecuteCode` on the embedded sandbox with `RunCodeRequest{..., CancelOnDisconnect: true}`.
+ 
++`Sandbox.ExecuteCode`, `CodeInterpreter.Execute`, and `CodeInterpreter.ExecuteInContext` return `ErrIncompleteCode` when the stream ends normally without an `execution_complete` or execution `error` event. The returned `Execution` retains the output and results collected so far. Check the error before treating those results as final. An execution `error` event populates `Execution.Error`. Both terminal event types retain output received through EOF.
++
+ For mount- and user-namespace isolation inside a sandbox, see [Isolation Sessions](/guides/isolation-sessions).
+ 
+ ### File Operations
+diff --git a/sdks/sandbox/go/code_stream_completion_test.go b/sdks/sandbox/go/code_stream_completion_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..3da7e7859fafac95fb4008fcd64869d25a44dcf8
+--- /dev/null
++++ b/sdks/sandbox/go/code_stream_completion_test.go
+@@ -0,0 +1,182 @@
++// Copyright 2026 The OpenSandbox Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package opensandbox
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++)
++
++func TestCodeExecutionStreamRequiresOutcome(t *testing.T) {
++	methods := []struct {
++		name string
++		run  func(*CodeInterpreter) (*Execution, error)
++	}{
++		{"Sandbox.ExecuteCode", func(ci *CodeInterpreter) (*Execution, error) {
++			return ci.Sandbox.ExecuteCode(context.Background(), RunCodeRequest{
++				Code: "print('partial')", Context: &CodeContext{Language: "python"},
++			}, nil)
++		}},
++		{"CodeInterpreter.Execute", func(ci *CodeInterpreter) (*Execution, error) {
++			return ci.Execute(context.Background(), "python", "print('partial')", nil)
++		}},
++		{"CodeInterpreter.ExecuteInContext", func(ci *CodeInterpreter) (*Execution, error) {
++			return ci.ExecuteInContext(context.Background(), "kernel", "python", "print('partial')", nil)
++		}},
++		{"shell", func(ci *CodeInterpreter) (*Execution, error) {
++			return ci.Execute(context.Background(), "", "echo partial", nil)
++		}},
++		{"background shell", func(ci *CodeInterpreter) (*Execution, error) {
++			return ci.Execute(context.Background(), "background-command", "sleep 1", nil)
++		}},
++	}
++	for _, method := range methods {
++		for _, tc := range []struct {
++			name     string
++			frames   []string
++			wantID   string
++			wantText string
++			result   bool
++		}{
++			{name: "empty"},
++			{name: "init", frames: []string{`{"type":"init","text":"kernel"}`}, wantID: "kernel"},
++			{name: "stdout", frames: []string{`{"type":"stdout","text":"partial"}`}, wantText: "partial"},
++			{name: "result", frames: []string{`{"type":"result","results":{"text":"4"}}`}, result: true},
++			{name: "ping", frames: []string{`{"type":"ping"}`}},
++		} {
++			t.Run(method.name+"/"+tc.name, func(t *testing.T) {
++				var requests int32
++				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++					atomic.AddInt32(&requests, 1)
++					if r.URL.Path != "/code" {
++						t.Errorf("unexpected path: %s", r.URL.Path)
++					}
++					_, _ = io.Copy(io.Discard, r.Body)
++					w.Header().Set("Content-Type", "text/event-stream")
++					for _, frame := range tc.frames {
++						_, _ = fmt.Fprint(w, "data: "+frame+"\n\n")
++					}
++				}))
++				defer srv.Close()
++
++				exec, err := method.run(newTestCodeInterpreter(t, srv.URL))
++				require.ErrorIs(t, err, ErrIncompleteCode)
++				require.NotNil(t, exec)
++				require.Equal(t, tc.wantID, exec.ID)
++				require.Equal(t, tc.wantText, exec.Text())
++				if tc.result {
++					require.Len(t, exec.Results, 1)
++					require.Equal(t, "4", exec.Results[0].Text())
++				}
++				require.Equal(t, int32(1), atomic.LoadInt32(&requests), "code must be submitted once")
++			})
++		}
++	}
++}
++
++func TestCodeExecutionStreamPreservesOutcomes(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		terminal string
++		language string
++		wantErr  bool
++	}{
++		{name: "complete", language: "python", terminal: `{"type":"execution_complete","execution_time":1}`},
++		{name: "background startup", language: "background-command", terminal: `{"type":"execution_complete","execution_time":1}`},
++		{name: "nested error", language: "python", terminal: `{"type":"error","error":{"ename":"NameError","evalue":"missing"}}`, wantErr: true},
++		{name: "legacy error", language: "python", terminal: `{"type":"error","ename":"NameError","evalue":"missing"}`, wantErr: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				_, _ = io.Copy(io.Discard, r.Body)
++				w.Header().Set("Content-Type", "text/event-stream")
++				for _, frame := range []string{
++					`{"type":"stdout","text":"before"}`,
++					tc.terminal,
++					`{"type":"stdout","text":"after"}`,
++					`{"type":"result","results":{"text":"4"}}`,
++				} {
++					_, _ = fmt.Fprint(w, "data: "+frame+"\n\n")
++				}
++			}))
++			defer srv.Close()
++
++			exec, err := newTestCodeInterpreter(t, srv.URL).Execute(context.Background(), tc.language, "code", nil)
++			require.NoError(t, err)
++			require.Equal(t, []string{"before", "after"}, outputTexts(exec.Stdout))
++			require.Len(t, exec.Results, 1)
++			require.Equal(t, "4", exec.Results[0].Text())
++			if tc.wantErr {
++				require.NotNil(t, exec.Error)
++				require.Equal(t, "NameError", exec.Error.Name)
++				require.Equal(t, "missing", exec.Error.Value)
++			} else {
++				require.NotNil(t, exec.Complete)
++			}
++		})
++	}
++}
++
++func TestCodeExecutionStreamPreservesErrors(t *testing.T) {
++	callbackErr := errors.New("stdout handler failed")
++	for _, tc := range []struct {
++		name string
++		want error
++	}{
++		{name: "read", want: io.ErrUnexpectedEOF},
++		{name: "read after complete", want: io.ErrUnexpectedEOF},
++		{name: "handler", want: callbackErr},
++		{name: "cancel", want: context.Canceled},
++		{name: "cancel at EOF", want: context.Canceled},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				_, _ = io.Copy(io.Discard, r.Body)
++				body := `data: {"type":"stdout","text":"kept"}`
++				if tc.name != "cancel at EOF" {
++					body += "\n\n"
++					if tc.name == "read after complete" {
++						body += "data: {\"type\":\"execution_complete\"}\n\n"
++					}
++					w.Header().Set("Content-Length", fmt.Sprint(len(body)+10))
++				}
++				w.Header().Set("Content-Type", "text/event-stream")
++				_, _ = io.WriteString(w, body)
++			}))
++			defer srv.Close()
++
++			handlers := &ExecutionHandlers{OnStdout: func(OutputMessage) error {
++				switch tc.name {
++				case "handler":
++					return callbackErr
++				case "cancel", "cancel at EOF":
++					cancel()
++				}
++				return nil
++			}}
++			exec, err := newTestCodeInterpreter(t, srv.URL).Execute(ctx, "python", "code", handlers)
++			require.ErrorIs(t, err, tc.want)
++			require.Equal(t, "kept", exec.Text())
++		})
++	}
++}
+diff --git a/sdks/sandbox/go/sandbox_exec.go b/sdks/sandbox/go/sandbox_exec.go
+index 90f85e6b3e5111c6b3efc81c969f52e9b5e41a61..f869aefef965efa0d8ccc048bb7d507841f9b0b3 100644
+--- a/sdks/sandbox/go/sandbox_exec.go
++++ b/sdks/sandbox/go/sandbox_exec.go
+@@ -20,9 +20,13 @@ import (
+ 	"fmt"
+ )
+ 
+-// ErrIncompleteCommand indicates that a foreground command stream ended
++// ErrIncompleteCommand indicates that a command stream ended
+ // without a completion or execution error event.
+-var ErrIncompleteCommand = errors.New("opensandbox: foreground command stream ended without a terminal event")
++var ErrIncompleteCommand = errors.New("opensandbox: command stream ended without a terminal event")
++
++// ErrIncompleteCode indicates that a code execution stream ended without a
++// completion or execution error event.
++var ErrIncompleteCode = errors.New("opensandbox: code execution stream ended without a terminal event")
+ 
+ func isIncompleteCommandStream(exec *Execution, err error) bool {
+ 	return (err == nil || errors.Is(err, errEmptySSEStream)) && exec.Complete == nil && exec.Error == nil
+@@ -34,7 +38,7 @@ func (s *Sandbox) RunCommand(ctx context.Context, command string, handlers *Exec
+ }
+ 
+ // RunCommandWithOpts executes a command with full options.
+-// If a foreground stream ends normally without a completion or execution error
++// If the stream ends normally without a completion or execution error
+ // event, it returns the result collected so far and [ErrIncompleteCommand].
+ func (s *Sandbox) RunCommandWithOpts(ctx context.Context, req RunCommandRequest, handlers *ExecutionHandlers) (*Execution, error) {
+ 	if s.execd == nil {
+@@ -51,13 +55,16 @@ func (s *Sandbox) RunCommandWithOpts(ctx context.Context, req RunCommandRequest,
+ 	if req.Background {
+ 		// Completion acknowledges startup, not the background process exit.
+ 		exec.ExitCode = nil
+-	} else if isIncompleteCommandStream(exec, err) {
++	}
++	if isIncompleteCommandStream(exec, err) {
+ 		err = ErrIncompleteCommand
+ 	}
+ 	return exec, err
+ }
+ 
+ // ExecuteCode executes code in a context and streams output via SSE.
++// If the stream ends normally without a completion or execution error event,
++// it returns the result collected so far and [ErrIncompleteCode].
+ func (s *Sandbox) ExecuteCode(ctx context.Context, req RunCodeRequest, handlers *ExecutionHandlers) (*Execution, error) {
+ 	if s.execd == nil {
+ 		return nil, fmt.Errorf("opensandbox: execd client not initialized")
+@@ -82,6 +89,13 @@ func (s *Sandbox) ExecuteCode(ctx context.Context, req RunCodeRequest, handlers
+ 		// Always clear the fallback because neither background startup nor launch failure carries an exit status.
+ 		exec.ExitCode = nil
+ 	}
++	if isIncompleteCommandStream(exec, err) {
++		// EOF can dispatch a pending event whose handler cancels the request.
++		if ctxErr := ctx.Err(); ctxErr != nil {
++			return exec, ctxErr
++		}
++		err = ErrIncompleteCode
++	}
+ 	return exec, err
+ }
+ 
+diff --git a/sdks/sandbox/go/sandbox_test.go b/sdks/sandbox/go/sandbox_test.go
+index cec742b4b0f88c9839722f4367a8661861a0593e..ceab7c6e55f712028cc3c786216e9271f44fedf0 100644
+--- a/sdks/sandbox/go/sandbox_test.go
++++ b/sdks/sandbox/go/sandbox_test.go
+@@ -30,13 +30,35 @@ import (
+ func TestSandboxRunCommandRequiresTerminalEvent(t *testing.T) {
+ 	for _, tt := range []struct {
+ 		name       string
++		background bool
+ 		events     string
++		wantID     string
+ 		wantStdout string
+ 		wantErr    error
+ 	}{
+-		{"empty stream", "", "", ErrIncompleteCommand},
+-		{"incomplete stream", `data: {"type":"stdout","text":"partial"}` + "\n\n", "partial", ErrIncompleteCommand},
+-		{"execution error without exit code", `data: {"type":"error","error":{"ename":"CommandExecError","evalue":"permission denied"}}` + "\n\n", "", nil},
++		{name: "empty stream", wantErr: ErrIncompleteCommand},
++		{
++			name:       "incomplete stream",
++			events:     `data: {"type":"stdout","text":"partial"}` + "\n\n",
++			wantStdout: "partial",
++			wantErr:    ErrIncompleteCommand,
++		},
++		{
++			name:   "execution error without exit code",
++			events: `data: {"type":"error","error":{"ename":"CommandExecError","evalue":"permission denied"}}` + "\n\n",
++		},
++		{
++			name:       "background EOF after init",
++			background: true,
++			events:     `data: {"type":"init","text":"exec-bg"}` + "\n\n",
++			wantID:     "exec-bg",
++			wantErr:    ErrIncompleteCommand,
++		},
++		{
++			name:       "background startup error",
++			background: true,
++			events:     `data: {"type":"error","error":{"ename":"RuntimeError","evalue":"failed to start"}}` + "\n\n",
++		},
+ 	} {
+ 		t.Run(tt.name, func(t *testing.T) {
+ 			_, client := newExecdServer(t, func(w http.ResponseWriter, _ *http.Request) {
+@@ -44,10 +66,15 @@ func TestSandboxRunCommandRequiresTerminalEvent(t *testing.T) {
+ 				fmt.Fprint(w, tt.events)
+ 			})
+ 			sandbox := &Sandbox{execd: client}
+-			result, err := sandbox.RunCommandWithOpts(context.Background(), RunCommandRequest{Command: "echo example"}, nil)
++			req := RunCommandRequest{Command: "echo example", Background: tt.background}
++			result, err := sandbox.RunCommandWithOpts(context.Background(), req, nil)
+ 			require.ErrorIs(t, err, tt.wantErr)
+ 			require.NotNil(t, result)
++			require.Equal(t, tt.wantID, result.ID)
+ 			require.Equal(t, tt.wantStdout, result.Text())
++			if tt.wantErr == nil {
++				require.NotNil(t, result.Error)
++			}
+ 		})
+ 	}
+ }
