@@ -1,0 +1,192 @@
+name: Tagged native snapshot build and full layout recovery
+'on':
+  push:
+    branches:
+    - validation/native-layout-c9f39581-a
+permissions:
+  contents: read
+jobs:
+  layout:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 29
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/native-pin
+    - run: cp -r validation/native-pin "$RUNNER_TEMP/"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/fast-sandbox
+        ref: c9f3958111bd4f1e1e1a2c62422d759c480c02bb
+        persist-credentials: false
+        fetch-depth: 1
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache-dependency-path: go.sum
+    - name: Reproduce the tagged compile on main without PR 436
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = c9f3958111bd4f1e1e1a2c62422d759c480c02bb
+
+        test "$(git write-tree)" = 90a5e4375aac6b835a9a9c468ea982710653ec70
+
+        git rev-parse HEAD HEAD^{tree}
+
+        go version
+
+        go test -run ''^$'' -count=1 ./internal/runtime/firecracker
+
+        set +e
+
+        go test -c -tags firecracker -o "$RUNNER_TEMP/before.test" ./internal/runtime/firecracker > "$RUNNER_TEMP/before.log"
+        2>&1
+
+        rc=$?
+
+        set -e
+
+        cat "$RUNNER_TEMP/before.log"
+
+        test "$rc" = 1
+
+        grep -F ''not enough arguments in call to engine.dumpFullSnapshotWindow'' "$RUNNER_TEMP/before.log"
+
+        test "$(grep -c ''go:[0-9][0-9]*:[0-9][0-9]*:'' "$RUNNER_TEMP/before.log")" = 1
+
+        git diff --exit-code HEAD
+
+        '
+    - name: Check KVM and TUN
+      run: "set -euo pipefail\nls -l /dev/kvm /dev/net/tun\nsudo python3 - <<'PY'\nimport fcntl, os\nwith open('/dev/kvm','rb+',\
+        \ buffering=0) as kvm:\n    assert fcntl.ioctl(kvm,0xae00,0) == 12\n    os.close(fcntl.ioctl(kvm,0xae01,0))\nPY\n"
+    - name: Fetch and verify Firecracker and guest kernel
+      working-directory: ${{ runner.temp }}
+      run: 'sudo apt-get update -qq
+
+        sudo apt-get install -y xfsprogs e2fsprogs iproute2 iptables iputils-ping
+
+        curl -fLsS --retry 3 -o fc.tgz https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz
+
+        curl -fLsS --retry 3 -o vmlinux https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260722-38359b8055fc-0/x86_64/vmlinux-6.1.176
+
+        echo ''06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558  fc.tgz'' | sha256sum -c -
+
+        echo ''4780aa12733e82b478c161c5e14119232a555e2212f634ebb41e2090522c074e  vmlinux'' | sha256sum -c -
+
+        tar xzf fc.tgz --strip-components=1 release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64
+
+        '
+    - id: fix
+      name: Apply the native test call only, check formatting and build the guest
+      run: 'set -euo pipefail
+
+        git apply --index "$RUNNER_TEMP/native-pin/layout.diff"
+
+        git diff --cached --check
+
+        git diff --cached --stat
+
+        test "$(git write-tree)" = d6a4c1baa2f23e1b2a88bcaa40f5433567ab1682
+
+        git write-tree
+
+        test -z "$(gofmt -l internal/runtime/firecracker/rootfs_native_e2e_test.go)"
+
+        mkdir -p "$RUNNER_TEMP/rootfs"/{proc,sys,dev,run}
+
+        CGO_ENABLED=0 go build -o "$RUNNER_TEMP/rootfs/init" ./test/fixtures/rootfs-guest
+
+        CGO_ENABLED=0 go build -o "$RUNNER_TEMP/rootfs/fsb-guest-control" ./cmd/fsb-guest-control
+
+        truncate -s 96M "$RUNNER_TEMP/seed.ext4"
+
+        mkfs.ext4 -q -F -d "$RUNNER_TEMP/rootfs" "$RUNNER_TEMP/seed.ext4"
+
+        go test -c -tags firecracker -race -o "$RUNNER_TEMP/layout.test" ./internal/runtime/firecracker
+
+        '
+    - name: Run the native Full layout case on KVM with and without the source
+      working-directory: ${{ runner.temp }}
+      run: "set -euo pipefail\ntar xzf fc.tgz --strip-components=1 release-v1.17.0-x86_64/jailer-v1.17.0-x86_64\ntruncate\
+        \ -s 8G layout.xfs\nmkfs.xfs -q -m reflink=1 layout.xfs\nversion=sha256:$(sha256sum rootfs/fsb-guest-control | awk\
+        \ '{print $1}')\nsudo env FSB_TEST_HELPER_VERSION=\"$version\" unshare --mount --propagation private bash -euo pipefail\
+        \ <<'LAB' |tee layout.log\nexport FC_VMM_DIR=/opt/fast-sandbox/firecracker\nstate=/var/lib/fast-sandbox/firecracker\n\
+        for path in \"$FC_VMM_DIR\" \"$state\" /native-lab;do\n  if [ -d \"$path\" ];then test -z \"$(ls -A \"$path\")\";\
+        \ fi\n  mkdir -p \"$path\"\ndone\nmount -o loop layout.xfs /native-lab\ntrap 'umount \"$state\" || true; umount \"\
+        $FC_VMM_DIR\" || true; umount /native-lab' EXIT\nmkdir /native-lab/state /native-lab/vmm\nmount --bind /native-lab/state\
+        \ \"$state\"\nmount --bind /native-lab/vmm \"$FC_VMM_DIR\"\nrelease=\"$FC_VMM_DIR/versions/1.17.0\"\nmkdir -p \"$release\"\
+        \nfor prog in firecracker jailer;do\n  install -m755 \"$prog-v1.17.0-x86_64\" \"$release/$prog\"\ndone\n(cd \"$release\"\
+        ; sha256sum firecracker jailer >SHA256SUMS; sha256sum -c SHA256SUMS)\necho '{\"schemaVersion\":1,\"legacyVersion\"\
+        :\"1.17.0\",\"versions\":[\"1.17.0\"]}' >\"$FC_VMM_DIR/catalog.json\"\nexport FC_BINARY=\"$release/firecracker\" FC_KERNEL=\"\
+        $PWD/vmlinux\"\nexport FSB_TEST_AUTO_QUALIFICATION=1 FSB_TEST_NATIVE_FULL_LAYOUT=1\nexport FSB_TEST_NATIVE_SEED=/native-lab/seed.ext4\n\
+        cp seed.ext4 \"$FSB_TEST_NATIVE_SEED\"\n\"$FC_BINARY\" --version\n./layout.test -test.run '^TestNativeRootfsFastletChainE2E$'\
+        \ -test.count=1 -test.v -test.timeout=6m\ntest -z \"$(find /native-lab -name 'ns3-*' -print -quit)\"\ntest -z \"$(pgrep\
+        \ -x firecracker || true)\"\necho NATIVE_GUESTS_CLEAN\nLAB\ngrep -F 'Full dump restored with source_present=true'\
+        \ layout.log\ngrep -F 'Full dump restored with source_present=false' layout.log\ngrep -F 'cycle=1 boot_counter=2 native\
+        \ RootfsOnly published and pulled' layout.log\ngrep -F -- '--- PASS: TestNativeRootfsFastletChainE2E (' layout.log\n"
+    - name: Firecracker packages
+      run: go test -tags firecracker -race -count=1 -p 1 -parallel 1 ./internal/runtime/firecracker/...
+      if: always() && !cancelled() && steps.fix.outcome == 'success'
+    - name: Vet the runtime and the guest fixture
+      run: go vet -tags firecracker ./internal/runtime/firecracker/... ./test/fixtures/rootfs-guest
+      if: always() && !cancelled() && steps.fix.outcome == 'success'
+    - name: Check guest and VM volume lifecycle
+      run: go test -race -count=1 ./internal/guestcontrol ./internal/runtime/directvm
+      if: always() && !cancelled() && steps.fix.outcome == 'success'
+    - id: combined
+      name: Combine with the existing native publishing test
+      if: always() && !cancelled() && steps.fix.outcome == 'success'
+      run: 'set -euo pipefail
+
+        git apply --index "$RUNNER_TEMP/native-pin/combined.diff"
+
+        test "$(git write-tree)" = f8c376bd9917c57b93bf8ce7097fec8e23396a80
+
+        git write-tree
+
+        git diff --cached --check
+
+        '
+    - name: Build the guest and race-enabled test
+      run: 'mkdir -p "$RUNNER_TEMP/guest"/{proc,dev,run,sbin}
+
+        CGO_ENABLED=0 go build -o "$RUNNER_TEMP/guest/init" ./internal/runtime/firecracker/testdata/native-publishing-guest
+
+        ln -s ../init "$RUNNER_TEMP/guest/sbin/init"
+
+        truncate -s 64M "$RUNNER_TEMP/guest.ext4"
+
+        mkfs.ext4 -q -F -d "$RUNNER_TEMP/guest" "$RUNNER_TEMP/guest.ext4"
+
+        go test -c -race -tags firecracker -o "$RUNNER_TEMP/fc.test" ./internal/runtime/firecracker
+
+        '
+      if: always() && !cancelled() && steps.combined.outcome == 'success'
+    - name: Run the recovery scenario three times
+      working-directory: ${{ runner.temp }}
+      run: 'set -eo pipefail
+
+        sudo mkdir /fc
+
+        truncate -s 8G state.xfs
+
+        mkfs.xfs -q -m reflink=1 state.xfs
+
+        sudo mount -o loop state.xfs /fc
+
+        trap ''sudo umount /fc'' EXIT
+
+        sudo env FC_BINARY="$PWD/firecracker-v1.17.0-x86_64" FC_KERNEL="$PWD/vmlinux" FC_STATE_ROOT=/fc FC_PUBLISHING_GUEST_ROOTFS="$PWD/guest.ext4"
+        "$PWD/fc.test" -test.run ''^TestNativePublishingRecoveryE2E$'' -test.count=3 -test.v -test.timeout=5m | tee "$RUNNER_TEMP/recovery.log"
+
+        test "$(grep -c ''^--- PASS: TestNativePublishingRecoveryE2E'' "$RUNNER_TEMP/recovery.log")" = 3
+
+        test "$(grep -c ''recovered native publishing digest='' "$RUNNER_TEMP/recovery.log")" = 3
+
+        test -z "$(sudo find /fc -name ''publishing-*'' -print -quit)"
+
+        '
+      if: always() && !cancelled() && steps.combined.outcome == 'success'
+    if: github.repository == 'lilong555/fast-sandbox'

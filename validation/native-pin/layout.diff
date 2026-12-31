@@ -1,0 +1,13 @@
+diff --git a/internal/runtime/firecracker/rootfs_native_e2e_test.go b/internal/runtime/firecracker/rootfs_native_e2e_test.go
+index 8b2cf8f3444bba07b31519885fc8ae58bb864054..4c53f47e6556050fe3e96af519ba444eb15bf081 100644
+--- a/internal/runtime/firecracker/rootfs_native_e2e_test.go
++++ b/internal/runtime/firecracker/rootfs_native_e2e_test.go
+@@ -556,7 +556,7 @@ func verifyNativeFullLayout(t *testing.T, ctx context.Context, fcCfg runtimecata
+ 	size, assumedSpillDirect, assumedDiff, memBytes, err := dumpFootprintForCaptureWithDiff(fcCfg.StateRoot, "", plan, os.Stat, engine.spillPrecheckCapacity, nil)
+ 	require.NoError(t, err, "native cold boot must satisfy the Full/checkpoint capacity gate")
+ 	require.Positive(t, size)
+-	require.NoError(t, engine.dumpFullSnapshotWindow(ctx, &plan, source, "", source.APIAddress, false, size, memBytes, assumedSpillDirect, assumedDiff, nil))
++	require.NoError(t, engine.dumpFullSnapshotWindow(ctx, &plan, source, source.PID, 0, "", source.APIAddress, false, size, memBytes, assumedSpillDirect, assumedDiff, nil))
+ 
+ 	cache := filepath.Dir(cachedManifestPath(fcCfg.StateRoot, "full-layout"))
+ 	require.NoError(t, os.MkdirAll(cache, 0o700))
