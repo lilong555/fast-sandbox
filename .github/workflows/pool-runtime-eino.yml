@@ -1,0 +1,399 @@
+name: Pool assignment, runtime publishing, Eino and KVM topology on upstream
+'on':
+  push:
+    branches:
+    - validation/retest-pools-d9a3fe2a-a
+permissions:
+  contents: read
+jobs:
+  informer:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/head-providers
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/head-providers "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: d9a3fe2af25265d397c430cd1c3262d411653925
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Build manager and task executor
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = d9a3fe2af25265d397c430cd1c3262d411653925
+
+        git apply --index "$RUNNER_TEMP/checks/pr.diff"
+
+        git diff --cached --check
+
+        test "$(git write-tree)" = 78fbb016063e004b7515f067871fa36b4d60f895
+
+        git diff --cached --stat
+
+        git write-tree
+
+        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/manager" ./cmd/controller
+
+        mkdir -p "$RUNNER_TEMP/exec"
+
+        CGO_ENABLED=0 go build -C kubernetes -o "$RUNNER_TEMP/exec/task-executor" ./cmd/task-executor
+
+        cp "$RUNNER_TEMP/manager" "$RUNNER_TEMP/exec/"
+
+        docker build -t local/executor:probe "$RUNNER_TEMP/exec" -f - <<''DOCKER''
+
+        FROM busybox:1.37.0
+
+        COPY manager /usr/local/bin/manager
+
+        COPY task-executor /usr/local/bin/task-executor
+
+        DOCKER'
+    - uses: astral-sh/setup-uv@v7
+      with:
+        enable-cache: false
+    - name: Install locked server dependencies
+      run: 'cd server
+
+        uv sync --frozen --all-groups --python 3.10'
+    - name: Start a single-node cluster
+      run: 'curl --retry 3 -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o /tmp/kind
+
+        echo ''517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  /tmp/kind'' | sha256sum -c -
+
+        chmod +x /tmp/kind
+
+        /tmp/kind create cluster --image kindest/node:v1.34.0 --wait 100s
+
+        kubectl create -f kubernetes/config/crd/bases/
+
+        kubectl wait --for=condition=Established --timeout=60s crd --all
+
+        kubectl wait --for=condition=Ready node --all --timeout=80s
+
+        /tmp/kind load docker-image local/executor:probe
+
+        kubectl create -f kubernetes/config/rbac/role.yaml
+
+        kubectl create serviceaccount pool-controller
+
+        kubectl create clusterrolebinding pool-controller --clusterrole=manager-role --serviceaccount=default:pool-controller
+
+        kubectl run pool-manager --image=local/executor:probe --restart=Never --image-pull-policy=Never --env=POD_NAMESPACE=default
+        --overrides=''{"spec":{"serviceAccountName":"pool-controller"}}'' --command -- /usr/local/bin/manager --health-probe-bind-address=:18333
+
+        kubectl wait pod/pool-manager --for=condition=Ready --timeout=80s
+
+        kubectl logs pool-manager | tail -4
+
+        '
+    - name: Read real workloads before and after edits and removal
+      run: 'cd server
+
+        export PYTHONPATH="$PWD"
+
+        .venv/bin/python -u "$RUNNER_TEMP/checks/source.py"'
+    - name: Diagnostics
+      if: failure()
+      run: 'kubectl get pods,batchsandboxes,pools -o wide || true
+
+        kubectl get events --sort-by=.metadata.creationTimestamp | tail -20 || true
+
+        kubectl logs pool-manager | grep -Eiv ''password|secret|token|bearer|keydata|credential'' | tail -32 | cut -c1-360 || true
+
+        kubectl describe pod pool-manager | tail -16 || true'
+    - if: always()
+      name: Remove disposable cluster
+      run: if [ -x /tmp/kind ]; then /tmp/kind delete cluster; fi
+  controller:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/head-providers
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/head-providers "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: d9a3fe2af25265d397c430cd1c3262d411653925
+        persist-credentials: false
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.x
+        cache-dependency-path: kubernetes/go.sum
+    - name: Test Kubernetes controller with envtest and pinned API server
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = d9a3fe2af25265d397c430cd1c3262d411653925
+
+        git apply --index "$RUNNER_TEMP/checks/pr.diff"
+
+        git diff --cached --check
+
+        test "$(git write-tree)" = 78fbb016063e004b7515f067871fa36b4d60f895
+
+        git diff --cached --stat
+
+        git write-tree
+
+        cd kubernetes
+
+        export GOWORK=off
+
+        make setup-envtest
+
+        KUBEBUILDER_ASSETS="$(bin/setup-envtest use 1.33 --bin-dir "$PWD/bin" -p path)"
+
+        export KUBEBUILDER_ASSETS
+
+        test -x "$KUBEBUILDER_ASSETS/kube-apiserver"
+
+        go test -timeout 22m -count=1 $(go list ./... | grep -v ''/e2e'')
+
+        '
+  server:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/head-providers
+    - name: Stage inputs
+      shell: bash
+      run: cp -r validation/head-providers "$RUNNER_TEMP/checks"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/OpenSandbox
+        ref: d9a3fe2af25265d397c430cd1c3262d411653925
+        persist-credentials: false
+    - name: Verify source tree
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = d9a3fe2af25265d397c430cd1c3262d411653925
+
+        git apply --index "$RUNNER_TEMP/checks/pr.diff"
+
+        git diff --cached --check
+
+        test "$(git write-tree)" = 78fbb016063e004b7515f067871fa36b4d60f895
+
+        git diff --cached --stat
+
+        git write-tree
+
+        '
+    - uses: astral-sh/setup-uv@v7
+      with:
+        enable-cache: false
+    - name: Install locked server dependencies
+      run: 'cd server
+
+        uv sync --frozen --all-groups --python 3.10'
+    - name: Run server checks
+      run: 'set -euo pipefail
+
+        cd server
+
+        .venv/bin/ruff check
+
+        .venv/bin/pyright opensandbox_server
+
+        .venv/bin/python -m pytest -q --cov=opensandbox_server --cov-fail-under=80 > "$RUNNER_TEMP/server.log" || { tail -50 "$RUNNER_TEMP/server.log";
+        exit 1; }
+
+        tail -6 "$RUNNER_TEMP/server.log"'
+  firecracker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/native-pin
+    - run: cp -r validation/native-pin "$RUNNER_TEMP/"
+    - uses: actions/checkout@v6
+      with:
+        repository: opensandbox-group/fast-sandbox
+        ref: 7a6cd59bb8649fd97795caa7948f671ac2c117ed
+        persist-credentials: false
+        fetch-depth: 1
+    - name: 'Verify the #436 tree against the Fast Sandbox default branch'
+      run: 'set -euo pipefail
+
+        test "$(git rev-parse HEAD)" = 7a6cd59bb8649fd97795caa7948f671ac2c117ed
+
+        git apply --index "$RUNNER_TEMP/native-pin/combined.diff"
+
+        git diff --cached --check
+
+        git diff --cached --stat
+
+        test "$(git diff --cached --name-only | wc -l)" = 3
+
+        test "$(git write-tree)" = 71fecf8f8749286702f6edc0dfb736b426427104
+
+        git write-tree'
+    - name: Check KVM and TUN
+      run: "set -euo pipefail\nls -l /dev/kvm /dev/net/tun\nsudo python3 - <<'PY'\nimport fcntl, os\nwith open('/dev/kvm','rb+', buffering=0)\
+        \ as kvm:\n    assert fcntl.ioctl(kvm,0xae00,0) == 12\n    os.close(fcntl.ioctl(kvm,0xae01,0))\nPY\n"
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache-dependency-path: go.sum
+    - name: Fetch and verify Firecracker and guest kernel
+      working-directory: ${{ runner.temp }}
+      run: 'sudo apt-get update -qq
+
+        sudo apt-get install -y xfsprogs e2fsprogs iproute2 iptables iputils-ping
+
+        curl -fLsS --retry 3 -o fc.tgz https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz
+
+        curl -fLsS --retry 3 -o vmlinux https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260722-38359b8055fc-0/x86_64/vmlinux-6.1.176
+
+        echo ''06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558  fc.tgz'' | sha256sum -c -
+
+        echo ''4780aa12733e82b478c161c5e14119232a555e2212f634ebb41e2090522c074e  vmlinux'' | sha256sum -c -
+
+        tar xzf fc.tgz --strip-components=1 release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64
+
+        '
+    - name: Build the guest and race-enabled test
+      run: 'mkdir -p "$RUNNER_TEMP/guest"/{proc,dev,run,sbin}
+
+        CGO_ENABLED=0 go build -o "$RUNNER_TEMP/guest/init" ./internal/runtime/firecracker/testdata/native-publishing-guest
+
+        ln -s ../init "$RUNNER_TEMP/guest/sbin/init"
+
+        truncate -s 64M "$RUNNER_TEMP/guest.ext4"
+
+        mkfs.ext4 -q -F -d "$RUNNER_TEMP/guest" "$RUNNER_TEMP/guest.ext4"
+
+        go test -c -race -tags firecracker -o "$RUNNER_TEMP/fc.test" ./internal/runtime/firecracker
+
+        '
+    - name: Run the recovery scenario three times
+      working-directory: ${{ runner.temp }}
+      run: 'set -eo pipefail
+
+        sudo mkdir /fc
+
+        truncate -s 8G state.xfs
+
+        mkfs.xfs -q -m reflink=1 state.xfs
+
+        sudo mount -o loop state.xfs /fc
+
+        trap ''sudo umount /fc'' EXIT
+
+        sudo env FC_BINARY="$PWD/firecracker-v1.17.0-x86_64" FC_KERNEL="$PWD/vmlinux" FC_STATE_ROOT=/fc FC_PUBLISHING_GUEST_ROOTFS="$PWD/guest.ext4"
+        "$PWD/fc.test" -test.run ''^TestNativePublishingRecoveryE2E$'' -test.count=3 -test.v -test.timeout=5m | tee "$RUNNER_TEMP/recovery.log"
+
+        test "$(grep -c ''^--- PASS: TestNativePublishingRecoveryE2E'' "$RUNNER_TEMP/recovery.log")" = 3
+
+        test "$(grep -c ''recovered native publishing digest='' "$RUNNER_TEMP/recovery.log")" = 3
+
+        test -z "$(sudo find /fc -name ''publishing-*'' -print -quit)"
+
+        '
+    - name: Firecracker packages
+      run: go test -tags firecracker -race -count=1 -p 1 -parallel 1 ./internal/runtime/firecracker/...
+    - name: Vet the runtime and the guest fixture
+      run: go vet -tags firecracker ./internal/runtime/firecracker/... ./internal/runtime/firecracker/testdata/native-publishing-guest
+    - name: Check guest and VM volume lifecycle
+      run: go test -race -count=1 ./internal/guestcontrol ./internal/runtime/directvm
+    if: github.repository == 'lilong555/fast-sandbox'
+  eino:
+    if: github.repository == 'lilong555/fast-sandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        repository: TencentCloud/CubeSandbox
+        ref: b34a4bcc86e937905676a52a8d9b2d064189ce8e
+        persist-credentials: false
+        fetch-depth: 1
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Verify the exact Eino commit and bilingual site on master
+      run: "set -euo pipefail\ntest \"$(git rev-parse HEAD)\" = b34a4bcc86e937905676a52a8d9b2d064189ce8e\ngit -c http.version=HTTP/1.1\
+        \ fetch --no-tags --depth=2 https://github.com/TencentCloud/CubeSandbox.git 6731fa22bafca6124e671881687ca29104e6181a\ntest \"\
+        $(git rev-parse FETCH_HEAD)\" = 6731fa22bafca6124e671881687ca29104e6181a\ntest \"$(git rev-parse FETCH_HEAD^)\" = 0a246027afc9c2ebabff3724640b3369b93733f5\n\
+        git diff --binary FETCH_HEAD^ FETCH_HEAD | git apply --index -\ngit diff --cached --check\ntest \"$(git write-tree)\" = 97c104c1fafb4c408fe62954257cc9d46065d971\n\
+        git write-tree\ngit diff --cached --stat\ncd docs\nnpm ci --no-fund --no-audit\nnpm run docs:test\nnpm run docs:build\ncd ..\n\
+        bash docs/scripts/check-crawler-discovery.sh\ncd docs/.vitepress/dist\nfor prefix in guide zh/guide; do\n  test -s \"$prefix/integrations/eino.html\"\
+        \n  grep -Fq 'Eino' \"$prefix/integrations/eino.html\"\n  grep -Eq 'href=\"([^\"]*/)?eino([.]html)?\"' \"$prefix/integrations/index.html\"\
+        \n  grep -Fq \"/$prefix/integrations/eino\" sitemap.xml\n  grep -Fq \"/$prefix/integrations/eino.md\" llms.txt\n  echo \"EINO\
+        \ $prefix links, HTML and crawler indexes passed\"\ndone\n"
+    - uses: actions/setup-go@v6
+      with:
+        go-version: 1.26.11
+        cache: false
+    - name: Build both Eino samples with documented dependencies and the master SDK
+      run: "set -euo pipefail\nroot=\"$PWD\"\nmkdir -p \"$RUNNER_TEMP/eino\"\npython3 - <<'PY'\nimport pathlib,os,re\ndef example(name):\n\
+        \ data=pathlib.Path('docs/'+name+'guide/integrations/eino.md').read_text()\n [program]=re.findall(r'`{3}go\\n(.*?)\\n`{3}',data,re.S)\n\
+        \ return program\nassert example('')==example('zh/')\npathlib.Path(os.environ['RUNNER_TEMP'],'eino','main.go').write_text(example('')+'\\\
+        n')\nPY\ngo test -C sdk/go -race -count=1 ./...\ncd \"$RUNNER_TEMP/eino\"\ngo mod init example.com/eino-cube\ngo get github.com/cloudwego/eino/components/tool/utils@v0.9.24\
+        \ github.com/cloudwego/eino/compose@v0.9.24 github.com/tencentcloud/CubeSandbox/sdk/go@v0.9.1\ngo build -o released .\ngo mod\
+        \ edit -replace=github.com/tencentcloud/CubeSandbox/sdk/go=\"$root/sdk/go\"\ngo build -o master .\ngo version -m ./released\
+        \ | grep -E 'cloudwego/eino[[:space:]]|CubeSandbox/sdk/go'\ngo version -m ./master | grep -E 'cloudwego/eino[[:space:]]|CubeSandbox/sdk/go'\n\
+        echo 'EINO_GO_BOTH_OK'\n"
+  topology:
+    runs-on: ubuntu-24.04
+    if: github.repository == 'lilong555/fast-sandbox'
+    timeout-minutes: 50
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        sparse-checkout: validation/cube-topology
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        path: source
+        repository: TencentCloud/CubeSandbox
+        ref: b34a4bcc86e937905676a52a8d9b2d064189ce8e
+        sparse-checkout: hypervisor
+    - name: Format, lint, component checks and unit suites
+      run: 'set -euo pipefail
+
+        p=validation/cube-topology
+
+        sed -i ''s/5319e4467cbac041e1359ff377f3e60b175c3eb3/b34a4bcc86e937905676a52a8d9b2d064189ce8e/g; s/026d4f1331abe990e6c16908856495bb2d570c26/5c09dc2698735518c8a47546590293eda4273d04/g''
+        "$p/pins.json"
+
+        sed -i ''s/c00089057d1e0d436721e1e27c6e4667915cddf9/d139c2b29954f5ba391767adfb29c35b5735c651/g'' "$p/unit.sh"
+
+        bash "$p/unit.sh"
+
+        test "$(git -C source rev-parse :hypervisor/arch/src/x86_64/mod.rs)" = b0e5e24a76404043ff17cdba2d99ffd8091e77d2
+
+        git -C source write-tree
+
+        '
+    env:
+      CARGO_BUILD_JOBS: '4'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: 1.77.2
